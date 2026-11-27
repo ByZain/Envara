@@ -1024,5 +1024,11 @@
   "English": "English",
   "Envara 境舱": "Envara",
   "TLS 服务器名称": "TLS server name",
-  "TLS 服务器名称 / SNI（选填）": "TLS server name / SNI (optional)"
+  "TLS 服务器名称 / SNI（选填）": "TLS server name / SNI (optional)",
+  "会话运行中：新增的连接会立即加入；更新密码、忘记密码或移除连接需先结束会话。": "Sessions are running: new connections join them right away. End the sessions before updating or forgetting a password or removing a connection.",
+  "保存后，运行中的会话可经本机网络直连此主机，远端会看到本机出口 IP。": "After saving, running sessions can reach this host directly over the local network, and the remote host sees the local egress IP.",
+  "此私钥不在 ~/.ssh 中，运行中的会话无法安全加入，将在新建的终端会话中生效。": "This private key is outside ~/.ssh, so it can’t be added safely to running sessions. It takes effect in new terminal sessions.",
+  "已加入 {count} 个运行中的会话，可直接使用。": "Added to {count} running session(s) and ready to use.",
+  "部分运行中的会话未能加入此连接，可在新建的终端会话中使用。": "Some running sessions couldn’t add this connection. You can use it in a new terminal session.",
+  "已保存，将在新建的终端会话中生效。": "Saved. It takes effect in new terminal sessions."
 }

@@ -1078,5 +1078,11 @@
   "尚未授权 SSH 连接。保存配置不会自动连接服务器。": "Es sind noch keine SSH-Verbindungen autorisiert. Das Speichern der Einstellungen verbindet nicht automatisch mit einem Server.",
   "常用写法": "Üblicher Befehl",
   "登录钥匙串已锁定。终端仍可使用；需要钥匙串的登录操作请在解锁后重试。": "Der Anmeldeschlüsselbund ist gesperrt. Das Terminal bleibt nutzbar. Entsperre den Schlüsselbund, bevor du Anmeldungen erneut versuchst, die ihn benötigen.",
-  "未找到默认钥匙串。终端仍可使用；请检查 macOS 钥匙串后新建终端。": "Kein Standardschlüsselbund gefunden. Das Terminal bleibt nutzbar. Prüfe die macOS-Schlüsselbundverwaltung und öffne anschließend ein neues Terminal."
+  "未找到默认钥匙串。终端仍可使用；请检查 macOS 钥匙串后新建终端。": "Kein Standardschlüsselbund gefunden. Das Terminal bleibt nutzbar. Prüfe die macOS-Schlüsselbundverwaltung und öffne anschließend ein neues Terminal.",
+  "会话运行中：新增的连接会立即加入；更新密码、忘记密码或移除连接需先结束会话。": "Sitzungen laufen: Neue Verbindungen stehen dort sofort bereit. Beende die Sitzungen, bevor du ein Passwort aktualisierst oder vergisst oder eine Verbindung entfernst.",
+  "保存后，运行中的会话可经本机网络直连此主机，远端会看到本机出口 IP。": "Nach dem Speichern können laufende Sitzungen diesen Host direkt über das lokale Netzwerk erreichen; der entfernte Host sieht die lokale Ausgangs-IP.",
+  "此私钥不在 ~/.ssh 中，运行中的会话无法安全加入，将在新建的终端会话中生效。": "Dieser private Schlüssel liegt außerhalb von ~/.ssh und kann laufenden Sitzungen nicht sicher hinzugefügt werden. Er gilt in neuen Terminalsitzungen.",
+  "已加入 {count} 个运行中的会话，可直接使用。": "Zu {count} laufenden Sitzung(en) hinzugefügt und sofort nutzbar.",
+  "部分运行中的会话未能加入此连接，可在新建的终端会话中使用。": "Einige laufende Sitzungen konnten diese Verbindung nicht übernehmen. Du kannst sie in einer neuen Terminalsitzung nutzen.",
+  "已保存，将在新建的终端会话中生效。": "Gespeichert. Gilt in neuen Terminalsitzungen."
 }

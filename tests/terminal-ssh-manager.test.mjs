@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash, randomBytes, createCipheriv, createDecipheriv } from 'node:crypto';
-import { chmod, link, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { once } from 'node:events';
+import { chmod, copyFile, link, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createServer } from 'node:net';
@@ -21,6 +22,10 @@ const run = (command, args, options = {}) => new Promise((resolve, reject) => {
 });
 const code = expected => error => error.code === expected;
 const native = { skip: process.platform !== 'darwin' };
+const listed = ({ liveUpdate, liveEligible, ...connection }) => connection;
+const update = (status, sessions = 0, failed = 0, reason = null) => ({ status, sessions, failed, reason });
+const statePath = binding => path.join(path.dirname(binding.binDirectory), 'state.json');
+const stateOf = async binding => JSON.parse(await readFile(statePath(binding), 'utf8'));
 // Real authenticated encryption with an ephemeral fixture key; production uses
 // Electron safeStorage and never writes an application-owned encryption key.
 const fixturePasswordStorage = () => {
@@ -82,7 +87,7 @@ async function fixture(t, { real = false, passphrase = '', now = Date.now, execu
   return { root, dataDir, hostHome, hostSsh, keyDirectory, keyPath, hostKeyPath, hostPublicKey, knownHosts, manager, createManager, calls, select, save, selectPassword, savePassword, session, nodeExecutable };
 }
 
-function passwordBrokers(t, { beforeCreate = async () => {}, beforeDispose = async () => {} } = {}) {
+function passwordBrokers(t, { beforeCreate = async () => {}, beforeDispose = async () => {}, beforeAdd = () => {} } = {}) {
   const calls = [], servers = new Set();
   t.after(async () => { for (const server of servers) if (server.listening) await new Promise(resolve => server.close(resolve)); });
   const create = async options => {
@@ -93,7 +98,11 @@ function passwordBrokers(t, { beforeCreate = async () => {}, beforeDispose = asy
     await chmod(socket, 0o600);
     const call = { options, socket, passwords: new Map([...options.passwords].map(([alias, secret]) => [alias, Buffer.from(secret)])),
       disposed: false, isActive: options.isActive }; calls.push(call);
-    return { socket, async dispose() {
+    return { socket, addConnection(record, secret) {
+      beforeAdd(call, record);
+      if (secret) call.passwords.set(record.alias, Buffer.from(secret));
+      return () => { call.passwords.get(record.alias)?.fill(0); call.passwords.delete(record.alias); };
+    }, async dispose() {
       for (const secret of call.passwords.values()) secret.fill(0);
       await beforeDispose(call);
       if (server.listening) await new Promise(resolve => server.close(resolve));
@@ -111,8 +120,12 @@ function directTransports(t, { beforeDispose = async () => {} } = {}) {
     servers.add(server);
     await new Promise((resolve, reject) => { server.once('error', reject); server.listen(socket, resolve); });
     await chmod(socket, 0o600);
-    const call = { options, socket, disposed: false }; calls.push(call);
-    return { socket, token: 'a'.repeat(64), async dispose() {
+    const registered = new Map(options.connections.map(record => [record.alias, record]));
+    const call = { options, socket, registered, disposed: false }; calls.push(call);
+    return { socket, token: options.token, addConnection(record) {
+      registered.set(record.alias, record);
+      return () => registered.delete(record.alias);
+    }, async dispose() {
       await beforeDispose(call);
       if (server.listening) await new Promise(resolve => server.close(resolve));
       call.disposed = true;
@@ -196,9 +209,10 @@ test('unavailable saved routes remain in the immutable configured refusal set an
   const envConfig = path.join(f.root, 'environment-config'); await mkdir(envConfig, { mode: 0o700 });
   const binding = await selected.manager.createSession({ profileId: 'profile-a', sessionId: 'missing-route', proxyUrl,
     directories: { home: f.hostHome, config: envConfig } });
-  assert.equal(binding.describe().status, 'empty'); assert.equal(binding.environment.ENVARA_SSH_DIRECT_SOCKET, undefined);
-  const launcher = await readFile(path.join(path.dirname(binding.binDirectory), 'launch.mjs'), 'utf8');
-  assert.ok(launcher.includes(saved.alias)); assert.ok(launcher.includes('"profileId":"route-b"'));
+  assert.equal(binding.describe().status, 'empty'); await assert.rejects(lstat(binding.environment.ENVARA_SSH_DIRECT_SOCKET), { code: 'ENOENT' });
+  const [configured] = (await stateOf(binding)).configuredConnections;
+  assert.equal(configured.alias, saved.alias);
+  assert.deepEqual(configured.route, { kind: 'environment', profileId: 'route-b' });
   const result = await run(f.nodeExecutable, [path.join(path.dirname(binding.binDirectory), 'launch.mjs'), 'ssh', saved.alias],
     { env: { PATH: '/usr/bin:/bin', ENVARA_SSH_PROXY_URL: proxyUrl } }).catch(error => error);
   assert.match(result.stderr, /SSH_SAVED_CONNECTION_UNAVAILABLE/); await binding.dispose();
@@ -261,14 +275,16 @@ test('unknown-host configuration keeps environment trust persistent and configur
   const args = { profileId: 'profile-a', sessionId: 'locked-with-proxy', proxyUrl, directories: { home: envHome, config: envConfig } };
   const binding = await unlocked.createSession(args), publicDirectory = path.dirname(binding.binDirectory);
   assert.equal(binding.describe().status, 'empty'); assert.equal(binding.environment.ENVARA_SSH_PROXY_URL, proxyUrl);
-  assert.equal(binding.environment.ENVARA_SSH_DIRECT_SOCKET, undefined);
+  await assert.rejects(lstat(binding.environment.ENVARA_SSH_DIRECT_SOCKET), { code: 'ENOENT' });
   const config = await readFile(path.join(publicDirectory, 'environment-ssh-config'), 'utf8');
   for (const setting of ['StrictHostKeyChecking ask', 'IdentityAgent none', 'IdentityFile none', 'GlobalKnownHostsFile /dev/null', '--environment-targets', 'ForwardAgent no']) assert.ok(config.includes(setting), setting);
   const knownHosts = path.join(envConfig, 'ssh-known_hosts'); assert.ok(config.includes(knownHosts));
   assert.equal((await lstat(knownHosts)).mode & 0o777, 0o600);
   const launcher = await readFile(path.join(publicDirectory, 'launch.mjs'), 'utf8');
-  assert.ok(launcher.includes('configuredConnections')); assert.ok(launcher.includes(saved.alias)); assert.ok(launcher.includes('adHocConfigPath'));
-  assert.ok(!launcher.includes(proxyUrl)); assert.ok(launcher.includes('proxyUrl: process.env.ENVARA_SSH_PROXY_URL'));
+  assert.ok(launcher.includes(statePath(binding))); assert.ok(!launcher.includes(saved.alias));
+  const state = await stateOf(binding);
+  assert.equal(state.configuredConnections[0].alias, saved.alias); assert.equal(state.adHocConfigPath, path.join(publicDirectory, 'environment-ssh-config'));
+  assert.ok(!launcher.includes(proxyUrl)); assert.doesNotMatch(await readFile(statePath(binding), 'utf8'), /proxyUrl|fixture-user|fixture-password/);
   await writeFile(knownHosts, 'synthetic persistent host trust\n'); await binding.dispose();
   const next = await unlocked.createSession({ ...args, sessionId: 'locked-after-reopen' });
   assert.equal(await readFile(knownHosts, 'utf8'), 'synthetic persistent host trust\n'); await next.dispose();
@@ -322,15 +338,16 @@ test('selection is redacted, profile-bound, single-use, and persisted outside pr
   await assert.rejects(f.manager.save({ hostKeyConfirmed: true, id: 'profile-b', name: 'Fixture server', selectionToken: selected.selectionToken }), code('SSH_SELECTION_MISMATCH'));
   const saved = await f.manager.save({ hostKeyConfirmed: true, id: 'profile-a', name: '  Fixture server  ', selectionToken: selected.selectionToken });
   assert.equal(saved.name, 'Fixture server');
+  assert.equal(selected.liveEligible, false); assert.deepEqual(saved.liveUpdate, update('none'));
   assert.match(saved.alias, /^envara-[a-f0-9]{12}$/);
   assert.ok(!JSON.stringify(saved).includes(f.keyDirectory));
-  assert.deepEqual(await f.manager.list({ id: 'profile-a' }), { supported: true, connections: [saved] });
+  assert.deepEqual(await f.manager.list({ id: 'profile-a' }), { supported: true, connections: [listed(saved)] });
   assert.deepEqual(await f.manager.list({ id: 'profile-b' }), { supported: true, connections: [] });
   await assert.rejects(f.manager.save({ hostKeyConfirmed: true, id: 'profile-a', name: 'Replay', selectionToken: selected.selectionToken }), code('SSH_SELECTION_EXPIRED'));
   assert.equal((await lstat(f.manager.filename)).mode & 0o777, 0o600);
   assert.equal(f.manager.root, path.join(f.dataDir, 'terminal', 'ssh-access'));
   const reopened = f.createManager(); await reopened.ready;
-  assert.deepEqual(await reopened.list({ id: 'profile-a' }), { supported: true, connections: [saved] });
+  assert.deepEqual(await reopened.list({ id: 'profile-a' }), { supported: true, connections: [listed(saved)] });
   const duplicate = await f.select();
   await assert.rejects(f.manager.save({ hostKeyConfirmed: true, id: 'profile-a', name: 'Ｆｉｘｔｕｒｅ server', selectionToken: duplicate.selectionToken }), code('SSH_NAME_EXISTS'));
   await f.manager.remove({ id: 'profile-a', connectionId: saved.id });
@@ -349,7 +366,7 @@ test('selection expires and failed persistence retains the selection and previou
   await chmod(f.manager.filename, 0o644);
   await assert.rejects(f.manager.save({ hostKeyConfirmed: true, id: 'profile-a', name: 'Second', selectionToken: selected.selectionToken }), code('SSH_UNSAFE_PATH'));
   assert.equal(await readFile(f.manager.filename, 'utf8'), previous);
-  assert.deepEqual((await f.manager.list({ id: 'profile-a' })).connections, [saved]);
+  assert.deepEqual((await f.manager.list({ id: 'profile-a' })).connections, [listed(saved)]);
   await chmod(f.manager.filename, 0o600);
   await f.manager.save({ hostKeyConfirmed: true, id: 'profile-a', name: 'Second', selectionToken: selected.selectionToken });
   assert.equal((await f.manager.list({ id: 'profile-a' })).connections.length, 2);
@@ -360,7 +377,7 @@ test('password metadata is trust-bound and OS-encrypted persistence restores a n
   const f = await fixture(t, { createPasswordBroker: brokers.create, spawn: () => { throw new Error('Password-only sessions never start ssh-agent'); } });
   await assert.rejects(f.selectPassword({ port: 22 }), code('SSH_HOST_UNTRUSTED'));
   const selected = await f.selectPassword();
-  assert.equal(selected.authType, 'password'); assert.equal(Object.hasOwn(selected, 'keyLabel'), false);
+  assert.equal(selected.authType, 'password'); assert.equal(selected.liveEligible, true); assert.equal(Object.hasOwn(selected, 'keyLabel'), false);
   assert.deepEqual(selected.hostFingerprints.length, 1);
   await assert.rejects(f.manager.save({ hostKeyConfirmed: true, id: 'profile-b', name: 'Wrong scope', selectionToken: selected.selectionToken, password: 'synthetic' }), code('SSH_SELECTION_MISMATCH'));
   const saved = await f.manager.save({ hostKeyConfirmed: true, id: 'profile-a', name: 'Password fixture', selectionToken: selected.selectionToken, password: 'never-persist-this-synthetic-password' });
@@ -370,11 +387,11 @@ test('password metadata is trust-bound and OS-encrypted persistence restores a n
   assert.deepEqual(Object.keys(record).sort(), ['alias', 'authType', 'host', 'hostFingerprints', 'hostKeys', 'id', 'name', 'passwordCiphertext', 'port', 'route', 'trustSource', 'user'].sort());
   assert.ok(!bytes.includes('never-persist-this-synthetic-password')); assert.ok(!bytes.includes(f.keyDirectory));
   const reopened = f.createManager(); await reopened.ready;
-  assert.deepEqual((await reopened.list({ id: 'profile-a' })).connections, [saved]);
+  assert.deepEqual((await reopened.list({ id: 'profile-a' })).connections, [listed(saved)]);
   assert.equal(saved.passwordSaved, true);
   assert.equal(Object.hasOwn(saved, 'passwordCiphertext'), false);
   const session = await reopened.createSession({ profileId: 'profile-a', sessionId: 'locked', proxyUrl, nodeExecutable: f.nodeExecutable });
-  assert.equal(session.describe().status, 'ready'); assert.equal(session.agentSocket, null);
+  assert.equal(session.describe().status, 'ready'); await assert.rejects(lstat(session.agentSocket), { code: 'ENOENT' });
   assert.equal(session.environment.SSH_AUTH_SOCK, undefined); assert.equal(session.environment.ENVARA_SSH_PROXY_URL, proxyUrl);
   assert.ok(session.protectedPaths.every(value => typeof value === 'string'));
   await session.dispose();
@@ -402,7 +419,7 @@ test('password sessions use an app-lifetime private broker without key agents or
   const secret = 'synthetic-manager-password-unique', saved = await f.savePassword({ password: secret });
   time += 30 * 60 * 1000;
   const session = await f.session();
-  assert.equal(session.describe().status, 'ready'); assert.equal(session.agentSocket, null);
+  assert.equal(session.describe().status, 'ready'); await assert.rejects(lstat(session.agentSocket), { code: 'ENOENT' });
   assert.equal(session.describe().expiresAt, null);
   assert.equal(session.describe().connections[0].expiresAt, null);
   assert.equal(session.describe().connections[0].authType, 'password');
@@ -410,7 +427,7 @@ test('password sessions use an app-lifetime private broker without key agents or
   assert.equal(broker.passwords.get(saved.alias).toString(), secret); assert.equal(broker.isActive(), true);
   assert.equal(broker.options.expiresAt, null);
   assert.ok(broker.options.passwords.get(saved.alias).every(value => value === 0));
-  assert.equal(broker.options.proxyUrl, proxyUrl); assert.deepEqual(session.allowedSockets, [broker.socket, session.environment.ENVARA_SSH_DIRECT_SOCKET]);
+  assert.equal(broker.options.proxyUrl, proxyUrl); assert.deepEqual(session.allowedSockets, [session.agentSocket, broker.socket, session.environment.ENVARA_SSH_DIRECT_SOCKET]);
   assert.equal(broker.options.transportSocket, session.environment.ENVARA_SSH_DIRECT_SOCKET);
   assert.equal(broker.options.directToken, session.environment.ENVARA_SSH_DIRECT_TOKEN);
   assert.equal(session.environment.SSH_AUTH_SOCK, undefined); assert.ok(!JSON.stringify(session.environment).includes(secret));
@@ -418,7 +435,8 @@ test('password sessions use an app-lifetime private broker without key agents or
   for (const line of ['IdentityFile none', 'IdentityAgent none', 'PreferredAuthentications password', 'PubkeyAuthentication no', 'PermitLocalCommand no', 'EnableEscapeCommandline no', 'EscapeChar none']) assert.ok(config.includes(line), line);
   assert.ok(!config.includes('undefined'));
   const launcher = await readFile(path.join(publicDirectory, 'launch.mjs'), 'utf8');
-  assert.ok(launcher.includes(broker.socket)); assert.ok(launcher.includes(saved.alias));
+  assert.ok(launcher.includes(statePath(session)));
+  assert.deepEqual((await stateOf(session)).passwordBroker, { socket: broker.socket, aliases: [saved.alias] });
   for (const entry of await readdir(publicDirectory, { withFileTypes: true })) if (entry.isFile()) assert.ok(!(await readFile(path.join(publicDirectory, entry.name), 'utf8')).includes(secret));
   await session.dispose(); assert.equal(broker.disposed, true); assert.equal(broker.isActive(), false);
   assert.ok(broker.options.passwords.get(saved.alias).every(value => value === 0));
@@ -438,7 +456,9 @@ test('password unlock cannot mutate active leases; duplicates have independent b
   await assert.rejects(f.manager.setPassword({ id: 'profile-a', connectionId: saved.id, password: 'synthetic-replacement' }), code('SSH_CONNECTION_IN_USE'));
   await assert.rejects(f.manager.remove({ id: 'profile-a', connectionId: saved.id }), code('SSH_CONNECTION_IN_USE'));
   const selected = await f.selectPassword();
-  await assert.rejects(f.manager.save({ hostKeyConfirmed: true, id: 'profile-a', name: 'Another', selectionToken: selected.selectionToken, password: 'synthetic' }), code('SSH_CONNECTION_IN_USE'));
+  const added = await f.manager.save({ hostKeyConfirmed: true, id: 'profile-a', name: 'Another', selectionToken: selected.selectionToken, password: 'synthetic' });
+  assert.deepEqual(added.liveUpdate, update('applied', 2));
+  assert.ok([first, second].every(binding => binding.describe().connections.some(record => record.alias === added.alias)));
   await first.dispose(); assert.equal(second.describe().status, 'ready');
   assert.equal(brokers.calls[1].passwords.get(saved.alias).toString(), 'synthetic-first-password');
   await second.dispose();
@@ -451,6 +471,226 @@ test('password unlock cannot mutate active leases; duplicates have independent b
   await f.manager.close(); assert.equal(next.describe().status, 'closed');
   assert.ok(brokers.calls[2].options.passwords.get(saved.alias).every(value => value === 0));
   assert.equal((await f.manager.list({ id: 'profile-a' })).connections[0].passwordReady, false);
+});
+
+test('an empty lease starts its reserved password and transport sockets and pins the hot-added alias to its route', async t => {
+  const brokers = passwordBrokers(t), relays = directTransports(t);
+  const f = await fixture(t, { createPasswordBroker: brokers.create, createDirectTransport: relays.create });
+  const { manager, handles } = selectedRoutes(f);
+  const binding = await manager.createSession({ profileId: 'profile-a', sessionId: 'hot-password', proxyUrl });
+  const [agent, command, transport] = binding.allowedSockets;
+  assert.equal(agent, binding.allowedAgentSocket);
+  for (const socket of binding.allowedSockets) await assert.rejects(lstat(socket), { code: 'ENOENT' });
+  const prepared = await manager.preparePassword({ id: 'profile-a', ...target, route: { kind: 'environment', profileId: 'route-b' } });
+  const saved = await manager.save({ id: 'profile-a', name: 'Hot password', selectionToken: prepared.selectionToken,
+    password: 'synthetic-hot-password', hostKeyConfirmed: true });
+  assert.deepEqual(saved.liveUpdate, update('applied', 1));
+  assert.deepEqual(binding.describe().connections.map(record => record.alias), [saved.alias]);
+  const state = await stateOf(binding);
+  assert.deepEqual(state.passwordBroker, { socket: command, aliases: [saved.alias] });
+  assert.equal(state.childEnvironment.directSocket, transport);
+  assert.equal(state.childEnvironment.directToken, binding.environment.ENVARA_SSH_DIRECT_TOKEN);
+  assert.equal(brokers.calls[0].passwords.get(saved.alias).toString(), 'synthetic-hot-password');
+  assert.deepEqual(relays.calls[0].registered.get(saved.alias), { alias: saved.alias, host, port: target.port });
+  assert.throws(() => relays.calls[0].options.openConnection({ alias: saved.alias, target: { host, port: 22 } }), code('SSH_ROUTE_UNAVAILABLE'));
+  const config = await readFile(binding.environment.ENVARA_SSH_CONFIG, 'utf8');
+  assert.match(config, /Host \*\n  ProxyCommand \/usr\/bin\/false\n$/);
+  assert.match(config, new RegExp(`--alias ${saved.alias}`));
+  const cli = path.join(binding.binDirectory, 'envara-ssh');
+  const discovery = await run(cli, ['list', '--json'], { env: { ENVARA_SSH_CONFIG: '/dev/null' } });
+  assert.deepEqual(JSON.parse(discovery.stdout), binding.describe());
+  for (const filename of ['config', 'known_hosts', 'connections.json', 'targets.json', 'state.json']) {
+    assert.equal((await lstat(path.join(path.dirname(binding.binDirectory), filename))).mode & 0o777, 0o400);
+  }
+  assert.equal((await lstat(path.dirname(binding.binDirectory))).mode & 0o777, 0o500);
+  await assert.rejects(lstat(agent), { code: 'ENOENT' });
+  const context = handles.find(item => item.sessionId === 'hot-password');
+  context.active = false;
+  assert.equal(binding.describe().status, 'unavailable');
+  assert.equal(brokers.calls[0].options.isConnectionActive(saved.alias), false);
+  assert.equal(relays.calls[0].options.isActive(saved.alias), false);
+  assert.throws(() => relays.calls[0].options.openConnection({ alias: saved.alias, target: { host, port: target.port } }), code('SSH_ROUTE_UNAVAILABLE'));
+});
+
+test('a failed live registration rolls back only its lease and retains the saved record', async t => {
+  let failedSocket;
+  const brokers = passwordBrokers(t, { beforeAdd(call) { if (call.socket === failedSocket) throw new Error('Fixture registration failure'); } });
+  const relays = directTransports(t), f = await fixture(t, { createPasswordBroker: brokers.create, createDirectTransport: relays.create });
+  const original = await f.savePassword();
+  const config = path.join(f.hostHome, 'config'); await mkdir(config, { mode: 0o700 });
+  const first = await f.session({ directories: { config } }), second = await f.session({ sessionId: 'second-live-lease' });
+  failedSocket = brokers.calls[0].socket;
+  const saved = await f.savePassword({ name: 'Partially applied', user: 'new-user' });
+  assert.deepEqual(saved.liveUpdate, update('partial', 1, 1, 'SSH_LIVE_UPDATE_FAILED'));
+  assert.deepEqual(first.describe().connections.map(record => record.alias), [original.alias]);
+  assert.deepEqual(second.describe().connections.map(record => record.alias), [original.alias, saved.alias]);
+  assert.deepEqual((await f.manager.list({ id: 'profile-a' })).connections, [listed(original), listed(saved)]);
+  assert.equal(brokers.calls.length, 2); assert.equal(brokers.calls[0].disposed, false);
+  assert.equal(brokers.calls[0].passwords.has(saved.alias), false);
+  assert.equal(relays.calls[0].registered.has(saved.alias), false);
+  assert.equal(relays.calls[1].registered.has(saved.alias), true);
+  const state = await stateOf(first);
+  assert.deepEqual(state.passwordBroker.aliases, [original.alias]);
+  assert.deepEqual(state.configuredConnections.map(record => record.alias), [original.alias, saved.alias]);
+  assert.ok(state.adHocConfigPath);
+  assert.equal((await readFile(first.environment.ENVARA_SSH_CONFIG, 'utf8')).includes(saved.alias), false);
+  await assert.rejects(run(path.join(first.binDirectory, 'ssh'), [saved.alias]), error => /SSH_SAVED_CONNECTION_UNAVAILABLE/.test(error.stderr));
+  await assert.rejects(run(path.join(first.binDirectory, 'ssh'), ['-p2222', `${saved.user}@${saved.host}`], { env: first.environment }),
+    error => /SSH_SAVED_CONNECTION_UNAVAILABLE/.test(error.stderr));
+});
+
+test('a save that overlaps lease setup reaches the starting lease and later snapshots', async t => {
+  let entered, resume;
+  const settingUp = new Promise(resolve => { entered = resolve; });
+  const pause = new Promise(resolve => { resume = resolve; });
+  const brokers = passwordBrokers(t, { beforeCreate: async () => { entered(); await pause; } });
+  const f = await fixture(t, { createPasswordBroker: brokers.create });
+  await f.savePassword();
+  const starting = f.session(); await settingUp;
+  const saving = f.savePassword({ name: 'Saved during setup' }); resume();
+  const [binding, saved] = await Promise.all([starting, saving]);
+  assert.deepEqual(saved.liveUpdate, update('applied', 1));
+  assert.ok(binding.describe().connections.some(record => record.alias === saved.alias));
+  const later = await f.session({ sessionId: 'after-the-save' });
+  assert.ok(later.describe().connections.some(record => record.alias === saved.alias));
+});
+
+test('a native agent starts lazily, retains same-key constraints and defers outside keys to a new session', native, async t => {
+  const f = await fixture(t, { real: true });
+  const keyPath = path.join(f.hostSsh, 'live-fixture');
+  await copyFile(f.keyPath, keyPath); await copyFile(`${f.keyPath}.pub`, `${keyPath}.pub`);
+  const binding = await f.session();
+  assert.equal(binding.environment.SSH_AUTH_SOCK, undefined);
+  await assert.rejects(lstat(binding.agentSocket), { code: 'ENOENT' });
+  const calls = [], execute = f.manager.execute;
+  f.manager.execute = async (command, args, options) => { calls.push({ command, args }); return execute(command, args, options); };
+  assert.equal((await f.select({ keyPath })).liveEligible, true);
+  const first = await f.save({ keyPath });
+  assert.deepEqual(first.liveUpdate, update('applied', 1));
+  assert.ok((await lstat(binding.agentSocket)).isSocket());
+  assert.equal(binding.environment.SSH_AUTH_SOCK, undefined);
+  const config = await run('/usr/bin/ssh', ['-G', '-F', binding.environment.ENVARA_SSH_CONFIG, first.alias]);
+  assert.ok(config.stdout.split('\n').includes(`identityagent ${binding.agentSocket}`));
+  assert.ok((await lstat(binding.environment.ENVARA_SSH_DIRECT_SOCKET)).isSocket());
+  await assert.rejects(lstat(binding.allowedSockets[1]), { code: 'ENOENT' });
+  const second = await f.save({ keyPath, name: 'Same key', user: 'another' });
+  assert.deepEqual(second.liveUpdate, update('applied', 1));
+  const addCalls = calls.filter(call => call.command === '/usr/bin/ssh-add' && call.args.includes('-q'));
+  assert.deepEqual(addCalls.map(call => call.args.slice(4, -1)), [
+    ['-h', `${first.user}@${first.alias}`],
+    ['-h', `${first.user}@${first.alias}`, '-h', `${second.user}@${second.alias}`],
+  ]);
+  assert.deepEqual(binding.describe().connections.map(record => record.alias), [first.alias, second.alias]);
+  const before = await stateOf(binding);
+  const outside = await f.save({ name: 'Outside key' });
+  assert.deepEqual(outside.liveUpdate, update('deferred', 0, 0, 'SSH_KEY_OUTSIDE_PROTECTED'));
+  const after = await stateOf(binding);
+  assert.deepEqual(after.manifest, before.manifest);
+  assert.deepEqual(after.configuredConnections.map(record => record.alias), [first.alias, second.alias, outside.alias]);
+  const next = await f.session({ sessionId: 'new-outside-key-lease' });
+  assert.ok(next.describe().connections.some(record => record.alias === outside.alias));
+});
+
+test('a stale public sidecar cannot change the original native agent constraints or load the rejected destination', native, async t => {
+  const f = await fixture(t, { real: true });
+  const original = await f.save();
+  const binding = await f.session();
+  const staleKey = path.join(f.hostSsh, 'stale-sidecar');
+  await copyFile(f.keyPath, staleKey);
+  await copyFile(`${f.hostKeyPath}.pub`, `${staleKey}.pub`);
+  const execute = f.manager.execute, agentCommands = [];
+  f.manager.execute = async (command, args, options) => {
+    if (command === '/usr/bin/ssh-add') agentCommands.push(args);
+    return execute(command, args, options);
+  };
+  const saved = await f.save({ name: 'Stale sidecar', user: 'new-user', keyPath: staleKey });
+  assert.notEqual(saved.keyFingerprint, original.keyFingerprint);
+  assert.deepEqual(saved.liveUpdate, update('partial', 0, 1, 'SSH_LIVE_UPDATE_FAILED'));
+  assert.deepEqual(agentCommands, [], 'the existing agent must retain its original constraints verbatim');
+  const state = await stateOf(binding);
+  assert.deepEqual(state.manifest.connections.map(record => record.alias), [original.alias]);
+  assert.deepEqual(state.configuredConnections.map(record => record.alias), [original.alias, saved.alias]);
+  assert.deepEqual(binding.describe().connections.map(record => record.alias), [original.alias]);
+  const env = f.manager.nativeEnvironment(path.dirname(binding.binDirectory), binding.agentSocket);
+  const loaded = await run('/usr/bin/ssh-add', ['-L'], { env });
+  assert.equal(parseSshPublicKey(loaded.stdout).fingerprint, original.keyFingerprint);
+  await assert.rejects(run('/usr/bin/ssh-add', ['-T', `${f.keyPath}.pub`], { env }), /agent refused operation/);
+});
+
+test('a post-add failure rebuilds every committed agent group and stops the agent if rebuild fails', native, async t => {
+  for (const failRebuild of [false, true]) await t.test(failRebuild ? 'stop after failed rebuild' : 'rebuild all constraints', async t => {
+    const relays = directTransports(t), brokers = passwordBrokers(t);
+    const f = await fixture(t, { real: true, createDirectTransport: relays.create, createPasswordBroker: brokers.create });
+    const first = await f.save(), second = await f.save({ name: 'Same key', user: 'same-key-user' });
+    const other = await f.save({ name: 'Other key', user: 'other-key-user', keyPath: f.hostKeyPath });
+    await f.savePassword({ user: 'password-user' });
+    const binding = await f.session(), lease = f.manager.sessions.get('session-a');
+    assert.equal(binding.environment.SSH_AUTH_SOCK, binding.agentSocket);
+    const liveKey = path.join(f.hostSsh, 'live-key');
+    await copyFile(f.keyPath, liveKey); await copyFile(`${f.keyPath}.pub`, `${liveKey}.pub`);
+    const execute = f.manager.execute, adds = [];
+    let failed = false, staged;
+    f.manager.execute = async (command, args, options) => {
+      if (command === '/usr/bin/ssh-add') {
+        adds.push(args);
+        if (args[0] === '-q' && !failed) {
+          staged = (await stateOf(binding)).manifest.connections.at(-1).alias;
+          assert.ok(relays.calls[0].registered.has(staged));
+          assert.equal(relays.calls[0].options.isActive(staged), false);
+          assert.ok((await readFile(binding.environment.ENVARA_SSH_CONFIG, 'utf8')).includes(staged));
+        }
+        if (args[0] === '-L' && !failed) { failed = true; throw new Error('Fixture post-add failure'); }
+        if (args[0] === '-D' && failRebuild) throw new Error('Fixture rebuild failure');
+      }
+      return execute(command, args, options);
+    };
+    const saved = await f.save({ name: 'Rejected constraint', user: 'rejected-user', keyPath: liveKey });
+    assert.equal(staged, saved.alias);
+    assert.deepEqual(saved.liveUpdate, update('partial', 0, 1, 'SSH_LIVE_UPDATE_FAILED'));
+    assert.deepEqual(adds.map(args => args[0]), failRebuild ? ['-q', '-L', '-D'] : ['-q', '-L', '-D', '-q', '-q', '-L']);
+    const constraints = records => records.flatMap(record => ['-h', `${record.user}@${record.alias}`]);
+    assert.deepEqual(adds[0].slice(4, -1), constraints([first, second, saved]));
+    assert.equal(relays.calls[0].registered.has(saved.alias), false);
+    const state = await stateOf(binding);
+    assert.equal(state.manifest.connections.some(record => record.alias === saved.alias), false);
+    assert.equal(state.configuredConnections.at(-1).alias, saved.alias);
+    if (failRebuild) {
+      assert.equal(lease.child, null);
+      assert.deepEqual(binding.describe().connections.filter(record => record.authType === 'publickey').map(record => record.status),
+        ['unavailable', 'unavailable', 'unavailable']);
+    } else {
+      assert.deepEqual(adds.slice(3, 5).map(args => args.slice(4, -1)), [constraints([first, second]), constraints([other])]);
+      const env = f.manager.nativeEnvironment(path.dirname(binding.binDirectory), binding.agentSocket);
+      const loaded = await run('/usr/bin/ssh-add', ['-L'], { env });
+      assert.deepEqual(loaded.stdout.trim().split('\n').map(value => parseSshPublicKey(value).fingerprint).sort(),
+        [first.keyFingerprint, other.keyFingerprint].sort());
+    }
+  });
+});
+
+test('disposing a lease stops its native agent while a completed hot-add command is still pending', { ...native, timeout: 5000 }, async t => {
+  const f = await fixture(t, { real: true });
+  await f.save();
+  const binding = await f.session(), child = f.manager.sessions.get('session-a').child;
+  const liveKey = path.join(f.hostSsh, 'live-key');
+  await copyFile(f.keyPath, liveKey); await copyFile(`${f.keyPath}.pub`, `${liveKey}.pub`);
+  let entered, release;
+  const added = new Promise(resolve => { entered = resolve; });
+  const barrier = new Promise(resolve => { release = resolve; });
+  const execute = f.manager.execute;
+  f.manager.execute = async (command, args, options) => {
+    const result = await execute(command, args, options);
+    if (command === '/usr/bin/ssh-add' && args[0] === '-q') { entered(); await barrier; }
+    return result;
+  };
+  const saving = f.save({ name: 'Interrupted hot add', user: 'new-user', keyPath: liveKey });
+  await Promise.race([added, saving.then(() => assert.fail('hot-add did not reach the native agent'))]);
+  const stopped = once(child, 'exit', { signal: AbortSignal.timeout(2000) });
+  const disposal = binding.dispose();
+  try { await stopped; } finally { release(); }
+  assert.deepEqual((await saving).liveUpdate, update('partial', 0, 1, 'SSH_LIVE_UPDATE_FAILED'));
+  await disposal;
+  await assert.rejects(lstat(binding.agentSocket), { code: 'ENOENT' });
 });
 
 test('password launch and unlock revalidate exact host trust, including changed and revoked keys', async t => {
@@ -571,13 +811,13 @@ test('elapsed time never revokes a password grant but explicit revocation cannot
   assert.equal(original.isActive(), true);
   f.manager.clearPassword(saved.id);
   assert.ok(originalGrant.secret.every(value => value === 0));
-  assert.equal(original.isActive(), false);
+  assert.equal(original.options.isConnectionActive(saved.alias), false);
   assert.equal(session.describe().status, 'unavailable'); assert.equal(session.describe().expiresAt, null);
   assert.equal((await f.manager.list({ id: 'profile-a' })).connections[0].passwordReady, false);
   // Model an independent new authorization without assigning it to the old lease.
   f.manager.grantPassword(saved.id, Buffer.from('synthetic-later-grant'));
   assert.equal((await f.manager.list({ id: 'profile-a' })).connections[0].passwordReady, true);
-  assert.equal(original.isActive(), false); assert.equal(session.describe().status, 'unavailable');
+  assert.equal(original.options.isConnectionActive(saved.alias), false); assert.equal(session.describe().status, 'unavailable');
   await session.dispose();
   const replacement = await f.session({ sessionId: 'new-authorization' });
   assert.equal(brokers.calls[1].isActive(), true); assert.equal(replacement.describe().status, 'ready');
@@ -695,8 +935,8 @@ test('protects selected keys across environments without starting an agent for e
   await writeFile(`${secondKey}.pub`, `${publicKey('second-client')}\n`, { mode: 0o644 });
   await f.select({ id: 'profile-b', keyPath: secondKey });
   const session = await f.session({ profileId: 'profile-c' });
-  assert.ok(path.isAbsolute(session.binDirectory)); assert.equal(session.agentSocket, null);
-  assert.equal(session.environment.SSH_AUTH_SOCK, undefined); assert.equal(session.environment.ENVARA_SSH_PROXY_URL, undefined);
+  assert.ok(path.isAbsolute(session.binDirectory)); await assert.rejects(lstat(session.agentSocket), { code: 'ENOENT' });
+  assert.equal(session.environment.SSH_AUTH_SOCK, undefined); assert.equal(session.environment.ENVARA_SSH_PROXY_URL, proxyUrl);
   assert.ok(path.isAbsolute(session.environment.ENVARA_SSH_CONFIG));
   assert.ok(path.isAbsolute(session.environment.ENVARA_SSH_CONNECTIONS));
   assert.equal(session.describe().status, 'empty'); assert.equal(session.describe().available, false);
@@ -710,11 +950,22 @@ test('protects selected keys across environments without starting an agent for e
   }
   assert.equal(f.manager.sessions.size, 1);
   assert.equal([...f.manager.sessions.values()][0].child, null);
-  // Discovery describes the loaded session, not later additions to the store.
-  await f.save({ hostKeyConfirmed: true, id: 'profile-c', name: 'Added after session creation' });
+  const config = path.join(f.hostHome, 'config'); await mkdir(config, { mode: 0o700 });
+  const withAdHoc = await f.session({ profileId: 'profile-c', sessionId: 'with-ad-hoc', directories: { config } });
+  // A running fence cannot grow to cover a private key outside the host SSH directory.
+  const deferred = await f.save({ hostKeyConfirmed: true, id: 'profile-c', name: 'Added after session creation' });
+  assert.deepEqual(deferred.liveUpdate, update('deferred', 0, 0, 'SSH_KEY_OUTSIDE_PROTECTED'));
   assert.equal((await f.manager.list({ id: 'profile-c' })).connections.length, 1);
   assert.equal(session.describe().status, 'empty');
   assert.equal(JSON.parse((await run(cli, ['list', '--json'], { env })).stdout).status, 'empty');
+  for (const binding of [session, withAdHoc]) {
+    const state = await stateOf(binding);
+    assert.deepEqual(state.configuredConnections.map(record => record.alias), [deferred.alias]);
+    assert.deepEqual(state.manifest.connections, []);
+    await assert.rejects(run(path.join(binding.binDirectory, 'ssh'), ['-p2222', `${deferred.user}@${deferred.host}`], { env: binding.environment }),
+      error => /SSH_SAVED_CONNECTION_UNAVAILABLE/.test(error.stderr));
+  }
+  await withAdHoc.dispose();
   for (const protectedPath of [f.hostSsh, f.manager.root, f.manager.agentRoot, f.keyPath, secondKey]) assert.ok(session.protectedPaths.includes(protectedPath));
   const publicDirectory = path.dirname(session.binDirectory);
   assert.equal((await lstat(publicDirectory)).mode & 0o777, 0o500);
@@ -899,7 +1150,7 @@ test('mixed authentication keeps both methods available without timers and isola
   assert.equal(revoked.status, 'ready');
   assert.equal(revoked.connections.find(record => record.alias === key.alias).status, 'ready');
   assert.equal(revoked.connections.find(record => record.alias === password.alias).status, 'unavailable');
-  assert.equal(brokers.calls[0].isActive(), false);
+  assert.equal(brokers.calls[0].options.isConnectionActive(password.alias), false);
   await session.dispose(); assert.equal(brokers.calls[0].disposed, true);
 });
 
@@ -908,7 +1159,7 @@ test('encrypted native keys fail without prompting, retain stored connections, a
   await assert.rejects(f.session(), code('SSH_KEY_LOCKED'));
   assert.equal(f.manager.sessions.size, 0);
   assert.deepEqual(await readdir(f.manager.agentRoot), []);
-  assert.deepEqual((await f.manager.list({ id: 'profile-a' })).connections, [saved]);
+  assert.deepEqual((await f.manager.list({ id: 'profile-a' })).connections, [listed(saved)]);
   assert.ok((await lstat(f.keyPath)).isFile());
 });
 
@@ -959,11 +1210,12 @@ test('revoked host trust is checked again before native agent startup', native, 
 test('cleanup refuses substituted directories and can retry without changing unrelated permissions', native, async t => {
   const f = await fixture(t, { real: true }); await f.save(); const session = await f.session();
   const publicDirectory = path.dirname(session.binDirectory), savedDirectory = `${publicDirectory}-owned`, outside = path.join(f.root, 'outside');
-  await mkdir(outside, { mode: 0o500 }); await rename(publicDirectory, savedDirectory); await symlink(outside, publicDirectory);
+  await mkdir(outside, { mode: 0o500 });
+  await chmod(publicDirectory, 0o700); await rename(publicDirectory, savedDirectory); await symlink(outside, publicDirectory);
   await assert.rejects(session.dispose(), code('SSH_CLEANUP_FAILED'));
   assert.equal((await lstat(outside)).mode & 0o777, 0o500);
   assert.equal(f.manager.sessions.size, 1);
-  await rm(publicDirectory); await rename(savedDirectory, publicDirectory); await session.dispose();
+  await rm(publicDirectory); await rename(savedDirectory, publicDirectory); await chmod(publicDirectory, 0o500); await session.dispose();
   assert.equal(f.manager.sessions.size, 0);
   assert.equal((await lstat(outside)).mode & 0o777, 0o500);
 });
@@ -1014,7 +1266,7 @@ test('forget is durable, preserves connection trust, blocks active sessions and 
   await session.dispose();
   const before = f.manager.passwordGrant(saved.id).secret;
   const forgotten = await f.manager.forgetPassword({ id: 'profile-a', connectionId: saved.id });
-  assert.deepEqual(forgotten, { ...saved, passwordReady: false, passwordSaved: false });
+  assert.deepEqual(forgotten, { ...listed(saved), passwordReady: false, passwordSaved: false });
   assert.ok(before.every(byte => byte === 0));
   const restored = f.createManager(); await restored.ready;
   assert.deepEqual((await restored.list({ id: 'profile-a' })).connections, [forgotten]);
@@ -1040,7 +1292,7 @@ test('unavailable secure storage refuses writes and never destroys saved ciphert
   assert.equal(await readFile(f.manager.filename, 'utf8'), original);
   assert.equal(f.manager.passwordGrant(saved.id).secret.toString(), 'synthetic-password-only');
   const restored = f.createManager(); await restored.ready;
-  assert.deepEqual((await restored.list({ id: 'profile-a' })).connections, [{ ...saved, passwordReady: false }]);
+  assert.deepEqual((await restored.list({ id: 'profile-a' })).connections, [{ ...listed(saved), passwordReady: false }]);
   assert.equal(await readFile(f.manager.filename, 'utf8'), original);
   // Do not repeatedly invoke OS decryption for the same locked credential.
   available = true; await restored.list({ id: 'profile-a' }); assert.equal(reads, 0);
@@ -1070,7 +1322,7 @@ test('legacy password records remain readable without credentials and gain encry
   const document = JSON.parse(await readFile(f.manager.filename, 'utf8')); delete document.profiles[0].connections[0].passwordCiphertext;
   const original = JSON.stringify(document); await writeFile(f.manager.filename, original);
   const restored = f.createManager(); await restored.ready;
-  assert.deepEqual((await restored.list({ id: 'profile-a' })).connections, [{ ...saved, passwordSaved: false, passwordReady: false }]);
+  assert.deepEqual((await restored.list({ id: 'profile-a' })).connections, [{ ...listed(saved), passwordSaved: false, passwordReady: false }]);
   assert.equal(await readFile(f.manager.filename, 'utf8'), original);
   await restored.setPassword({ id: 'profile-a', connectionId: saved.id, password: 'synthetic-migrated-secret' });
   assert.equal((await f.createManager().list({ id: 'profile-a' })).connections[0].passwordReady, true);

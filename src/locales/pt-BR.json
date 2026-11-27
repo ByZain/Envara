@@ -1078,5 +1078,11 @@
   "尚未授权 SSH 连接。保存配置不会自动连接服务器。": "Ainda não há conexões SSH autorizadas. Salvar as configurações não conecta automaticamente a um servidor.",
   "常用写法": "Comando comum",
   "登录钥匙串已锁定。终端仍可使用；需要钥匙串的登录操作请在解锁后重试。": "As chaves de início de sessão estão bloqueadas. Você pode continuar usando o terminal; desbloqueie-as antes de tentar novamente os logins que precisam delas.",
-  "未找到默认钥匙串。终端仍可使用；请检查 macOS 钥匙串后新建终端。": "Nenhum conjunto de chaves padrão foi encontrado. Você pode continuar usando o terminal; verifique o Acesso às Chaves do macOS e abra um novo terminal."
+  "未找到默认钥匙串。终端仍可使用；请检查 macOS 钥匙串后新建终端。": "Nenhum conjunto de chaves padrão foi encontrado. Você pode continuar usando o terminal; verifique o Acesso às Chaves do macOS e abra um novo terminal.",
+  "会话运行中：新增的连接会立即加入；更新密码、忘记密码或移除连接需先结束会话。": "Há sessões em andamento: novas conexões entram nelas na hora. Encerre as sessões antes de atualizar ou esquecer uma senha ou remover uma conexão.",
+  "保存后，运行中的会话可经本机网络直连此主机，远端会看到本机出口 IP。": "Depois de salvar, as sessões em andamento podem acessar este host diretamente pela rede local, e o host remoto verá o IP de saída local.",
+  "此私钥不在 ~/.ssh 中，运行中的会话无法安全加入，将在新建的终端会话中生效。": "Esta chave privada está fora de ~/.ssh, então não pode ser adicionada com segurança às sessões em andamento. Ela vale para novas sessões de terminal.",
+  "已加入 {count} 个运行中的会话，可直接使用。": "Adicionada a {count} sessão(ões) em andamento e pronta para uso.",
+  "部分运行中的会话未能加入此连接，可在新建的终端会话中使用。": "Algumas sessões em andamento não conseguiram adicionar esta conexão. Você pode usá-la em uma nova sessão de terminal.",
+  "已保存，将在新建的终端会话中生效。": "Salva. Vale para novas sessões de terminal."
 }

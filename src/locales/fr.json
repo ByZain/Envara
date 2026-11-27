@@ -1078,5 +1078,11 @@
   "尚未授权 SSH 连接。保存配置不会自动连接服务器。": "Aucune connexion SSH n’est encore autorisée. Enregistrer la configuration ne connecte pas automatiquement à un serveur.",
   "常用写法": "Commande habituelle",
   "登录钥匙串已锁定。终端仍可使用；需要钥匙串的登录操作请在解锁后重试。": "Le trousseau de session est verrouillé. Vous pouvez continuer à utiliser le terminal ; déverrouillez-le avant de réessayer les connexions qui en ont besoin.",
-  "未找到默认钥匙串。终端仍可使用；请检查 macOS 钥匙串后新建终端。": "Aucun trousseau par défaut n’a été trouvé. Vous pouvez continuer à utiliser le terminal ; vérifiez Trousseaux d’accès dans macOS, puis ouvrez un nouveau terminal."
+  "未找到默认钥匙串。终端仍可使用；请检查 macOS 钥匙串后新建终端。": "Aucun trousseau par défaut n’a été trouvé. Vous pouvez continuer à utiliser le terminal ; vérifiez Trousseaux d’accès dans macOS, puis ouvrez un nouveau terminal.",
+  "会话运行中：新增的连接会立即加入；更新密码、忘记密码或移除连接需先结束会话。": "Des sessions sont en cours : les nouvelles connexions y sont ajoutées immédiatement. Terminez les sessions avant de mettre à jour ou d’oublier un mot de passe, ou de retirer une connexion.",
+  "保存后，运行中的会话可经本机网络直连此主机，远端会看到本机出口 IP。": "Après l’enregistrement, les sessions en cours peuvent joindre cet hôte directement via le réseau local ; l’hôte distant voit l’IP de sortie locale.",
+  "此私钥不在 ~/.ssh 中，运行中的会话无法安全加入，将在新建的终端会话中生效。": "Cette clé privée se trouve hors de ~/.ssh : elle ne peut pas être ajoutée en toute sécurité aux sessions en cours. Elle s’appliquera aux nouvelles sessions de terminal.",
+  "已加入 {count} 个运行中的会话，可直接使用。": "Ajoutée à {count} session(s) en cours, prête à l’emploi.",
+  "部分运行中的会话未能加入此连接，可在新建的终端会话中使用。": "Certaines sessions en cours n’ont pas pu ajouter cette connexion. Vous pouvez l’utiliser dans une nouvelle session de terminal.",
+  "已保存，将在新建的终端会话中生效。": "Enregistrée. Elle s’appliquera aux nouvelles sessions de terminal."
 }

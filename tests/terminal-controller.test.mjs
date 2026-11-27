@@ -215,11 +215,12 @@ function sshFixture(pickSSHIdentity) {
   f.terminal.listTerminalSshConnections = async args => { calls.push(['list', args]); return { supported: true, connections: [publicConnection] }; };
   const signals = [];
   const publicArguments = ({ signal, ...args }) => { assert(signal instanceof AbortSignal); signals.push(signal); return args; };
-  f.terminal.prepareTerminalSshIdentity = async args => { calls.push(['prepare', publicArguments(args)]); return { ...publicConnection, selectionToken: 'manager-token', keyPath: '/never-public/key', privateBytes: 'not-public' }; };
-  f.terminal.prepareTerminalSshPassword = async args => { calls.push(['prepare-password', publicArguments(args)]); return { ...publicConnection, authType: 'password', selectionToken: 'manager-password-token', password: 'synthetic-hidden-value' }; };
+  f.terminal.prepareTerminalSshIdentity = async args => { calls.push(['prepare', publicArguments(args)]); return { ...publicConnection, selectionToken: 'manager-token', keyPath: '/never-public/key', privateBytes: 'not-public', liveEligible: false }; };
+  f.terminal.prepareTerminalSshPassword = async args => { calls.push(['prepare-password', publicArguments(args)]); return { ...publicConnection, authType: 'password', selectionToken: 'manager-password-token', password: 'synthetic-hidden-value', liveEligible: true }; };
   f.terminal.setTerminalSshPassword = async args => { calls.push(['set-password', args]); };
   f.terminal.forgetTerminalSshPassword = async args => { calls.push(['forget-password', args]); };
-  f.terminal.saveTerminalSshConnection = async args => { calls.push(['save', args]); return publicConnection; };
+  f.terminal.saveTerminalSshConnection = async args => { calls.push(['save', args]); return { supported: true,
+    connections: [{ ...publicConnection, keyPath: '/never-public/key' }], liveUpdate: { status: 'none', sessions: 0, failed: 0, reason: null, routeCredentials: 'not-public' } }; };
   f.terminal.removeTerminalSshConnection = async args => { calls.push(['remove', args]); return { removed: true }; };
   return { ...f, calls, signals, publicArguments, sourceWindow, context: { window: sourceWindow }, publicConnection,
     request: { id: 'prof_a', host: 'server.example', port: 2222, user: 'fixture' } };
@@ -239,6 +240,7 @@ test('SSH listing and native key selection expose only public metadata and a win
   assert.notEqual(prepared.selectionToken, 'manager-token');
   assert.equal(Object.hasOwn(prepared, 'keyPath'), false);
   assert.equal(Object.hasOwn(prepared, 'privateBytes'), false);
+  assert.equal(prepared.liveEligible, false);
   assert.deepEqual(prepared.hostFingerprints, ['SHA256:fixture-host']);
   assert.deepEqual(f.calls.find(([type]) => type === 'pick'), ['pick', f.request, f.sourceWindow]);
   assert.deepEqual(f.calls.find(([type]) => type === 'prepare'), ['prepare', { ...f.request, keyPath: '/native-picker/fixture_key', route: { kind: 'environment', profileId: 'prof_a' } }]);
@@ -247,7 +249,7 @@ test('SSH listing and native key selection expose only public metadata and a win
   assert.deepEqual(saved, { supported: true, connections: [{ ...f.publicConnection, route: { kind: 'host' } }], routeOptions: [
       { route: { kind: 'host' }, label: '本机网络', available: true },
       { route: { kind: 'environment', profileId: 'prof_a' }, label: '工作环境', available: true },
-    ], defaultRoute: { kind: 'environment', profileId: 'prof_a' } });
+    ], defaultRoute: { kind: 'environment', profileId: 'prof_a' }, liveUpdate: { status: 'none', sessions: 0, failed: 0, reason: null } });
   assert.deepEqual(f.calls.find(([type]) => type === 'save'), ['save', { id: 'prof_a', name: 'Saved name', selectionToken: 'manager-token', hostKeyConfirmed: true }]);
   await assert.rejects(f.controller.dispatch('saveTerminalSshConnection', { hostKeyConfirmed: true, id: 'prof_a', name: 'Again', selectionToken: prepared.selectionToken }, f.context), { code: 'SSH_SELECTION_EXPIRED' });
 });
@@ -266,23 +268,27 @@ test('SSH selections cannot cross windows or environments and cannot be supplied
   assert.equal(f.calls.filter(([type]) => type === 'save').length, 1, 'a rejected foreign window does not consume the owner’s token');
 });
 
-test('active SSH configuration is read-only while selection remains available and becomes savable after sessions close', async () => {
+test('SSH saves remain available while starting, running or closing, but removal still requires an idle environment', async () => {
   const f = sshFixture();
-  const prepared = await f.controller.dispatch('prepareTerminalSshIdentity', f.request, f.context);
-  for (const status of ['starting', 'running', 'closing']) {
+  const save = f.terminal.saveTerminalSshConnection;
+  for (const [status, liveUpdate] of [
+    ['starting', { status: 'deferred', sessions: 0, failed: 0, reason: 'SSH_KEY_OUTSIDE_PROTECTED' }],
+    ['running', { status: 'partial', sessions: 1, failed: 1, reason: 'SSH_LIVE_UPDATE_FAILED' }],
+    ['closing', { status: 'none', sessions: 0, failed: 0, reason: null }],
+  ]) {
     f.state.profiles[0].sessions = [{ sessionId: 'active', status }];
+    f.terminal.saveTerminalSshConnection = async args => ({ ...await save(args), liveUpdate });
     await f.controller.dispatch('listTerminalSshConnections', { id: 'prof_a' }, f.context);
-    await assert.rejects(f.controller.dispatch('saveTerminalSshConnection', { hostKeyConfirmed: true, id: 'prof_a', name: 'Fixture', selectionToken: prepared.selectionToken }, f.context), { code: 'SSH_TERMINAL_BUSY' });
+    const prepared = await f.controller.dispatch('prepareTerminalSshIdentity', f.request, f.context);
+    const saved = await f.controller.dispatch('saveTerminalSshConnection', { hostKeyConfirmed: true, id: 'prof_a', name: 'Fixture', selectionToken: prepared.selectionToken }, f.context);
+    assert.deepEqual(saved.liveUpdate, liveUpdate);
     await assert.rejects(f.controller.dispatch('removeTerminalSshConnection', { id: 'prof_a', connectionId: 'ssh_a' }, f.context), { code: 'SSH_TERMINAL_BUSY' });
   }
-  const replacement = await f.controller.dispatch('prepareTerminalSshIdentity', f.request, f.context);
-  assert.equal(f.calls.filter(([type]) => ['save', 'remove'].includes(type)).length, 0);
+  assert.equal(f.calls.filter(([type]) => type === 'save').length, 3);
+  assert.equal(f.calls.filter(([type]) => type === 'remove').length, 0);
   f.state.profiles[0].sessions = [{ sessionId: 'ended', status: 'exited' }];
-  await f.controller.dispatch('saveTerminalSshConnection', { hostKeyConfirmed: true, id: 'prof_a', name: 'Fixture', selectionToken: replacement.selectionToken }, f.context);
   await f.controller.dispatch('removeTerminalSshConnection', { id: 'prof_a', connectionId: 'ssh_a', keyPath: '/renderer/key' }, f.context);
-  assert.deepEqual(f.calls.filter(([type]) => ['save', 'remove'].includes(type)), [
-    ['save', { id: 'prof_a', name: 'Fixture', selectionToken: 'manager-token', hostKeyConfirmed: true }], ['remove', { id: 'prof_a', connectionId: 'ssh_a' }],
-  ]);
+  assert.deepEqual(f.calls.filter(([type]) => type === 'remove'), [['remove', { id: 'prof_a', connectionId: 'ssh_a' }]]);
 });
 
 test('cancelled SSH key selection and invalid targets never reach the identity manager', async () => {
@@ -320,19 +326,25 @@ test('SSH preparation rechecks source lifetime after the manager returns and sel
   assert.equal(fresh.calls.some(([type]) => type === 'save'), false);
 });
 
-test('a queued SSH save rechecks running terminals after an in-progress launch finishes', async () => {
+test('a queued SSH save reaches the service after an in-progress launch finishes', async () => {
   const f = sshFixture();
   const prepared = await f.controller.dispatch('prepareTerminalSshIdentity', f.request, f.context);
   f.state.profiles[0].cwd = '/selected/workspace';
   let resolveLaunch, entered;
   const starting = new Promise(resolve => { entered = resolve; });
   f.terminal.create = async () => { entered(); await new Promise(resolve => { resolveLaunch = resolve; }); f.state.profiles[0].sessions = [{ sessionId: 'new', status: 'running' }]; return f.state.profiles[0].sessions[0]; };
+  const persist = f.terminal.saveTerminalSshConnection;
+  const liveUpdate = { status: 'applied', sessions: 1, failed: 0, reason: null };
+  f.terminal.saveTerminalSshConnection = async args => {
+    assert.equal(f.state.profiles[0].sessions[0].status, 'running');
+    return { ...await persist(args), liveUpdate };
+  };
   const launch = f.controller.dispatch('openTerminal', { id: 'prof_a', fresh: true });
   await starting;
   const save = f.controller.dispatch('saveTerminalSshConnection', { hostKeyConfirmed: true, id: 'prof_a', name: 'Fixture', selectionToken: prepared.selectionToken }, f.context);
-  const rejected = assert.rejects(save, { code: 'SSH_TERMINAL_BUSY' });
-  resolveLaunch(); await launch; await rejected;
   assert.equal(f.calls.some(([type]) => type === 'save'), false);
+  resolveLaunch(); await launch;
+  assert.deepEqual((await save).liveUpdate, liveUpdate);
 });
 
 test('password preparation seals host trust without forwarding credentials or invoking a key picker', async () => {
@@ -340,6 +352,7 @@ test('password preparation seals host trust without forwarding credentials or in
   const prepared = await f.controller.dispatch('prepareTerminalSshPassword', { ...f.request,
     password: 'synthetic-discarded-input', keyPath: '/renderer/key', hostFingerprints: ['forged'] }, f.context);
   assert.equal(prepared.authType, 'password');
+  assert.equal(prepared.liveEligible, true);
   assert.notEqual(prepared.selectionToken, 'manager-password-token');
   assert.equal(prepared.password, undefined);
   assert.deepEqual(prepared.hostFingerprints, ['SHA256:fixture-host']);

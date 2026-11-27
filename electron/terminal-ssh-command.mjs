@@ -1,7 +1,9 @@
 // Shared by the main-process discovery tool and the protected terminal shim.
-// This module and terminal-ssh-proxy.mjs are copied together into each owned,
-// read-only runtime. Keep their dependencies limited to Node builtins.
+// The SSH command helpers are copied into each owned, read-only runtime.
+// Keep their dependencies limited to those helpers and Node builtins.
 import { spawn as spawnChild } from 'node:child_process';
+import { constants } from 'node:fs';
+import { lstat, open } from 'node:fs/promises';
 import path from 'node:path';
 import { sameSshTarget, validateSshProxyUrl, validateSshTarget } from './terminal-ssh-proxy.mjs';
 import { runPasswordSshClient } from './terminal-ssh-client.mjs';
@@ -10,11 +12,12 @@ import { normalizeSshRoute, sameSshRoute } from './terminal-ssh-route.mjs';
 export const SSH_SESSION_SCHEMA = 'envara.ssh-session';
 export const SSH_SESSION_VERSION = 2;
 const MAX_CONNECTION_BYTES = 1024 * 1024;
+const MAX_LAUNCH_STATE_BYTES = 4 * MAX_CONNECTION_BYTES;
 const USER = /^[A-Za-z_][A-Za-z0-9_.-]{0,63}$/;
 const ALIAS = /^envara-[a-f0-9]{12}$/;
 const MESSAGES = Object.freeze({
   SSH_SESSION_INVALID: 'The protected SSH session is unavailable. Start a new terminal session.',
-  SSH_CONNECTIONS_EMPTY: 'No saved SSH connections are loaded in this terminal. Open Terminal > SSH connections, save or unlock a connection, then start a new terminal session.',
+  SSH_CONNECTIONS_EMPTY: 'No saved SSH connections are loaded in this terminal. Open Terminal > SSH connections to save a connection or unlock a password for a new terminal session.',
   SSH_AUTHORIZATION_EXPIRED: 'SSH authorization has expired. Start a new terminal session to load the saved connections again. No authorization was renewed.',
   SSH_TARGET_NOT_AUTHORIZED: 'This request does not match the saved SSH connection. No other network route was used. Run envara-ssh list and use the intended saved alias and user.',
   SSH_SAVED_CONNECTION_UNAVAILABLE: 'This saved SSH connection is unavailable in this terminal. Unlock or load it in Terminal > SSH connections, then start a new terminal session.',
@@ -30,7 +33,7 @@ const usage = () => ({
   alias: 'ssh [-T|-t] [-v|-vv|-vvv] SAVED_ALIAS [COMMAND ...]',
   target: 'ssh [-p PORT] [-l USER] USER@HOST [COMMAND ...]',
   options: 'Connection options may also follow the destination until the first command argument. Use -- to end connection options explicitly. Later command arguments are preserved unchanged.',
-  setup: 'Open Terminal > SSH connections to save or unlock a connection, then start a new terminal session. Saved connections use their selected network route. Other explicit USER@HOST destinations use the current terminal environment proxy. A failed saved route never switches to another network.',
+  setup: 'Open Terminal > SSH connections to save or unlock a connection. A connection that cannot be loaded live requires a new terminal session. Saved connections use their selected network route. Other explicit USER@HOST destinations use the current terminal environment proxy. A failed saved route never switches to another network.',
 });
 
 const absolutePath = value => typeof value === 'string' && path.isAbsolute(value) && path.normalize(value) === value
@@ -91,7 +94,7 @@ function publicConnections(value) {
   return connections;
 }
 
-/** Describe a fixed session manifest, never the mutable global connection store.
+/** Describe the session's committed manifest, never the global connection store.
  * The caller supplies lifecycle observations; ready is not reachability proof. */
 export function describeSshSession(manifest, now = Date.now(), { closed = false, unavailable = false, unavailableAliases = [] } = {}) {
   if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)
@@ -236,13 +239,99 @@ function helpText(description) {
     'Custom key/configuration/proxy options, jump hosts, forwarding, scp and sftp are not supported. No direct-network fallback is used.\n';
 }
 
+const isObject = value => !!value && typeof value === 'object' && !Array.isArray(value);
+const sameFile = (a, b) => a.dev === b.dev && a.ino === b.ino && a.size === b.size
+  && a.mode === b.mode && a.uid === b.uid && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs;
+
+async function readLaunchState(statePath) {
+  if (!absolutePath(statePath)) throw failure('SSH_SESSION_INVALID');
+  const directory = path.dirname(statePath);
+  let current = path.parse(directory).root;
+  for (const component of directory.slice(current.length).split(path.sep).filter(Boolean)) {
+    current = path.join(current, component);
+    if (!(await lstat(current)).isDirectory()) throw failure('SSH_SESSION_INVALID');
+  }
+  const handle = await open(statePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const info = await handle.stat();
+    if (!info.isFile() || info.nlink !== 1 || info.size < 2 || info.size > MAX_LAUNCH_STATE_BYTES
+        || (info.mode & 0o7777) !== 0o400 || (process.getuid && info.uid !== process.getuid())) throw failure('SSH_SESSION_INVALID');
+    const buffer = Buffer.alloc(info.size + 1);
+    let length = 0;
+    while (length < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, length, buffer.length - length, null);
+      if (!bytesRead) break;
+      length += bytesRead;
+    }
+    if (length !== info.size || !sameFile(info, await handle.stat())) throw failure('SSH_SESSION_INVALID');
+    return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(buffer.subarray(0, length)));
+  } finally { await handle.close(); }
+}
+
+function checkedConfiguredConnections(manifest, value, fallback) {
+  if (value === undefined) return fallback;
+  const configured = publicConnections(value);
+  const byAlias = new Map(configured.map(record => [record.alias, record]));
+  for (const record of publicConnections(manifest.connections)) {
+    const candidate = byAlias.get(record.alias);
+    if (!candidate || candidate.id !== record.id || candidate.user !== record.user || !sameSshTarget(candidate, record)
+      || !sameSshRoute(normalizeSshRoute(candidate.route, { legacy: true }), normalizeSshRoute(record.route, { legacy: true }))) {
+      throw failure('SSH_SESSION_INVALID');
+    }
+  }
+  return configured;
+}
+
+function checkPasswordBroker(passwordBroker, manifest) {
+  if (passwordBroker === null) return;
+  const allowed = new Set(manifest.connections.filter(record => manifest.version === 1 || record.authType === 'password')
+    .map(record => record.alias));
+  if (!isObject(passwordBroker) || !absolutePath(passwordBroker.socket) || Buffer.byteLength(passwordBroker.socket) > 100
+    || !Array.isArray(passwordBroker.aliases) || !passwordBroker.aliases.length || passwordBroker.aliases.length > allowed.size
+    || new Set(passwordBroker.aliases).size !== passwordBroker.aliases.length
+    || passwordBroker.aliases.some(alias => !allowed.has(alias))) throw failure('SSH_SESSION_INVALID');
+}
+
+/** Only the protected launch script supplies statePath. The shell environment
+ * supplies the ad-hoc proxy transport. Launch authority comes from state. */
+export async function runSshLauncher({ statePath, argv = process.argv.slice(3), entry = process.argv[2],
+  env = process.env, errorOutput = process.stderr, ...options } = {}) {
+  try {
+    const state = await readLaunchState(statePath);
+    if (!isObject(state) || !Array.isArray(state.configuredConnections) || !isObject(state.childEnvironment)
+        || !isObject(state.manifest) || state.manifest.version !== SSH_SESSION_VERSION
+        || !Array.isArray(state.manifest.connections)) throw failure('SSH_SESSION_INVALID');
+    const { manifest, configuredConnections, passwordBroker, childEnvironment } = state;
+    const directory = path.dirname(statePath), leaseDirectory = path.dirname(directory);
+    const adHocConfigPath = state.adHocConfigPath ?? undefined;
+    const passwordCount = manifest.connections.filter(record => record?.authType === 'password').length;
+    if (childEnvironment.home !== directory || childEnvironment.targetsPath !== path.join(directory, 'targets.json')
+        || childEnvironment.directSocket !== undefined && childEnvironment.directSocket !== path.join(leaseDirectory, 'transport.sock')
+        || manifest.connections.length && childEnvironment.directSocket === undefined
+        || ['askpassPath', 'askpassSocket', 'askpassToken', 'proxyUrl'].some(key => Object.hasOwn(childEnvironment, key))
+        || adHocConfigPath !== undefined && adHocConfigPath !== path.join(directory, 'environment-ssh-config')
+        || (passwordBroker === null ? passwordCount !== 0
+          : passwordBroker?.socket !== path.join(leaseDirectory, 'command.sock') || passwordBroker.aliases?.length !== passwordCount)) {
+      throw failure('SSH_SESSION_INVALID');
+    }
+    createSshChildEnvironment(childEnvironment);
+    return await runSshCommand({ ...options, argv, entry, errorOutput, manifest, configuredConnections, passwordBroker,
+      childEnvironment, configPath: path.join(directory, 'config'), adHocConfigPath, adHocProxyUrl: env.ENVARA_SSH_PROXY_URL ?? null });
+  } catch {
+    errorOutput.write(`Envara SSH [SSH_SESSION_INVALID]: ${MESSAGES.SSH_SESSION_INVALID}\n`);
+    return 2;
+  }
+}
+
 export async function runSshCommand({ argv = [], entry = 'ssh', manifest, configPath,
-  adHocConfigPath, configuredConnections, childEnvironment,
+  adHocConfigPath, configuredConnections, childEnvironment, adHocProxyUrl = childEnvironment?.proxyUrl,
   passwordBroker = null, passwordClient = runPasswordSshClient, input = process.stdin,
   unavailableAliases = [], now = Date.now, spawn = spawnChild, output = process.stdout, errorOutput = process.stderr, signals = process } = {}) {
   const writeError = code => errorOutput.write(`Envara SSH [${code}]: ${MESSAGES[code] ?? MESSAGES.SSH_SESSION_INVALID}\n`);
   try {
     const description = describeSshSession(manifest, typeof now === 'function' ? now() : now, { unavailableAliases });
+    const configured = checkedConfiguredConnections(manifest, configuredConnections, description.connections);
+    checkPasswordBroker(passwordBroker, manifest);
     const discovery = discoveryInvocation(argv, entry);
     if (discovery) {
       output.write(discovery.kind === 'help' ? helpText(description)
@@ -250,10 +339,6 @@ export async function runSshCommand({ argv = [], entry = 'ssh', manifest, config
       return 0;
     }
     if (adHocConfigPath !== undefined && !absolutePath(adHocConfigPath)) throw failure('SSH_SESSION_INVALID');
-    const configured = configuredConnections === undefined ? description.connections : publicConnections(configuredConnections);
-    if (configuredConnections !== undefined && publicConnections(manifest.connections).some(record => !configured.some(candidate =>
-      ['id', 'alias', 'user'].every(key => candidate[key] === record[key]) && sameSshTarget(candidate, record)
-      && sameSshRoute(normalizeSshRoute(candidate.route, { legacy: true }), normalizeSshRoute(record.route, { legacy: true }))))) throw failure('SSH_SESSION_INVALID');
     if (description.status === 'empty' && !adHocConfigPath && !configured.length) throw failure('SSH_CONNECTIONS_EMPTY');
     if (description.status === 'unavailable' || description.status === 'closed') throw failure('SSH_SESSION_INVALID');
     const invocation = parseSshInvocation(argv, { connections: configured, entry, allowAdHoc: adHocConfigPath !== undefined });
@@ -264,27 +349,18 @@ export async function runSshCommand({ argv = [], entry = 'ssh', manifest, config
     if (selectedStatus === 'expired') throw failure('SSH_AUTHORIZATION_EXPIRED');
     if (selectedStatus === 'unavailable') throw failure('SSH_SESSION_INVALID');
     if (!absolutePath(configPath)) throw failure('SSH_SESSION_INVALID');
-    if (passwordBroker !== null) {
-      if (!passwordBroker || typeof passwordBroker !== 'object' || Array.isArray(passwordBroker)
-        || typeof passwordBroker.socket !== 'string' || !path.isAbsolute(passwordBroker.socket)
-        || path.normalize(passwordBroker.socket) !== passwordBroker.socket || /[\x00-\x1f\x7f]/.test(passwordBroker.socket)
-        || Buffer.byteLength(passwordBroker.socket) > 100 || !Array.isArray(passwordBroker.aliases)
-        || !passwordBroker.aliases.length || passwordBroker.aliases.length > description.connections.length
-        || new Set(passwordBroker.aliases).size !== passwordBroker.aliases.length
-        || passwordBroker.aliases.some(alias => !description.connections.some(record => record.alias === alias
-          && (description.version === 1 || record.authType === 'password')))) throw failure('SSH_SESSION_INVALID');
-      if (passwordBroker.aliases.includes(invocation.alias)) {
-        return await passwordClient({ socket: passwordBroker.socket, argv: [...argv], input, output, errorOutput, signals,
-          tty: !invocation.flags.includes('-T') && (invocation.flags.includes('-t')
-            || !invocation.command.length && input.isTTY === true && output.isTTY === true),
-          cols: Number.isInteger(output.columns) && output.columns >= 1 && output.columns <= 1000 ? output.columns : 80,
-          rows: Number.isInteger(output.rows) && output.rows >= 1 && output.rows <= 1000 ? output.rows : 24 });
-      }
+    if (passwordBroker?.aliases.includes(invocation.alias)) {
+      return await passwordClient({ socket: passwordBroker.socket, argv: [...argv], input, output, errorOutput, signals,
+        tty: !invocation.flags.includes('-T') && (invocation.flags.includes('-t')
+          || !invocation.command.length && input.isTTY === true && output.isTTY === true),
+        cols: Number.isInteger(output.columns) && output.columns >= 1 && output.columns <= 1000 ? output.columns : 80,
+        rows: Number.isInteger(output.rows) && output.rows >= 1 && output.rows <= 1000 ? output.rows : 24 });
     }
     if (selected?.authType === 'password') throw failure('SSH_SESSION_INVALID');
     const nativeConfig = selected ? configPath : adHocConfigPath;
     if (!absolutePath(nativeConfig)) throw failure('SSH_SESSION_INVALID');
-    const nativeEnvironment = createSshChildEnvironment(childEnvironment ?? { home: path.dirname(nativeConfig) });
+    const childContext = childEnvironment ?? { home: path.dirname(nativeConfig) };
+    const nativeEnvironment = createSshChildEnvironment(selected ? childContext : { ...childContext, proxyUrl: adHocProxyUrl });
     const nativeTarget = selected ? [invocation.alias]
       : [invocation.target.host];
     const nativeArguments = ['-F', nativeConfig, ...invocation.flags,

@@ -148,6 +148,8 @@ function loopbackRoutePort(bridge, endpoint) {
   } catch { return null; }
 }
 
+const publicSshSessionConnections = connections => connections.map(({ id, alias, name }) => ({ id, alias, name }));
+
 export class TerminalService {
   constructor({ dataDir, onEvent = () => {}, resolveContext, ptyFactory = defaultPtyFactory, processControl = { capture: captureTerminalProcess, close: closeTerminalProcess }, additionalExecutablePaths = [],
     networkFence = process.platform === 'darwin' ? new TerminalNetworkFence() : null,
@@ -267,10 +269,15 @@ export class TerminalService {
     return session.sshBinding.describe();
   }
   metadata(session) {
-    let sshAvailable = false;
-    if (session.sshConnections) {
-      try { const description = this.readSessionSshConnections(session); sshAvailable = description.status === 'ready' && description.available === true; }
-      catch { /* A failed authority description cannot advertise SSH access. */ }
+    let sshAvailable = false, sshConnections = session.sshConnections;
+    if (sshConnections) {
+      try {
+        const description = this.readSessionSshConnections(session);
+        if (description.status === 'ready' && description.available === true) {
+          sshConnections = publicSshSessionConnections(description.connections);
+          sshAvailable = true;
+        }
+      } catch { /* A failed authority description cannot advertise SSH access. */ }
     }
     return { sessionId: session.sessionId, profileId: session.profileId, kind: session.kind ?? 'shell', ...(session.browserProfileId ? { browserProfileId: session.browserProfileId, browserName: session.browserName ?? null } : {}), status: session.status, cwd: session.cwd, timezone: session.timezone ?? null, language: session.language ?? null, networkFence: session.networkFence === true, privacy: session.launchContext?.privacy ?? { mode: 'standard' }, geolocation: session.launchContext?.geolocation ?? null, network: session.network ?? unknownNetwork(), columns: session.columns, rows: session.rows, startedAt: session.startedAt, sequence: session.sequence, replay: session.replay,
       ...(session.savedTerminalId ? { savedTerminalId: session.savedTerminalId, savedTerminalName: session.savedTerminalName } : {}),
@@ -280,9 +287,9 @@ export class TerminalService {
       ...(session.claudeInstall ? { claudeInstall: { ...session.claudeInstall } } : {}),
       keychainWarningCode: session.keychainWarningCode ?? null,
       keychainDiagnostic: sanitizeClaudeKeychainDiagnostic(session.keychainDiagnostic),
-      ...(session.sshConnections ? { ssh: { privateKeyProtection: session.sshPrivateKeyProtection === true,
+      ...(sshConnections ? { ssh: { privateKeyProtection: session.sshPrivateKeyProtection === true,
         available: sshAvailable,
-        connections: session.sshConnections } } : {}),
+        connections: sshConnections } } : {}),
       ...(session.exitCode != null ? { exitCode: session.exitCode } : {}), ...(session.error ? { error: session.error } : {}),
       ...(session.errorCode ? { errorCode: session.errorCode } : {}), ...(session.cleanupError ? { cleanupError: session.cleanupError } : {}) };
   }
@@ -359,10 +366,14 @@ export class TerminalService {
     validId(id);
     return this.serialized(id, async () => {
       if (this.closed || !this.sshManager) throw codeError('SSH 连接服务不可用。', 'TERMINAL_SSH_UNAVAILABLE');
-      if (this.active(id)) throw codeError('请先结束此环境的终端会话，再保存 SSH 连接。', 'TERMINAL_SSH_BUSY');
       if (hostKeyConfirmed !== true) throw codeError('请先核对并确认服务器主机指纹。', 'SSH_HOST_CONFIRMATION_REQUIRED');
-      await this.sshManager.save({ id, name, selectionToken, hostKeyConfirmed: true, ...(password !== undefined ? { password } : {}) });
-      return this.sshManager.list({ id });
+      const saved = await this.sshManager.save({ id, name, selectionToken, hostKeyConfirmed: true, ...(password !== undefined ? { password } : {}) });
+      const { liveEligible, liveUpdate } = saved;
+      const runningWithoutSsh = liveUpdate.status === 'none' && [...this.sessions.values()].some(session => session.profileId === id
+        && session.status === 'running' && !session.finished && !session.finishing && (!session.sshBinding || session.sshRevocation));
+      return { ...await this.sshManager.list({ id }), liveUpdate: runningWithoutSsh
+        ? { status: 'deferred', sessions: 0, failed: 0, reason: liveEligible === false ? 'SSH_KEY_OUTSIDE_PROTECTED' : null }
+        : liveUpdate };
     });
   }
   setTerminalSshPassword({ id, connectionId, password }) {
@@ -964,10 +975,12 @@ export class TerminalService {
         try { this.assertStarting(session); }
         catch (error) { await this.retainLaunchCleanup(session, 'sshBinding', binding); throw error; }
         session.sshBinding = binding;
+        const directToken = binding.environment?.ENVARA_SSH_DIRECT_TOKEN;
+        if (typeof directToken === 'string' && directToken.length >= 4) session.secrets.push(directToken);
         if ([...this.sshRouteLeases.values()].some(lease => lease.sessionId === session.sessionId && !lease.isActive()))
           throw codeError('SSH 所选网络在启动期间已停止，请检查后新建终端。', 'TERMINAL_SSH_ROUTE_LOST');
         const loadedConnections = typeof binding.describe === 'function' ? binding.describe().connections : sshConfiguration.connections;
-        session.sshConnections = (loadedConnections ?? []).map(({ id: connectionId, alias, name }) => ({ id: connectionId, alias, name }));
+        session.sshConnections = publicSshSessionConnections(loadedConnections ?? []);
         if (managedProxyId && (this.managedProxyFailures.get(managedProxyId) ?? 0) !== (proxyFailuresAtStart.get(managedProxyId) ?? 0))
           throw codeError('SSH 所选网络已停止，请检查线路后新建终端。', 'TERMINAL_SSH_ROUTE_LOST');
       }

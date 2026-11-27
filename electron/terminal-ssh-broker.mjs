@@ -33,6 +33,18 @@ const quote = value => `'${value.replaceAll("'", "'\\''")}'`;
 const fields = (value, names) => value && typeof value === 'object' && !Array.isArray(value)
   && Object.keys(value).every(key => names.includes(key));
 const size = value => Number.isSafeInteger(value) && value >= 1 && value <= 1000;
+const authorizationFor = (deadline, wall, monotonic) => {
+  const remaining = deadline === null ? null : deadline - wall;
+  const hardDeadline = remaining === null ? null : monotonic + Math.max(0, remaining);
+  if (!Number.isFinite(wall) || !Number.isFinite(monotonic)
+    || remaining !== null && (remaining > 86400000 || !Number.isFinite(hardDeadline))) throw fail('SSH_BROKER_INVALID');
+  return { expiresAt: deadline, hardDeadline, expired: false };
+};
+const copyPassword = password => {
+  if (!Buffer.isBuffer(password) || password.length < 1 || password.length > 4096
+    || password.includes(0) || password.includes(10) || password.includes(13)) throw fail('SSH_BROKER_INVALID');
+  return Buffer.from(password);
+};
 const base64 = value => {
   if (typeof value !== 'string' || value.length > MAX_CHUNK * 4 / 3 || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(value)) throw fail('SSH_BROKER_INVALID');
   const result = Buffer.from(value, 'base64');
@@ -75,7 +87,7 @@ export async function createPasswordSshBroker({ directory, publicDirectory, node
   if (publicDirectory !== path.join(directory, 'public') || !configPath.startsWith(`${publicDirectory}/`)
     || !targetsPath.startsWith(`${publicDirectory}/`) || typeof now !== 'function' || typeof monotonicNow !== 'function' || typeof isActive !== 'function'
     || isConnectionActive !== null && typeof isConnectionActive !== 'function'
-    || !(passwords instanceof Map) || !passwords.size) throw fail('SSH_BROKER_INVALID');
+    || !(passwords instanceof Map)) throw fail('SSH_BROKER_INVALID');
   if (transportSocket !== null || directToken !== null) {
     if (transportSocket !== path.join(directory, 'transport.sock') || typeof directToken !== 'string' || !/^[a-f0-9]{64}$/.test(directToken)) throw fail('SSH_BROKER_INVALID');
     const info = await lstat(transportSocket);
@@ -83,26 +95,20 @@ export async function createPasswordSshBroker({ directory, publicDirectory, node
   }
   const createdAt = now(), monotonicStart = monotonicNow();
   if (!Number.isFinite(monotonicStart)) throw fail('SSH_BROKER_INVALID');
-  const description = describeSshSession(structuredClone(manifest), createdAt);
-  if (description.status !== 'ready') throw fail('SSH_AUTHORIZATION_EXPIRED');
-  if (passwords.size > description.connections.length) throw fail('SSH_BROKER_INVALID');
-  const fixedManifest = { schema: description.schema, version: description.version,
-    expiresAt: description.expiresAt, connections: description.connections };
+  const { schema, version, expiresAt: sessionExpiry, status, connections } = describeSshSession(structuredClone(manifest), createdAt);
+  if (passwords.size && status !== 'ready') throw fail('SSH_AUTHORIZATION_EXPIRED');
+  if (passwords.size > connections.length) throw fail('SSH_BROKER_INVALID');
   const authorizations = new Map();
   for (const alias of passwords.keys()) {
-    const record = description.connections.find(value => value.alias === alias);
-    if (!record || description.version !== 1 && record.authType !== 'password') throw fail('SSH_BROKER_INVALID');
-    const deadline = description.version === 1 ? description.expiresAt : record.expiresAt;
-    const remaining = deadline === null ? null : deadline - createdAt;
-    const hardDeadline = remaining === null ? null : monotonicStart + Math.max(0, remaining);
-    if (remaining !== null && (remaining > 86400000 || !Number.isFinite(hardDeadline))) throw fail('SSH_BROKER_INVALID');
-    authorizations.set(alias, { expiresAt: deadline, hardDeadline, expired: false });
+    const record = connections.find(value => value.alias === alias);
+    if (!record || version !== 1 && record.authType !== 'password') throw fail('SSH_BROKER_INVALID');
+    authorizations.set(alias, authorizationFor(version === 1 ? sessionExpiry : record.expiresAt, createdAt, monotonicStart));
   }
   // Public-key leases never shorten or extend password authorization. Within
   // this broker each password retains its own deadline even if another is
   // authorized for the application's lifetime.
   const deadlines = [...authorizations.values()].map(value => value.expiresAt);
-  const passwordExpiry = deadlines.includes(null) ? null : Math.max(...deadlines);
+  const passwordExpiry = !deadlines.length || deadlines.includes(null) ? null : Math.max(...deadlines);
   if (expiresAt !== passwordExpiry) throw fail('SSH_AUTHORIZATION_EXPIRED');
   const route = validateSshProxyUrl(proxyUrl), agentRoot = path.dirname(directory);
   const applicationRoot = filename => /^(.+?\.app)(?:\/|$)/.exec(filename)?.[1] ?? filename;
@@ -115,11 +121,7 @@ export async function createPasswordSshBroker({ directory, publicDirectory, node
   await Promise.all([configPath, targetsPath].map(value => safePath(value)));
   const secrets = new Map();
   try {
-    for (const [alias, password] of passwords) {
-      if (!Buffer.isBuffer(password)
-        || password.length < 1 || password.length > 4096 || password.includes(0) || password.includes(10) || password.includes(13)) throw fail('SSH_BROKER_INVALID');
-      secrets.set(alias, Buffer.from(password));
-    }
+    for (const [alias, password] of passwords) secrets.set(alias, copyPassword(password));
   } catch (error) { for (const value of secrets.values()) value.fill(0); throw error; }
   const clients = new Set(), authClients = new Set(), runs = new Set(), grants = new Map(), ownedFiles = [];
   let closed = false, commandServer, authServer, sweep, cleanup = null;
@@ -132,7 +134,7 @@ export async function createPasswordSshBroker({ directory, publicDirectory, node
     authorizations.get(alias).expired = true;
     secrets.get(alias)?.fill(0); secrets.delete(alias);
     for (const [token, grant] of grants) if (grant.alias === alias) grants.delete(token);
-    for (const client of authClients) if (!client.sshGrant || client.sshGrant.alias === alias) client.destroy();
+    for (const client of authClients) if (client.sshGrant?.alias === alias) client.destroy();
   };
   const authorizationAvailable = alias => {
     const authorization = authorizations.get(alias);
@@ -220,11 +222,39 @@ export async function createPasswordSshBroker({ directory, publicDirectory, node
     run.cancelled = true; errorFrame(run.client, error);
     void stopRun(run).catch(() => {});
   };
+  const addConnection = (record, password) => {
+    assertLive();
+    const entries = [...connections, record], wall = now();
+    let connection;
+    try {
+      const candidateExpiry = version === 1 ? sessionExpiry : entries.some(entry => entry.expiresAt === null)
+        ? null : Math.max(...entries.map(entry => entry.expiresAt));
+      connection = describeSshSession({ schema, version, expiresAt: candidateExpiry, connections: entries }, wall).connections.at(-1);
+    } catch { throw fail('SSH_BROKER_INVALID'); }
+    if (!connection || version !== 1 && (connection.authType === 'password') !== (password !== undefined)) throw fail('SSH_BROKER_INVALID');
+    const { alias } = connection;
+    if (password !== undefined) {
+      const deadline = version === 1 ? sessionExpiry : connection.expiresAt;
+      if (deadline !== null && wall >= deadline) throw fail('SSH_AUTHORIZATION_EXPIRED');
+      const authorization = authorizationFor(deadline, wall, monotonicNow());
+      secrets.set(alias, copyPassword(password));
+      authorizations.set(alias, authorization);
+    }
+    connections.push(connection);
+    return () => {
+      const index = connections.indexOf(connection);
+      if (index < 0) return;
+      connections.splice(index, 1);
+      if (!authorizations.has(alias)) return;
+      expireAuthorization(alias); authorizations.delete(alias);
+      for (const run of runs) if (run.invocation.alias === alias) abandon(run, fail('SSH_AUTHORIZATION_EXPIRED'));
+    };
+  };
   async function start(client, frame) {
     assertLive();
     if (!fields(frame, ['type', 'version', 'argv', 'tty', 'cols', 'rows']) || frame.version !== 1 || typeof frame.tty !== 'boolean'
       || !size(frame.cols) || !size(frame.rows)) throw fail('SSH_BROKER_INVALID');
-    const invocation = parseSshInvocation(frame.argv, { connections: fixedManifest.connections, entry: 'ssh' });
+    const invocation = parseSshInvocation(frame.argv, { connections, entry: 'ssh' });
     if (invocation.kind !== 'connect' || !authorizations.has(invocation.alias)) throw fail('SSH_TARGET_NOT_AUTHORIZED');
     assertAuthorization(invocation.alias);
     if (runs.size >= MAX_RUNS) throw fail('SSH_BROKER_BUSY');
@@ -430,8 +460,8 @@ export async function createPasswordSshBroker({ directory, publicDirectory, node
       for (const client of authClients) if (client.sshGrant && !grantAvailable(client.sshGrant)) client.destroy();
     }, 250); sweep.unref();
     assertLive();
-    if (![...authorizations.keys()].map(authorizationAvailable).some(Boolean)) throw fail('SSH_AUTHORIZATION_EXPIRED');
-    return { socket, dispose };
+    if (authorizations.size && ![...authorizations.keys()].map(authorizationAvailable).some(Boolean)) throw fail('SSH_AUTHORIZATION_EXPIRED');
+    return { socket, addConnection, dispose };
   } catch (error) {
     const failure = fail(allowedErrors.has(error?.code) ? error.code : undefined);
     try { await dispose(); } catch { failure.sshCleanup = dispose; }

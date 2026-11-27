@@ -94,15 +94,15 @@ async function mount(options = {}) {
   await page.waitForFunction(missing => missing || window.windowFixture.dockProps?.visible === true, options.missing === true);
 }
 
-test('independent SSH tabs retain the existing dock, initial request and session locks, and only navigate back to the terminal', { skip: noDisplay }, async () => {
+test('independent SSH tabs retain the existing dock, initial request and in-use connection locks, and only navigate back to the terminal', { skip: noDisplay }, async () => {
   await mount();
   const dock = page.locator('.terminal-dock'), instance = await dock.getAttribute('data-instance');
   const ssh = page.getByRole('tab', { name: 'SSH 连接', exact: true });
   await ssh.click();
   assert.equal(await dock.isVisible(), false);
   assert.equal(await page.evaluate(() => window.windowFixture.dockProps.visible), false);
-  await page.getByRole('status').filter({ hasText: translate('先结束此环境的终端会话，再修改连接。', 'zh-CN') }).waitFor();
-  assert.equal(await page.getByRole('button', { name: '添加连接', exact: true }).isDisabled(), true);
+  await page.getByRole('status').filter({ hasText: translate('会话运行中：新增的连接会立即加入；更新密码、忘记密码或移除连接需先结束会话。', 'zh-CN') }).waitFor();
+  assert.equal(await page.getByRole('button', { name: '添加连接', exact: true }).isDisabled(), false);
   assert.equal(await page.getByLabel('选择环境', { exact: true }).isVisible(), false);
   await page.locator('.ssh-workspace-host').click();
   await page.getByRole('button', { name: '打开终端', exact: true }).click();
