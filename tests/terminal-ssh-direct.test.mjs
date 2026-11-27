@@ -66,18 +66,51 @@ async function rawRequest(socketPath, payload) {
   channel.once('connect', () => channel.end(payload));
   await once(channel, 'close'); return Buffer.concat(chunks).toString();
 }
-async function rawOpen(f, { send = true } = {}) {
+async function rawOpen(f, { send = true, selectedAlias = alias } = {}) {
   const channel = net.connect({ path: f.transport.socket, allowHalfOpen: true }); channel.on('error', () => {});
   channel.once('end', () => channel.end());
   const connected = new Promise(resolve => channel.once('connect', resolve)); await connected;
   let response = '';
   channel.on('data', chunk => { response += chunk; });
   if (send) {
-    channel.write(JSON.stringify({ version: 1, token: f.transport.token, alias }) + '\n');
+    channel.write(JSON.stringify({ version: 1, token: f.transport.token, alias: selectedAlias }) + '\n');
     await waitFor(() => response.includes('\n'));
   }
   return { channel, response: () => response };
 }
+
+test('a new alias adds only its saved endpoint and rollback leaves the preceding stream open', async t => {
+  const root = await mkdtemp(path.join(await realpath('/tmp'), 'evsd-')); await chmod(root, 0o700);
+  const calls = [], token = 'a'.repeat(64);
+  const previous = { alias, host: 'previous.invalid', port: 1111 };
+  const added = { alias: 'envara-0123456789ab', host: 'new.invalid', port: 2222 };
+  let transport;
+  t.after(async () => { await transport?.dispose(); await rm(root, { recursive: true, force: true }); });
+  transport = await createSshDirectTransport({ directory: root, connections: [previous], token, isActive: () => true,
+    openConnection: request => {
+      const upstream = new PassThrough();
+      upstream.connecting = false; upstream.remoteAddress = request.target.host;
+      calls.push({ ...request, upstream });
+      return upstream;
+    } });
+  assert.equal(transport.token, token);
+  const f = { transport }, first = await rawOpen(f);
+  await assert.rejects(run(f, { alias: added.alias }), { code: 'SSH_DIRECT_AUTHORIZATION' });
+  const remove = transport.addConnection(added);
+  assert.throws(() => transport.addConnection(added), { code: 'SSH_DIRECT_CONFIGURATION' });
+  assert.throws(() => transport.addConnection({ alias: 'bad_target', host: 'invalid/host', port: 22 }), { code: 'SSH_DIRECT_CONFIGURATION' });
+  assert.match(await rawRequest(transport.socket, JSON.stringify({ version: 1, token, alias: added.alias, port: 22 }) + '\n'), /"ok":false/);
+  const selectedAlias = added.alias;
+  added.host = 'substitute.invalid'; added.port = 3333;
+  const second = await rawOpen(f, { selectedAlias });
+  assert.match(first.response(), /"ok":true/); assert.match(second.response(), /"ok":true/);
+  assert.deepEqual(calls.map(({ alias, target }) => ({ alias, ...target })), [previous, { alias: selectedAlias, host: 'new.invalid', port: 2222 }]);
+  remove(); remove();
+  await waitFor(() => second.channel.destroyed);
+  assert.equal(first.channel.destroyed, false); assert.equal(calls[0].signal.aborted, false); assert.equal(calls[1].signal.aborted, true);
+  await assert.rejects(run(f, { alias: selectedAlias }), { code: 'SSH_DIRECT_AUTHORIZATION' });
+  assert.equal(calls.length, 2);
+});
 
 test('the capability connects only its immutable saved endpoint and preserves binary handshake tails', async t => {
   const binary = Buffer.from([0, 255, 128, 13, 10, 83, 83, 72, 45]);

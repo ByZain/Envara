@@ -87,6 +87,7 @@
 .ssh-workspace-button:disabled, .ssh-workspace-icon-button:disabled, .ssh-workspace-host:disabled { opacity: .5; cursor: not-allowed; }
 .ssh-workspace button:focus-visible, .ssh-workspace input:focus-visible, .ssh-workspace select:focus-visible, .ssh-workspace summary:focus-visible, .ssh-connections-workspace button:focus-visible, .ssh-connections-workspace input:focus-visible, .ssh-connections-workspace select:focus-visible, .ssh-connections-workspace summary:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 .ssh-workspace-notice { margin: 0 0 14px; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius-control, 8px); color: var(--text-secondary); background: var(--bg-surface); font-size: var(--font-size-xs, 12px); line-height: 1.6; }
+.ssh-workspace-notice.is-success { border-color: var(--success-border); color: var(--success); background: var(--success-bg); }
 .ssh-workspace-error { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 14px; color: var(--danger); font-size: var(--font-size-xs, 12px); }
 .ssh-workspace-remove { padding-top: 16px; border-top: 1px solid var(--border); }
 .ssh-workspace-remove > p { margin: 0 0 12px; color: var(--text-muted); font-size: var(--font-size-xs, 12px); line-height: 1.6; }

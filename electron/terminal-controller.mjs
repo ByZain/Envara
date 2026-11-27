@@ -176,7 +176,7 @@ export class TerminalController {
     this.pickedSSHIdentities.set(selectionToken, { id, window: sourceWindow, selectionToken: prepared.selectionToken,
       authType: prepared.authType === 'password' ? prepared.authType : 'publickey',
       host: prepared.host, port: prepared.port, user: prepared.user, route, expiresAt: now + SSH_SELECTION_LIFETIME });
-    return { ...sshPublicIdentity({ ...prepared, route }), selectionToken };
+    return { ...sshPublicIdentity({ ...prepared, route }), liveEligible: prepared.liveEligible, selectionToken };
   }
 
   async prepareSSHPassword(args, context) {
@@ -200,7 +200,7 @@ export class TerminalController {
   async assertSSHIdle(id) {
     const state = await this.terminal.snapshot({ id });
     if (state.profiles?.find(row => row.profileId === id)?.sessions?.some(row => ['starting', 'running', 'closing'].includes(row.status)))
-      throw fail('请先关闭此环境的终端会话，再保存或移除 SSH 连接。更改在新会话中生效。', 'SSH_TERMINAL_BUSY');
+      throw fail('请先关闭此环境的终端会话，再更改 SSH 密码或移除连接。', 'SSH_TERMINAL_BUSY');
   }
 
   async saveSSHConnection(args, context) {
@@ -214,13 +214,12 @@ export class TerminalController {
     if (args.hostKeyConfirmed !== true) throw fail('请先核对并确认服务器主机指纹。', 'SSH_HOST_CONFIRMATION_REQUIRED');
     if (args.route !== undefined && !sameSshRoute(args.route, item.route)) throw fail('SSH 网络路线已改变，请重新核对。', 'SSH_SELECTION_MISMATCH');
     const password = item.authType === 'password' ? sshPassword(args.password) : undefined;
-    await this.assertSSHIdle(args.id);
-    sshWindow(context);
     this.pickedSSHIdentities.delete(args.selectionToken);
-    await this.terminal.saveTerminalSshConnection({ id: args.id, name: args.name, selectionToken: item.selectionToken, hostKeyConfirmed: true,
+    const saved = await this.terminal.saveTerminalSshConnection({ id: args.id, name: args.name, selectionToken: item.selectionToken, hostKeyConfirmed: true,
       ...(password !== undefined ? { password } : {}) });
     sshWindow(context);
-    return this.sshList(args.id);
+    const { status, sessions, failed, reason } = saved.liveUpdate;
+    return { ...sshPublicList(saved), ...await this.sshRouteOptions(args.id), liveUpdate: { status, sessions, failed, reason } };
   }
 
   async setSSHPassword(args, context) {

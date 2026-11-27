@@ -6,6 +6,12 @@ import './ssh-workspace.css';
 
 const emptyDraft = () => ({ name: '', host: '', port: '22', user: '' });
 const busyMessage = '先结束此环境的终端会话，再修改连接。';
+const liveSessionMessage = '会话运行中：新增的连接会立即加入；更新密码、忘记密码或移除连接需先结束会话。';
+const liveUpdateMessages = {
+  applied: '已加入 {count} 个运行中的会话，可直接使用。',
+  partial: '部分运行中的会话未能加入此连接，可在新建的终端会话中使用。',
+  deferred: '已保存，将在新建的终端会话中生效。',
+};
 const sshErrors = {
   SSH_UNSUPPORTED: 'SSH 连接目前仅支持 macOS。',
   SSH_INVALID_INPUT: '请检查连接名称、主机、端口和用户名。',
@@ -50,6 +56,14 @@ const sshErrors = {
   SSH_WINDOW_CLOSED: '终端窗口已关闭，请重新打开连接设置。',
   ENVIRONMENT_TRANSFER_BUSY: '环境正在导入、导出或修改，请等待完成后重试。',
 };
+
+function liveUpdateNotice(value) {
+  const text = liveUpdateMessages[value?.status];
+  if (!text) return null;
+  const count = Number.isInteger(value.sessions) && value.sessions > 0 ? value.sessions : 0;
+  if (value.status === 'applied' && !count) return null;
+  return { text, vars: { count }, tone: value.status === 'applied' ? 'success' : 'info' };
+}
 
 function checkedRoute(value, legacy = false) {
   if (value === undefined && legacy) return { kind: 'host' };
@@ -101,11 +115,10 @@ export function TerminalSshConnections({ profileId, profileName, hasActiveSessio
   const [hasUnlockPassword, setHasUnlockPassword] = useState(false);
   const [pending, setPending] = useState('');
   const [error, setError] = useState('');
+  const [notice, setNotice] = useState(null);
   const mounted = useRef(false), inFlight = useRef(false), loadVersion = useRef(0);
   const passwordInput = useRef(null), unlockInput = useRef(null);
   const routeVersion = useRef(0);
-  const activeSessions = useRef(hasActiveSessions);
-  activeSessions.current = hasActiveSessions;
   const scope = useRef({ profileId });
   if (scope.current.profileId !== profileId) scope.current = { profileId };
   const clearPasswords = () => {
@@ -148,13 +161,13 @@ export function TerminalSshConnections({ profileId, profileName, hasActiveSessio
       if (unlockInput.current) unlockInput.current.value = '';
     };
   }, [profileId, desktopAvailable]);
-  useEffect(() => { if (hasActiveSessions) { clearPasswords(); setUnlocking(null); setPrepared(null); setConfirmed(false); } }, [hasActiveSessions]);
+  useEffect(() => { if (hasActiveSessions) { if (unlockInput.current) unlockInput.current.value = ''; setHasUnlockPassword(false); setUnlocking(null); setForgetting(null); setRemoving(null); } }, [hasActiveSessions]);
 
   const run = async (action, operation, fallback = '无法更新 SSH 连接，请重试。') => {
     if (inFlight.current || !desktopAvailable || !profileId) return;
     const operationScope = scope.current, operationVersion = routeVersion.current;
     const isCurrent = () => mounted.current && operationScope === scope.current && operationVersion === routeVersion.current;
-    inFlight.current = true; setPending(action); setError('');
+    inFlight.current = true; setPending(action); setError(''); setNotice(null);
     try { await operation(isCurrent); }
     catch (failure) { if (isCurrent()) { clearPasswords(); setError(sshErrors[failure.code] || fallback); } }
     finally { if (operationScope === scope.current) { inFlight.current = false; if (mounted.current) setPending(''); } }
@@ -179,33 +192,35 @@ export function TerminalSshConnections({ profileId, profileName, hasActiveSessio
   };
   const validTarget = draft.host.trim() && draft.user.trim() && Number.isInteger(Number(draft.port)) && Number(draft.port) >= 1 && Number(draft.port) <= 65535;
   const chooseIdentity = () => {
-    if (hasActiveSessions || !validRoute) return;
+    if (!validRoute) return;
     return run('pick', async isCurrent => {
       const result = await api.call(authType === 'password' ? 'prepareTerminalSshPassword' : 'prepareTerminalSshIdentity', {
         id: profileId, host: draft.host.trim(), port: Number(draft.port), user: draft.user.trim(), route,
       });
-      if (!isCurrent() || activeSessions.current || result?.canceled) return;
+      if (!isCurrent() || result?.canceled) return;
       if (typeof result?.selectionToken !== 'string' || !Array.isArray(result.hostFingerprints) || !result.hostFingerprints.length
         || !result.hostFingerprints.every(value => typeof value === 'string' && value)
         || !['probe', 'host-known-hosts'].includes(result.trustSource)
         || (authType === 'password' ? result.authType !== 'password' : typeof result.keyFingerprint !== 'string')) throw new Error();
       const selectedRoute = checkedRoute(result.route);
       if (!sameRoute(selectedRoute, route)) throw Object.assign(new Error(), { code: 'SSH_ROUTE_CHANGED' });
-      setPrepared({ selectionToken: result.selectionToken, hostFingerprints: result.hostFingerprints, route: selectedRoute, trustSource: result.trustSource,
+      setPrepared({ selectionToken: result.selectionToken, hostFingerprints: result.hostFingerprints, route: selectedRoute, trustSource: result.trustSource, liveEligible: result.liveEligible !== false,
         ...(authType === 'publickey' ? { keyLabel: result.keyLabel, keyFingerprint: result.keyFingerprint } : {}) });
       setConfirmed(false);
     }, authType === 'password' ? '无法读取主机指纹，请检查线路和主机。' : '无法更新 SSH 连接，请重试。');
   };
   const save = () => {
-    if (hasActiveSessions || inFlight.current || !prepared || !confirmed || !draft.name.trim() || !validRoute || !sameRoute(prepared.route, route)) return;
+    if (inFlight.current || !prepared || !confirmed || !draft.name.trim() || !validRoute || !sameRoute(prepared.route, route)) return;
     const password = authType === 'password' ? passwordInput.current?.value : undefined;
     if (authType === 'password' && !password) return;
     clearPasswords();
     void run('save', async isCurrent => {
       try {
-        const result = checkedList(await api.call('saveTerminalSshConnection', { id: profileId, name: draft.name.trim(), selectionToken: prepared.selectionToken, hostKeyConfirmed: true,
-          ...(authType === 'password' ? { password } : {}) }));
+        const response = await api.call('saveTerminalSshConnection', { id: profileId, name: draft.name.trim(), selectionToken: prepared.selectionToken, hostKeyConfirmed: true,
+          ...(authType === 'password' ? { password } : {}) });
+        const result = checkedList(response);
         if (isCurrent()) {
+          setNotice(liveUpdateNotice(response?.liveUpdate));
           const created = result.connections.find(connection => !state.connections.some(previous => previous.id === connection.id));
           acceptList(result); if (created) setSelectedId(created.id);
           setDraft(emptyDraft()); setAdding(false);
@@ -249,7 +264,9 @@ export function TerminalSshConnections({ profileId, profileName, hasActiveSessio
   const ready = desktopAvailable && state.profileId === profileId && state.status === 'ready' && state.supported;
   const normalizedQuery = query.trim().toLocaleLowerCase();
   const visibleConnections = connections.filter(connection => [connection.name, connection.host, connection.user, connection.alias, connection.port].join(' ').toLocaleLowerCase().includes(normalizedQuery));
-  const editDisabled = !ready || !!pending || hasActiveSessions;
+  // Adding is allowed while sessions run; changing a connection in use is not.
+  const addDisabled = !ready || !!pending;
+  const editDisabled = addDisabled || hasActiveSessions;
   const currentAuthType = adding ? authType : selected?.authType;
   const passwordStatus = connection => connection.passwordSaved
     ? connection.passwordReady ? '密码已保存' : '已保存的密码暂不可用'
@@ -272,13 +289,14 @@ export function TerminalSshConnections({ profileId, profileName, hasActiveSessio
   return <section className="terminal-ssh-connections ssh-connections-workspace" aria-label={t('SSH 连接')}>
     <div className="ssh-workspace-toolbar">
       <label className="ssh-workspace-search"><MagnifyingGlass size={17} aria-hidden="true" /><input type="search" aria-label={t('搜索 SSH 主机')} placeholder={t('搜索 SSH 主机')} value={query} onChange={event => setQuery(event.target.value)} /></label>
-      <button className="ssh-workspace-button is-primary" disabled={editDisabled} onClick={() => { resetEditor(); setAdding(true); }}><Plus size={16} />{t('添加连接')}</button>
+      <button className="ssh-workspace-button is-primary" disabled={addDisabled} onClick={() => { resetEditor(); setAdding(true); setNotice(null); }}><Plus size={16} />{t('添加连接')}</button>
       {onClose && <button className="ssh-workspace-icon-button" disabled={!!pending} onClick={close} aria-label={t('关闭')}><X size={17} /></button>}
     </div>
     <p className="ssh-workspace-route">{t('连接固定使用所选线路，失败不会切换。')}</p>
     {!desktopAvailable && <p className="ssh-workspace-notice" role="status">{t('SSH 连接需要境舱桌面应用。')}</p>}
     {desktopAvailable && state.status === 'ready' && !state.supported && <p className="ssh-workspace-notice" role="status">{t('SSH 连接目前仅支持 macOS。')}</p>}
-    {hasActiveSessions && <p className="ssh-workspace-notice" role="status">{t(busyMessage)}</p>}
+    {hasActiveSessions && ready && <p className="ssh-workspace-notice" role="status">{t(liveSessionMessage)}</p>}
+    {notice && !error && <p className={`ssh-workspace-notice ${notice.tone === 'success' ? 'is-success' : ''}`} role="status">{t(notice.text, notice.vars)}</p>}
     {error && <div className="terminal-new-session-error ssh-workspace-error" role="status">{t(error)}{state.status === 'error' && <button className="ssh-workspace-button" disabled={!!pending} onClick={() => void load()}>{t('重试')}</button>}</div>}
     <div className="ssh-workspace-columns">
       <div className="ssh-workspace-hosts">
@@ -298,20 +316,20 @@ export function TerminalSshConnections({ profileId, profileName, hasActiveSessio
         <label><span>{t('连接名称')}</span><input autoFocus maxLength={80} value={draft.name} disabled={!!pending} onChange={event => setDraft(value => ({ ...value, name: event.target.value }))} /></label>
         <div className="terminal-ssh-target"><label><span>{t('主机')}</span><input autoCapitalize="none" spellCheck={false} maxLength={253} value={draft.host} disabled={!!pending} onChange={event => updateTarget('host', event.target.value)} /></label><label><span>{t('端口')}</span><input type="number" min="1" max="65535" step="1" value={draft.port} disabled={!!pending} onChange={event => updateTarget('port', event.target.value)} /></label></div>
         <label><span>{t('用户名')}</span><input autoCapitalize="none" spellCheck={false} maxLength={64} value={draft.user} disabled={!!pending} onChange={event => updateTarget('user', event.target.value)} /></label>
-        <label><span>{t('连接线路')}</span><select aria-label={t('连接线路')} value={routeKey(route)} disabled={!ready || hasActiveSessions || (!!pending && pending !== 'pick')} onChange={event => changeRoute(event.target.value)}>{!route && <option value="" disabled>{t('请选择可用的 SSH 连接线路。')}</option>}{routeOptions.map(option => <option key={routeKey(option.route)} value={routeKey(option.route)} disabled={!option.available}>{optionLabel(option)}{!option.available && ` · ${t('线路不可用')}`}</option>)}</select></label>
-        {route?.kind === 'host' && <p className="terminal-ssh-note">{t('本机网络会向远端显示该出口 IP。')}</p>}
+        <label><span>{t('连接线路')}</span><select aria-label={t('连接线路')} value={routeKey(route)} disabled={!ready || (!!pending && pending !== 'pick')} onChange={event => changeRoute(event.target.value)}>{!route && <option value="" disabled>{t('请选择可用的 SSH 连接线路。')}</option>}{routeOptions.map(option => <option key={routeKey(option.route)} value={routeKey(option.route)} disabled={!option.available}>{optionLabel(option)}{!option.available && ` · ${t('线路不可用')}`}</option>)}</select></label>
+        {route?.kind === 'host' && <p className="terminal-ssh-note">{t(hasActiveSessions ? '保存后，运行中的会话可经本机网络直连此主机，远端会看到本机出口 IP。' : '本机网络会向远端显示该出口 IP。')}</p>}
         <label><span>{t('登录方式')}</span><select aria-label={t('登录方式')} value={authType} disabled={!!pending} onChange={event => changeAuthType(event.target.value)}><option value="password">{t('密码登录')}</option><option value="publickey">{t('私钥登录')}</option></select></label>
         {authType === 'password' ? <>
-          <label><span>{t('密码')}</span><input ref={passwordInput} type="password" autoComplete="off" maxLength={1024} disabled={!!pending || hasActiveSessions} onChange={event => setHasPassword(!!event.currentTarget.value)} /></label>
+          <label><span>{t('密码')}</span><input ref={passwordInput} type="password" autoComplete="off" maxLength={1024} disabled={!!pending} onChange={event => setHasPassword(!!event.currentTarget.value)} /></label>
           <p className="terminal-ssh-note">{t('密码由系统加密保存在本机，重启后仍可使用。')}</p>
-          <button type="button" className="ssh-workspace-button" disabled={editDisabled || !validTarget || !validRoute} onClick={() => void chooseIdentity()}>{t(pending === 'pick' ? '正在读取指纹…' : '读取主机指纹')}</button>
+          <button type="button" className="ssh-workspace-button" disabled={addDisabled || !validTarget || !validRoute} onClick={() => void chooseIdentity()}>{t(pending === 'pick' ? '正在读取指纹…' : '读取主机指纹')}</button>
         </> : <>
-          <button type="button" className="ssh-workspace-button" disabled={editDisabled || !validTarget || !validRoute} onClick={() => void chooseIdentity()}><Key size={14} />{t(pending === 'pick' ? '正在检查密钥…' : prepared ? '更换私钥' : '选择私钥')}</button>
+          <button type="button" className="ssh-workspace-button" disabled={addDisabled || !validTarget || !validRoute} onClick={() => void chooseIdentity()}><Key size={14} />{t(pending === 'pick' ? '正在检查密钥…' : prepared ? '更换私钥' : '选择私钥')}</button>
         </>}
       </div>
-      {prepared && <div className="terminal-ssh-identity"><dl>{authType === 'publickey' && <div><dt>{prepared.keyLabel}</dt><dd>{prepared.keyFingerprint}</dd></div>}<div><dt>{t(prepared.trustSource === 'probe' ? '主机指纹（首次探测，尚未确认）' : '主机指纹（来自本机 known_hosts）')}</dt><dd>{prepared.hostFingerprints.map(value => <code key={value}>{value}</code>)}</dd></div></dl><label><input type="checkbox" checked={confirmed} disabled={!!pending} onChange={event => setConfirmed(event.target.checked)} /><span>{t(prepared.trustSource === 'probe' ? authType === 'password' ? '我已核对并信任此主机指纹' : '我已核对密钥并信任此主机指纹' : authType === 'password' ? '我已核对已信任的主机指纹' : '我已核对密钥和已信任的主机指纹')}</span></label></div>}
+      {prepared && <div className="terminal-ssh-identity"><dl>{authType === 'publickey' && <div><dt>{prepared.keyLabel}</dt><dd>{prepared.keyFingerprint}</dd></div>}<div><dt>{t(prepared.trustSource === 'probe' ? '主机指纹（首次探测，尚未确认）' : '主机指纹（来自本机 known_hosts）')}</dt><dd>{prepared.hostFingerprints.map(value => <code key={value}>{value}</code>)}</dd></div></dl><label><input type="checkbox" checked={confirmed} disabled={!!pending} onChange={event => setConfirmed(event.target.checked)} /><span>{t(prepared.trustSource === 'probe' ? authType === 'password' ? '我已核对并信任此主机指纹' : '我已核对密钥并信任此主机指纹' : authType === 'password' ? '我已核对已信任的主机指纹' : '我已核对密钥和已信任的主机指纹')}</span></label>{hasActiveSessions && authType === 'publickey' && !prepared.liveEligible && <p className="terminal-ssh-note" role="status">{t('此私钥不在 ~/.ssh 中，运行中的会话无法安全加入，将在新建的终端会话中生效。')}</p>}</div>}
           {help}
-          <div className="ssh-workspace-actions"><button type="button" className="ssh-workspace-button" disabled={!!pending} onClick={cancel}>{t('取消')}</button><button type="submit" className="ssh-workspace-button is-primary" aria-busy={pending === 'save' || undefined} disabled={editDisabled || !validRoute || !prepared || !confirmed || !draft.name.trim() || (authType === 'password' && !hasPassword)}>{t(pending === 'save' ? '保存中…' : '保存连接')}</button></div>
+          <div className="ssh-workspace-actions"><button type="button" className="ssh-workspace-button" disabled={!!pending} onClick={cancel}>{t('取消')}</button><button type="submit" className="ssh-workspace-button is-primary" aria-busy={pending === 'save' || undefined} disabled={addDisabled || !validRoute || !prepared || !confirmed || !draft.name.trim() || (authType === 'password' && !hasPassword)}>{t(pending === 'save' ? '保存中…' : '保存连接')}</button></div>
         </form> : selected ? <div className="terminal-ssh-connection ssh-workspace-selected" key={selected.id}>
           <div className="ssh-workspace-detail-heading"><span className="ssh-workspace-detail-icon">{selected.authType === 'password' ? <LockKey size={22} /> : <Key size={22} />}</span><div><h2>{selected.name}</h2><p>{selected.user}@{selected.host}:{selected.port}</p></div></div>
           <span className={`ssh-workspace-auth-badge ${selected.authType === 'password' && !selected.passwordReady ? 'needs-password' : ''}`}>{t(selected.authType === 'password' ? selected.passwordReady || selected.passwordSaved ? passwordStatus(selected) : '需先提供密码，不会切换线路。' : '私钥登录')}</span>

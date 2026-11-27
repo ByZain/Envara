@@ -14,6 +14,7 @@ const connections = [{ id: 'ssh_fixture', alias: 'envara-aaaaaaaaaaaa', name: 'S
 const publicConnections = connections.map(({ id, alias, name }) => ({ id, alias, name }));
 const manifestConnections = values => values.map(({ id, alias, name, host, port, user }) => ({ id, alias, name, host, port, user }));
 const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; };
+const noLiveUpdate = { status: 'none', sessions: 0, failed: 0, reason: null };
 
 class FakePty {
   constructor(options, pid) { this.options = options; this.pid = pid; this.exits = new Set(); this.written = []; this.kills = 0; }
@@ -39,11 +40,12 @@ async function fixture(t, options = {}) {
   const calls = { list: [], describe: [], browserCreate: [], create: [], save: [], remove: [], prepare: [], preparePassword: [], setPassword: [], forgetPassword: [], close: 0, processClose: 0, installer: 0 };
   const sshManager = { ready: Promise.resolve(),
     list: async ({ id }) => { calls.list.push({ id }); return { supported: options.supported !== false, connections: structuredClone(selectedConnections(id)) }; },
-    prepareIdentity: async args => { calls.prepare.push(args); return { selectionToken: 'synthetic-selection' }; },
-    preparePassword: async args => { calls.preparePassword.push(args); return { authType: 'password', selectionToken: 'synthetic-password-selection' }; },
+    prepareIdentity: async args => { calls.prepare.push(args); return { selectionToken: 'synthetic-selection', liveEligible: false }; },
+    preparePassword: async args => { calls.preparePassword.push(args); return { authType: 'password', selectionToken: 'synthetic-password-selection', liveEligible: true }; },
     setPassword: async args => { calls.setPassword.push(args); },
     forgetPassword: async args => { calls.forgetPassword.push(args); },
-    save: async args => { calls.save.push(args); }, remove: async args => { calls.remove.push(args); },
+    save: async args => { calls.save.push(args); return options.save?.(args) ?? { liveEligible: true, liveUpdate: noLiveUpdate }; },
+    remove: async args => { calls.remove.push(args); },
     close: async () => { calls.close++; },
     async createSession(args) {
       calls.create.push(args); await options.beforeBinding?.(args);
@@ -53,17 +55,19 @@ async function fixture(t, options = {}) {
       const selectedRecords = structuredClone(selectedConnections(args.profileId)).filter(item => item.authType !== 'password' || item.passwordReady === true);
       const loaded = manifestConnections(selectedRecords).map((record, index) => options.sessionVersion === 2
         ? { ...record, authType: selectedRecords[index].authType ?? 'publickey', expiresAt: null } : record), selected = loaded.length > 0;
-      const agentSocket = selected ? path.join(agentRoot, 'agent.sock') : null;
+      const agentSocket = path.join(agentRoot, 'agent.sock'), directSocket = path.join(agentRoot, 'transport.sock');
       const manifest = { schema: 'envara.ssh-session', version: options.sessionVersion ?? 1, connections: loaded,
         expiresAt: options.sessionVersion === 2 ? null : selected ? clock.now + 3600000 : null };
       await writeFile(config, '# Synthetic protected SSH configuration\n', { mode: 0o400 });
-      if (selected) await writeFile(targets, JSON.stringify(loaded.map(({ host, port }) => ({ host, port }))), { mode: 0o400 });
+      await writeFile(targets, JSON.stringify(loaded.map(({ host, port }) => ({ host, port }))), { mode: 0o400 });
       await writeFile(manifestPath, JSON.stringify(manifest), { mode: 0o400 });
       for (const name of ['ssh', 'envara-ssh']) await writeFile(path.join(binDirectory, name), '#!/bin/sh\nexit 64\n', { mode: 0o500 });
-      const binding = { binDirectory, agentRoot, agentSocket, allowedAgentSocket: agentSocket, allowedSockets: [path.join(agentRoot, 'command.sock')], manifest, closed: false,
+      const binding = { binDirectory, agentRoot, agentSocket, allowedAgentSocket: agentSocket,
+        allowedSockets: [agentSocket, path.join(agentRoot, 'command.sock'), directSocket], manifest, closed: false,
         protectedPaths: [privateRoot, privateKey, privateRecord], readablePaths: [agentRoot], readOnlyPaths: [agentRoot], disposed: 0,
-        environment: { ENVARA_SSH_CONFIG: config, ENVARA_SSH_CONNECTIONS: manifestPath,
-          ...(selected ? { ENVARA_SSH_TARGETS: targets, SSH_AUTH_SOCK: agentSocket, ENVARA_SSH_PROXY_URL: args.proxyUrl } : {}) },
+        environment: { ENVARA_SSH_CONFIG: config, ENVARA_SSH_CONNECTIONS: manifestPath, ENVARA_SSH_TARGETS: targets,
+          ...(selectedRecords.some(record => record.authType !== 'password') ? { SSH_AUTH_SOCK: agentSocket } : {}),
+          ENVARA_SSH_PROXY_URL: args.proxyUrl, ENVARA_SSH_DIRECT_SOCKET: directSocket, ENVARA_SSH_DIRECT_TOKEN: 'e'.repeat(64) },
         describe() { calls.describe.push(args.sessionId); return describeSshSession(manifest, clock.now, { closed: binding.closed }); },
         async dispose() { binding.closed = true; binding.disposed++; await options.disposeBinding?.(binding); await rm(agentRoot, { recursive: true, force: true }); } };
       bindings.push(binding); return binding;
@@ -113,7 +117,8 @@ for (const kind of ['shell', 'claude-code']) {
     assert.equal(f.wraps[0].settings.routePort, f.context.proxy.port);
     assert.deepEqual(result.ssh, { privateKeyProtection: true, available: true, connections: publicConnections });
     const snapshot = JSON.stringify(await f.service.snapshot());
-    for (const secret of [f.privateKey, binding.agentSocket, ...['ENVARA_SSH_CONFIG', 'ENVARA_SSH_CONNECTIONS', 'ENVARA_SSH_TARGETS'].map(key => binding.environment[key]), 'synthetic-route-password']) assert.ok(!snapshot.includes(secret));
+    for (const secret of [f.privateKey, binding.agentSocket, ...['ENVARA_SSH_CONFIG', 'ENVARA_SSH_CONNECTIONS', 'ENVARA_SSH_TARGETS', 'ENVARA_SSH_DIRECT_TOKEN'].map(key => binding.environment[key]), 'synthetic-route-password']) assert.ok(!snapshot.includes(secret));
+    assert.equal(f.service.redact(internal, binding.environment.ENVARA_SSH_DIRECT_TOKEN, true), '[redacted]');
     if (kind === 'claude-code') {
       assert.equal(result.browserProfileId, 'chosen'); assert.equal(result.deviceIdentifierRestrictions, true);
       const prepared = internal.claudeLaunch;
@@ -146,44 +151,97 @@ for (const kind of ['shell', 'claude-code']) {
   });
 }
 
-test('SSH selection forwards explicit fields, but save/remove refuse any live terminal before calling the manager', async t => {
-  const f = await fixture(t);
+test('SSH selection forwards explicit fields and save reports the live update while removal stays blocked', async t => {
+  const liveUpdate = { status: 'deferred', sessions: 0, failed: 0, reason: 'SSH_KEY_OUTSIDE_PROTECTED' };
+  const f = await fixture(t, { save: () => ({ liveEligible: false, liveUpdate }) });
   const selected = { id: 'chosen', host: 'host.invalid', port: 2222, user: 'fixture', keyPath: f.privateKey };
-  assert.deepEqual(await f.service.prepareTerminalSshIdentity(selected), { selectionToken: 'synthetic-selection' });
+  assert.deepEqual(await f.service.prepareTerminalSshIdentity(selected), { selectionToken: 'synthetic-selection', liveEligible: false });
   assert.deepEqual(f.calls.prepare, [{ ...selected, route: { kind: 'host' } }]);
   const session = await f.start();
-  await assert.rejects(f.service.saveTerminalSshConnection({ hostKeyConfirmed: true, id: 'chosen', name: 'Synthetic', selectionToken: 'synthetic-selection' }), { code: 'TERMINAL_SSH_BUSY' });
+  const saved = await f.service.saveTerminalSshConnection({ hostKeyConfirmed: true, id: 'chosen', name: 'Synthetic', selectionToken: 'synthetic-selection' });
+  assert.deepEqual(saved, { supported: true, connections, liveUpdate });
   await assert.rejects(f.service.removeTerminalSshConnection({ id: 'chosen', connectionId: 'ssh_fixture' }), { code: 'TERMINAL_SSH_BUSY' });
-  assert.deepEqual(f.calls.save, []); assert.deepEqual(f.calls.remove, []);
+  assert.deepEqual(f.calls.remove, []);
   await f.service.close({ sessionId: session.sessionId });
-  await f.service.saveTerminalSshConnection({ hostKeyConfirmed: true, id: 'chosen', name: 'Synthetic', selectionToken: 'synthetic-selection' });
   await f.service.removeTerminalSshConnection({ id: 'chosen', connectionId: 'ssh_fixture' });
   assert.deepEqual(f.calls.save, [{ id: 'chosen', name: 'Synthetic', selectionToken: 'synthetic-selection', hostKeyConfirmed: true }]);
   assert.deepEqual(f.calls.remove, [{ id: 'chosen', connectionId: 'ssh_fixture' }]);
 });
 
-test('password preparation and grants forward only selected fields and refuse mutation while a session is active', async t => {
-  const f = await fixture(t);
+test('password preparation and save forward only selected fields while changing an existing grant requires idle', async t => {
+  const liveUpdate = { status: 'applied', sessions: 1, failed: 0, reason: null };
+  const f = await fixture(t, { save: () => ({ liveEligible: true, liveUpdate }) });
   const target = { id: 'chosen', host: 'host.invalid', port: 2222, user: 'fixture' };
   const prepared = await f.service.prepareTerminalSshPassword({ ...target, password: 'not-forwarded', keyPath: '/not-forwarded' });
-  assert.deepEqual(prepared, { authType: 'password', selectionToken: 'synthetic-password-selection' });
+  assert.deepEqual(prepared, { authType: 'password', selectionToken: 'synthetic-password-selection', liveEligible: true });
   assert.deepEqual(f.calls.preparePassword, [{ ...target, route: { kind: 'host' } }]);
   const args = { id: 'chosen', connectionId: 'ssh_fixture', password: 'synthetic-ssh-secret' };
   const save = { id: 'chosen', name: 'Password server', selectionToken: prepared.selectionToken, hostKeyConfirmed: true, password: args.password };
   const session = await f.start();
   await assert.rejects(f.service.setTerminalSshPassword(args), { code: 'TERMINAL_SSH_BUSY' });
   await assert.rejects(f.service.forgetTerminalSshPassword(args), { code: 'TERMINAL_SSH_BUSY' });
-  await assert.rejects(f.service.saveTerminalSshConnection(save), { code: 'TERMINAL_SSH_BUSY' });
-  assert.deepEqual(f.calls.setPassword, []); assert.deepEqual(f.calls.save, []);
+  assert.deepEqual((await f.service.saveTerminalSshConnection({ ...save, keyPath: '/not-forwarded' })).liveUpdate, liveUpdate);
+  assert.deepEqual(f.calls.setPassword, []);
   assert.deepEqual(f.calls.forgetPassword, []);
   await f.service.close({ sessionId: session.sessionId });
   assert.equal((await f.service.setTerminalSshPassword({ ...args, host: 'forged.invalid' })).supported, true);
   assert.deepEqual(f.calls.setPassword, [args]);
   assert.equal((await f.service.forgetTerminalSshPassword({ ...args, host: 'forged.invalid' })).supported, true);
   assert.deepEqual(f.calls.forgetPassword, [{ id: args.id, connectionId: args.connectionId }]);
-  await f.service.saveTerminalSshConnection({ ...save, keyPath: '/not-forwarded' });
   assert.deepEqual(f.calls.save, [save]);
   assert.ok(!JSON.stringify(await f.service.snapshot()).includes(args.password));
+});
+
+test('SSH saves without a running binding report whether an unfenced terminal is already running', async t => {
+  for (const liveEligible of [true, false]) await t.test(String(liveEligible), async t => {
+    const f = await fixture(t, { connections: [], networkFence: null, save: () => ({ liveEligible, liveUpdate: noLiveUpdate }) });
+    const save = { hostKeyConfirmed: true, id: 'chosen', name: 'Synthetic', selectionToken: 'synthetic-selection' };
+    assert.deepEqual((await f.service.saveTerminalSshConnection(save)).liveUpdate, noLiveUpdate);
+    await f.start();
+    assert.equal(f.bindings.length, 0);
+    assert.deepEqual((await f.service.saveTerminalSshConnection(save)).liveUpdate, {
+      status: 'deferred', sessions: 0, failed: 0, reason: liveEligible ? null : 'SSH_KEY_OUTSIDE_PROTECTED',
+    });
+  });
+});
+
+test('a save queued during Claude startup updates that session’s discovery and its added route is revoked by the epoch', async t => {
+  const entered = deferred(), release = deferred();
+  const added = { ...connections[0], authType: 'password', passwordReady: true, route: { kind: 'environment', profileId: 'ssh_secondary' } };
+  const liveUpdate = { status: 'applied', sessions: 1, failed: 0, reason: null };
+  let routeContext;
+  const f = await fixture(t, { connections: [], sessionVersion: 2,
+    beforeBinding: async () => { entered.resolve(); await release.promise; },
+    save: async () => {
+      const session = [...f.service.sessions.values()][0];
+      assert.equal(session.status, 'running');
+      routeContext = await f.service.resolveSshRoute({ ownerProfileId: 'chosen', route: added.route, sessionId: session.sessionId });
+      f.savedConnections.set('chosen', [added]);
+      const [record] = manifestConnections([added]);
+      f.bindings[0].manifest.connections.push({ ...record, authType: added.authType, expiresAt: null });
+      return { liveEligible: true, liveUpdate };
+    },
+  });
+  const opening = f.start('claude-code');
+  await entered.promise;
+  const saving = f.service.saveTerminalSshConnection({ hostKeyConfirmed: true, id: 'chosen', name: added.name, selectionToken: 'synthetic-selection' });
+  assert.equal(f.calls.save.length, 0);
+  release.resolve();
+  const started = await opening, read = f.calls.browserCreate[0].readSshConnections;
+  assert.deepEqual(started.ssh.connections, []);
+  assert.deepEqual(await saving, { supported: true, connections: [added], liveUpdate });
+  const description = read();
+  assert.equal(description.status, 'ready');
+  assert.deepEqual(description.connections.map(record => record.alias), [added.alias]);
+  const session = f.service.sessions.get(started.sessionId);
+  assert.deepEqual(f.service.metadata(session).ssh.connections, publicConnections);
+  assert.equal(routeContext.isActive(), true);
+  await f.service.invalidateSshRouteProfiles([added.route.profileId]);
+  assert.equal(routeContext.isActive(), false);
+  assert.equal(read().status, 'unavailable');
+  assert.deepEqual(read().connections, []);
+  assert.equal(f.bindings[0].disposed, 1);
+  await routeContext.dispose();
 });
 
 test('two sessions can retain 150 SSH route leases each and clean them independently', async t => {
@@ -341,16 +399,19 @@ test('SSH private-key protection requires a literal positive fence attestation a
   });
 });
 
-test('empty SSH workspaces retain protected discovery shims and pinned manifests without an agent', async t => {
+test('empty SSH workspaces pin discovery paths and reserve sockets without listeners', async t => {
   for (const kind of ['shell', 'claude-code']) await t.test(kind, async subtest => {
     const f = await fixture(subtest, { connections: [] }), session = await f.start(kind), binding = f.bindings[0];
-    assert.equal(f.calls.create.length, 1); assert.equal(binding.agentSocket, null);
+    assert.equal(f.calls.create.length, 1);
+    assert.equal(f.wraps[0].settings.sshProtection.agentSocket, binding.agentSocket);
+    assert.deepEqual(f.wraps[0].settings.sshProtection.allowedSockets, binding.allowedSockets);
+    for (const socket of binding.allowedSockets) await assert.rejects(stat(socket), { code: 'ENOENT' });
     assert.ok(f.fakes[0].options.env.PATH.split(path.delimiter).includes(binding.binDirectory));
     for (const name of ['ssh', 'envara-ssh']) assert.ok((await stat(path.join(binding.binDirectory, name))).isFile());
-    for (const key of ['ENVARA_SSH_CONFIG', 'ENVARA_SSH_CONNECTIONS']) {
+    for (const key of ['ENVARA_SSH_CONFIG', 'ENVARA_SSH_CONNECTIONS', 'ENVARA_SSH_TARGETS']) {
       assert.equal(f.fakes[0].options.env[key], binding.environment[key]); assert.ok((await stat(binding.environment[key])).isFile());
     }
-    for (const key of ['SSH_AUTH_SOCK', 'ENVARA_SSH_TARGETS', 'ENVARA_SSH_PROXY_URL']) assert.equal(f.fakes[0].options.env[key], undefined);
+    assert.equal(f.fakes[0].options.env.SSH_AUTH_SOCK, undefined);
     assert.deepEqual(JSON.parse(await readFile(binding.environment.ENVARA_SSH_CONNECTIONS, 'utf8')), binding.manifest);
     assert.equal(binding.describe().status, 'empty'); assert.equal(binding.describe().available, false);
     assert.deepEqual(f.wraps[0].settings.sshProtection.protectedPaths, binding.protectedPaths);
@@ -360,8 +421,9 @@ test('empty SSH workspaces retain protected discovery shims and pinned manifests
       assert.equal(view.status, 'empty'); assert.equal(view.available, false); assert.deepEqual(view.connections, []);
       const prepared = f.service.sessions.get(session.sessionId).claudeLaunch;
       const settings = JSON.parse(await readFile(prepared.args[prepared.args.indexOf('--settings') + 1], 'utf8'));
-      for (const key of ['ENVARA_SSH_CONFIG', 'ENVARA_SSH_CONNECTIONS']) assert.equal(settings.env[key], binding.environment[key]);
-      for (const key of ['SSH_AUTH_SOCK', 'ENVARA_SSH_TARGETS', 'ENVARA_SSH_PROXY_URL']) assert.equal(settings.env[key], undefined);
+      for (const key of ['ENVARA_SSH_CONFIG', 'ENVARA_SSH_CONNECTIONS', 'ENVARA_SSH_TARGETS', 'SSH_AUTH_SOCK'])
+        assert.equal(settings.env[key], binding.environment[key]);
+      for (const key of ['ENVARA_SSH_PROXY_URL', 'ENVARA_SSH_DIRECT_TOKEN']) assert.equal(settings.env[key], undefined);
     }
   });
 });

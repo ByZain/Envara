@@ -12,7 +12,7 @@ import { runSshAskpass } from '../electron/terminal-ssh-askpass.mjs';
 const connection = { id: 'ssh_fixture', alias: 'envara-abcdef123456', name: 'Owned fixture', host: 'ssh-fixture.invalid', port: 2222, user: 'fixture' };
 const secret = 'synthetic-password-for-owned-tests';
 const session = connections => ({ schema: 'envara.ssh-session', version: 2, connections,
-  expiresAt: connections.some(record => record.expiresAt === null) ? null : Math.max(...connections.map(record => record.expiresAt)) });
+  expiresAt: !connections.length || connections.some(record => record.expiresAt === null) ? null : Math.max(...connections.map(record => record.expiresAt)) });
 const capture = () => { const chunks = []; return { chunks, stream: new Writable({ write(chunk, _encoding, done) { chunks.push(Buffer.from(chunk)); done(); } }), text: () => Buffer.concat(chunks).toString() }; };
 async function waitFor(predicate, message = 'condition', timeout = 1500) {
   const deadline = Date.now() + timeout;
@@ -115,6 +115,42 @@ async function askpass(f, index = 0) {
     token: environment.ENVARA_SSH_ASKPASS_TOKEN, output: output.stream });
   return { code, text: output.text() };
 }
+
+test('an empty broker can add a password with its own memory copy after startup', async t => {
+  const f = await fixture(t, { expiresAt: null, manifest: session([]), passwords: new Map() });
+  const before = await connect(f);
+  await waitFor(() => before.frames[0]?.type === 'error');
+  assert.equal(f.children.length, 0);
+  const record = { ...connection, authType: 'password', expiresAt: null }, transfer = Buffer.from(secret);
+  const remove = f.broker.addConnection(record, transfer);
+  transfer.fill(0);
+  const client = await connect(f); await waitFor(() => client.frames[0]?.type === 'ready');
+  assert.deepEqual(await askpass(f), { code: 0, text: `${secret}\n` });
+  remove(); await waitFor(() => f.children[0].finished);
+  assert.equal(client.frames[0]?.type, 'ready');
+});
+
+test('a new password grant and its rollback leave existing aliases and SSH children intact', async t => {
+  const previous = { ...connection, authType: 'password', expiresAt: null };
+  const added = { ...previous, id: 'ssh_new', alias: 'envara-123456abcdef', host: 'new.invalid' };
+  const f = await fixture(t, { expiresAt: null, manifest: session([previous]) });
+  const first = await connect(f); await waitFor(() => first.frames[0]?.type === 'ready');
+  assert.throws(() => f.broker.addConnection(added), { code: 'SSH_BROKER_INVALID' });
+  const remove = f.broker.addConnection(added, Buffer.from('synthetic-new-password'));
+  assert.throws(() => f.broker.addConnection(added, Buffer.from(secret)), { code: 'SSH_BROKER_INVALID' });
+  const key = { ...added, id: 'ssh_key', alias: 'envara-987654321abc', authType: 'publickey' };
+  const removeKey = f.broker.addConnection(key);
+  const ambiguous = await connect(f, [`${added.user}@${added.host}`, '-p', `${added.port}`]);
+  await waitFor(() => ambiguous.frames[0]?.code === 'SSH_TARGET_AMBIGUOUS');
+  removeKey();
+  const second = await connect(f, [added.alias]); await waitFor(() => second.frames[0]?.type === 'ready');
+  assert.deepEqual(await askpass(f, 1), { code: 0, text: 'synthetic-new-password\n' });
+  remove(); remove(); await waitFor(() => f.children[1].finished);
+  assert.equal(f.children[0].finished, undefined); assert.equal(first.channel.destroyed, false);
+  assert.deepEqual(await askpass(f), { code: 0, text: `${secret}\n` });
+  const denied = await connect(f, [added.alias]); await waitFor(() => denied.frames[0]?.code === 'SSH_TARGET_NOT_AUTHORIZED');
+  assert.equal(f.children.length, 2);
+});
 
 test('broker reparses authorization, launches fixed password-only SSH and delivers its secret only once', async t => {
   const f = await fixture(t), c = await connect(f);

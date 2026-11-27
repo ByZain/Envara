@@ -1,7 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import net from 'node:net';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
+import path from 'node:path';
 import { promisify } from 'node:util';
 import { KNOWN_LOCAL_PROXY_PORTS, TERMINAL_FENCE_EXECUTABLE, TerminalNetworkFence, environmentProxyPorts, systemProxyPorts, terminalFenceProfile } from '../electron/terminal-network-fence.mjs';
 
@@ -59,6 +62,75 @@ test('device identifier restrictions are explicit and preserve the existing netw
   assert.match(restricted, /\(deny sysctl-read \(sysctl-name "kern\.uuid"\)\)/);
   assert.doesNotMatch(restricted, /\(deny iokit-get-properties\)|\(deny sysctl-read\)|kern\.hostname|kern\.bootsessionuuid|hw\.model|hw\.memsize/);
   for (const value of ['true', null, 1, {}]) assert.throws(() => terminalFenceProfile({ restrictDeviceIdentifiers: value }), { code: 'TERMINAL_DEVICE_IDENTIFIERS_UNAVAILABLE' });
+});
+
+test('SSH socket rules reserve three literal paths within the existing socket and policy limits', () => {
+  const agentRoot = '/private/tmp/envara-ssh-fixture', lease = path.join(agentRoot, 'lease');
+  const sockets = ['agent.sock', 'command.sock', 'transport.sock'].map(name => path.join(lease, name));
+  const sshProtection = { agentRoot, protectedPaths: [agentRoot], allowedSockets: sockets, agentSocket: sockets[0] };
+  const profile = terminalFenceProfile({ sshProtection });
+  const grants = profile.split('\n').filter(line => line.startsWith('(allow network-outbound (remote unix-socket (literal'));
+  assert.deepEqual(grants, sockets.map(socket => `(allow network-outbound (remote unix-socket (literal ${JSON.stringify(socket)})))`));
+  const atLimit = [...sockets, ...Array.from({ length: 29 }, (_, index) => path.join(lease, `fixture-${index}.sock`))];
+  terminalFenceProfile({ sshProtection: { ...sshProtection, allowedSockets: atLimit } });
+  const refused = { code: 'TERMINAL_SSH_PROTECTION_UNAVAILABLE' };
+  assert.throws(() => terminalFenceProfile({ sshProtection: { ...sshProtection, allowedSockets: [...atLimit, path.join(lease, 'over.sock')] } }), refused);
+  const oversized = Array.from({ length: 34 }, (_, index) => `${agentRoot}/${index}-${'x'.repeat(4000)}`);
+  assert.throws(() => terminalFenceProfile({ sshProtection: { ...sshProtection, protectedPaths: [agentRoot, ...oversized] } }), refused);
+});
+
+test('real Seatbelt grants Unix sockets that appear after the process is fenced', { ...onlyMac, timeout: 10000 }, async t => {
+  try { await run(TERMINAL_FENCE_EXECUTABLE, ['-p', '(version 1)(allow default)', '/usr/bin/true'], { timeout: 3000 }); }
+  catch (error) {
+    if (error.code !== 71 || !error.stderr?.includes('sandbox_apply: Operation not permitted')) throw error;
+    t.skip('This macOS process cannot apply Seatbelt policies.'); return;
+  }
+  const agentRoot = await mkdtemp(path.join(await realpath('/tmp'), 'evsf-'));
+  const lease = path.join(agentRoot, 'lease'), publicDirectory = path.join(lease, 'public');
+  const [agentSocket, commandSocket, transportSocket, ungranted] = ['agent.sock', 'command.sock', 'transport.sock', 'auth.sock']
+    .map(name => path.join(lease, name));
+  const sockets = [agentSocket, commandSocket, transportSocket];
+  const servers = [];
+  let child;
+  t.after(async () => {
+    if (child && child.exitCode === null && child.signalCode === null) child.kill();
+    await Promise.all(servers.map(server => server.listening ? new Promise(resolve => server.close(resolve)) : undefined));
+    await rm(agentRoot, { recursive: true, force: true });
+  });
+  await mkdir(publicDirectory, { recursive: true, mode: 0o700 });
+  const profile = terminalFenceProfile({ sshProtection: { agentRoot, agentSocket, allowedSockets: sockets, protectedPaths: [agentRoot],
+    readOnlyPaths: [publicDirectory], readablePaths: [publicDirectory] } });
+  const probe = `const net = require('node:net'), fs = require('node:fs');
+    const attempt = path => new Promise(resolve => {
+      const socket = net.connect({ path });
+      socket.once('data', chunk => { resolve(chunk.toString()); socket.destroy(); });
+      socket.once('error', error => resolve(error.code));
+      socket.setTimeout(2000, () => { resolve('TIMEOUT'); socket.destroy(); });
+    });
+    process.stdin.once('data', async () => {
+      let write = 'allowed';
+      try { fs.writeFileSync(process.argv[1], 'synthetic'); } catch (error) { write = error.code; }
+      console.log(JSON.stringify({ sockets: await Promise.all(process.argv.slice(2).map(attempt)), write }));
+    });
+    console.log('ready');`;
+  child = spawn(TERMINAL_FENCE_EXECUTABLE, ['-p', profile, process.execPath, '-e', probe,
+    '--', path.join(publicDirectory, 'tampered.tmp'), ...sockets, ungranted], { env: { PATH: '/usr/bin:/bin' } });
+  const done = once(child, 'close');
+  let output = '', errors = '';
+  child.stdin.on('error', () => {});
+  child.stdout.setEncoding('utf8'); child.stdout.on('data', chunk => { output += chunk; });
+  child.stderr.setEncoding('utf8'); child.stderr.on('data', chunk => { errors += chunk; });
+  await Promise.race([once(child.stdout, 'data'), done]);
+  assert.equal(output.trim(), 'ready', errors);
+  for (const socket of [...sockets, ungranted]) {
+    const server = net.createServer(client => client.end('owned')); servers.push(server);
+    server.listen(socket); await once(server, 'listening');
+  }
+  child.stdin.end('probe\n');
+  const [code] = await done;
+  assert.equal(code, 0, errors);
+  const [, result] = output.trim().split('\n');
+  assert.deepEqual(JSON.parse(result), { sockets: ['owned', 'owned', 'owned', 'EPERM'], write: 'EPERM' });
 });
 
 test('wrapping refuses instead of starting an unfenced shell', async () => {

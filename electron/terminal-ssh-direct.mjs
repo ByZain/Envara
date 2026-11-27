@@ -48,27 +48,32 @@ function bounded(promise, milliseconds) {
 }
 
 export async function createSshDirectTransport({ directory, connections, isActive, connect = net.connect, openConnection,
+  token = randomBytes(32).toString('hex'),
   connectTimeoutMs = 10000, handshakeTimeoutMs = 10000, cleanupTimeoutMs = 2000 } = {}) {
   const targets = new Map();
-  let directoryIdentity;
+  let directoryIdentity, bytes = 2;
+  const registerTarget = record => {
+    if (!exact(record, ['alias', 'host', 'port']) || !aliasValid(record.alias) || targets.has(record.alias)) throw fail('SSH_DIRECT_CONFIGURATION');
+    let target;
+    try { target = validateSshTarget(record.host, record.port); } catch { throw fail('SSH_DIRECT_CONFIGURATION'); }
+    const size = Buffer.byteLength(JSON.stringify({ alias: record.alias, ...target })) + 1;
+    if (bytes + size > MAX_CONNECTION_BYTES) throw fail('SSH_DIRECT_CONFIGURATION');
+    targets.set(record.alias, target);
+    bytes += size;
+    return { target, size };
+  };
   try {
-    if (!Array.isArray(connections) || typeof isActive !== 'function' || typeof connect !== 'function'
+    if (!Array.isArray(connections) || !tokenValid(token) || typeof isActive !== 'function' || typeof connect !== 'function'
         || openConnection !== undefined && typeof openConnection !== 'function' ||
         ![connectTimeoutMs, handshakeTimeoutMs, cleanupTimeoutMs].every(deadlineValid)) throw fail('SSH_DIRECT_CONFIGURATION');
     directoryIdentity = await checkedDirectory(directory);
-    let bytes = 2;
-    for (const record of connections) {
-      if (!exact(record, ['alias', 'host', 'port']) || !aliasValid(record.alias) || targets.has(record.alias)) throw fail('SSH_DIRECT_CONFIGURATION');
-      targets.set(record.alias, validateSshTarget(record.host, record.port));
-      bytes += Buffer.byteLength(JSON.stringify(record)) + 1;
-      if (bytes > MAX_CONNECTION_BYTES) throw fail('SSH_DIRECT_CONFIGURATION');
-    }
+    for (const record of connections) registerTarget(record);
   } catch { throw fail('SSH_DIRECT_CONFIGURATION'); }
   const socket = path.join(directory, 'transport.sock');
   if (Buffer.byteLength(socket) > 100) throw fail('SSH_DIRECT_CONFIGURATION');
   try { await lstat(socket); throw fail('SSH_DIRECT_CONFIGURATION'); }
   catch (error) { if (error.code !== 'ENOENT') throw fail('SSH_DIRECT_CONFIGURATION'); }
-  const token = randomBytes(32).toString('hex'), tokenBytes = Buffer.from(token, 'hex');
+  const tokenBytes = Buffer.from(token, 'hex');
   const states = new Set(), owned = new Map(), openings = new Set();
   let server, socketIdentity, closed = false, cleanup = null, sweep;
   const active = alias => { try { return !closed && targets.has(alias) && isActive(alias) === true; } catch { return false; } };
@@ -86,6 +91,15 @@ export async function createSshDirectTransport({ directory, connections, isActiv
     state.stopped = true; state.client.destroy(); state.upstream?.destroy();
     state.abortController.abort();
     if (!state.opening && (!state.upstream || state.upstream.closed === true)) states.delete(state);
+  };
+  const addConnection = record => {
+    if (closed || !server?.listening) throw fail();
+    const { target, size } = registerTarget(record), { alias } = record;
+    return () => {
+      if (targets.get(alias) !== target) return;
+      targets.delete(alias); bytes -= size;
+      for (const state of states) if (state.alias === alias) stop(state);
+    };
   };
   const refuse = state => {
     clearTimeout(state.handshakeTimer); clearTimeout(state.connectTimer); state.stopped = true;
@@ -197,7 +211,7 @@ export async function createSshDirectTransport({ directory, connections, isActiv
     sweep = setInterval(() => {
       for (const state of states) if (state.alias ? !active(state.alias) : ![...targets.keys()].some(active)) stop(state);
     }, 100); sweep.unref();
-    return { socket, token, dispose };
+    return { socket, token, addConnection, dispose };
   } catch {
     const error = fail();
     // A failed bind never owns another process's existing path.
