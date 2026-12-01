@@ -142,6 +142,7 @@ test('wrapping refuses instead of starting an unfenced shell', async () => {
   await assert.rejects(fence({ inspect: async () => { throw Object.assign(new Error('missing'), { code: 'ENOENT' }); } }).wrap(shell, { routePort: 50000 }), refused);
   await assert.rejects(fence({ execute: async () => { throw new Error('scutil failed'); } }).wrap(shell, { routePort: 50000 }), refused);
   await assert.rejects(fence().wrap(shell, { routePort: 7897 }), refused, 'the bridge may not share a host proxy port');
+  await assert.rejects(fence().wrap(shell, { routePort: 50000, upstreamPort: 7897 }), refused, 'a bridge does not permit a denied local upstream');
   await assert.rejects(fence().wrap(shell, { routePort: 0 }), refused);
   const wrapped = await fence({ environment: { https_proxy: 'http://127.0.0.1:8118' } }).wrap(shell, { routePort: 50000 });
   assert.equal(wrapped.executable, '/usr/bin/sandbox-exec');

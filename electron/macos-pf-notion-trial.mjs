@@ -5,7 +5,7 @@ import { createReadStream } from 'node:fs';
 import { lstat, realpath } from 'node:fs/promises';
 import { execFile, spawn } from 'node:child_process';
 import { verifyPFInstallation, PF_INSTALL_ROOT, PF_APP_SESSION_LEASE_SECONDS } from '../native/macos-pf-routing/controller.mjs';
-import { pfRoutingAnchor, pfAttachEnvironmentId, pfApplicationRegistrationId } from '../native/macos-pf-routing/policy.mjs';
+import { pfRoutingAnchor, pfAttachEnvironmentId, pfApplicationRegistrationId, projectPFGenerationReclamation } from '../native/macos-pf-routing/policy.mjs';
 import { pruneAttachedApplicationCache } from './application-data.mjs';
 import { createPFAuthorizedChannelMux } from './macos-pf-channel-mux.mjs';
 import { createPersistentPFNotionSessionClient, validatePFNotionSessionRequest,
@@ -276,24 +276,15 @@ export class MacOSPFNotionTrial {
   /* What attached applications keep on disk, and its removal, served on a
    * channel of its own in the shared session: never while an application is
    * attached, and only after the same carrier checks as an attach. */
-  async storage(method, params, { housekeeping = false } = {}) {
-    /* Housekeeping runs between runs on the session that is still open: a
-     * later start waits for it, and quitting waits for it before the session
-     * closes. Everything else keeps the ordinary checks. */
-    if (this.closed && !housekeeping) throw error('PF_NOTION_TRIAL_STOPPED');
-    if (this.pending && !housekeeping) throw error('PF_NOTION_TRIAL_BUSY');
+  async storage(method, params) {
+    if (this.closed) throw error('PF_NOTION_TRIAL_STOPPED');
+    if (this.pending) throw error('PF_NOTION_TRIAL_BUSY');
     if (this.state?.cleanupUncertain) throw error('PF_OWNED_RUNTIME_NOT_EMPTY');
-    const housekeepingMux = housekeeping ? this.mux : null;
-    // Housekeeping never opens a session: no administrator prompt for cleanup.
-    if (housekeeping && (!this.mux || this.mux.snapshot().ended === true)) throw error('PF_NOTION_TRIAL_STOPPED');
     await this.verifyCandidate({ carrierOnly: true });
-    if (this.closed && !housekeeping) throw error('PF_NOTION_TRIAL_STOPPED');
-    if (this.pending && !housekeeping) throw error('PF_NOTION_TRIAL_BUSY');
+    if (this.closed) throw error('PF_NOTION_TRIAL_STOPPED');
+    if (this.pending) throw error('PF_NOTION_TRIAL_BUSY');
     if (this.state?.cleanupUncertain) throw error('PF_OWNED_RUNTIME_NOT_EMPTY');
-    // Verification can yield while quit disposes the old mux. Housekeeping
-    // may use only the session it started with, never authorize a new one.
-    if (housekeeping && (this.mux !== housekeepingMux || housekeepingMux?.snapshot().ended !== false)) throw error('PF_NOTION_TRIAL_STOPPED');
-    const key = randomUUID(), target = (housekeeping ? housekeepingMux : this.ensureMux()).acquire({ key });
+    const key = randomUUID(), target = this.ensureMux().acquire({ key });
     const call = createPersistentPFNotionSessionClient({ spawnRootControlledLifecycle: null, acquireChannel: () => target,
       lifetimeMs: PF_SESSION_CHANNEL_LIFETIME_MS, channelKey: key });
     try { return await call(method, params, { timeoutMs: 60000 }); }
@@ -302,21 +293,15 @@ export class MacOSPFNotionTrial {
       try { target.end(); } catch { /* already ended */ }
     }
   }
-  /* A stopped application keeps only its sign-in data: the sealed copy made
-   * for its run is removed on the same open session (the next start copies the
-   * original again), and its caches are emptied. Only a confirmed cleanup
-   * starts this, so nothing of the application is still running. */
+  /* Confirmed stop allows local cache maintenance and imported-data restore.
+   * The native stop path owns sealed generation reclamation. */
   scheduleHousekeeping(request) {
     let registrationId, environmentId;
     try { registrationId = pfApplicationRegistrationId(applicationBundleFor(request.application.executablePath));
       environmentId = pfAttachEnvironmentId(request.application.profileId); } catch { return null; }
     const previous = this.housekeeping ?? Promise.resolve();
     const work = previous.catch(() => {}).then(async () => {
-      const outcome = { applicationId: request.application.id, copy: null, cacheBytesFreed: null };
-      try {
-        const result = await this.storage('reclaimApplicationStorage', { registrationIds: [registrationId], environmentIds: [] }, { housekeeping: true });
-        outcome.copy = result?.registrations?.find(item => item.registrationId === registrationId)?.outcome ?? 'failed';
-      } catch { outcome.copy = 'failed'; }
+      const outcome = { applicationId: request.application.id, cacheBytesFreed: null };
       try { outcome.cacheBytesFreed = await this.pruneApplicationData({ environmentId, registrationId }); } catch { outcome.cacheBytesFreed = null; }
       /* Imported sign-in data waits for this point: the directories exist and
        * the application is stopped. A start waits for this whole step. */
@@ -379,6 +364,8 @@ export class MacOSPFNotionTrial {
     if (first) this.captureFailure(first);
     const cleanup = projectPFNotionFailureDiagnostic(value?.cleanupFailure);
     if (cleanup) this.captureFailure({ cleanupFailure: cleanup }, true);
+    const reclamation = value?.cleanupComplete === true && projectPFGenerationReclamation(value.generationReclamation);
+    if (reclamation) this.state.generationReclamation = reclamation;
   }
   /** Availability is a property of the fixed carrier, not of one application. */
   async available() {
@@ -522,8 +509,7 @@ export class MacOSPFNotionTrial {
       initialFailure: null, cleanupFailure: null, events: [], ...fixedFlags,
       udpPolicy: 'block', maximumLifetimeSeconds: PF_APP_SESSION_LEASE_SECONDS,
       observationSeconds: this.observationSeconds };
-    /* A start right after a stop waits for that stop's housekeeping, so the
-     * removal of the old copy never races the registration of the new one. */
+    /* A start right after a stop waits for cache and imported-data maintenance. */
     const before = this.housekeeping;
     const execute = async () => {
       if (this.closed || this.state.stopRequested) return this.execute(request);

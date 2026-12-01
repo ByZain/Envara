@@ -83,6 +83,51 @@ static int diagnostic_recovery_fixture(void) {
     f.poisoned=0;if(envara_app_native_factory_provider(&f))return 74;
     puts("{\"ok\":true,\"firstFailureSurvivesCleanup\":true,\"preflightErrnoPreserved\":true,\"knownOutcomeOnly\":true,\"unknownAndRollbackAckRemainRefused\":true,\"cleanupCannotRestoreProvider\":true,\"root\":false,\"pf\":false,\"ready\":false,\"protected\":false}");return 0;
 }
+static int reclaim_stop_fixture(void) {
+    NSString *run = @"00000000-0000-4000-8000-000000000001";
+    NSString *environment = @"00000000-0000-4000-8000-000000000002";
+    NSString *registration = @"00000000-0000-4000-8000-000000000003";
+    NSString *version = @"00000000-0000-4000-8000-000000000004";
+    const char *hash = "0000000000000000000000000000000000000000000000000000000000000000";
+    NSDictionary *hook = @{@"runId": run};
+    NSDictionary *lease = @{@"runId": run, @"environmentId": environment, @"registrationId": registration, @"versionId": version,
+        @"controllerPid": @100, @"rootHookLease": hook};
+    NSMutableDictionary *steps = [@{@"stoppingConfirmed": @YES, @"transportReleased": @YES, @"transportExited": @YES,
+        @"referenceReleased": @YES, @"hookRetired": @YES, @"groupsRemoved": @YES, @"leaseRetired": @NO} mutableCopy];
+    NSMutableDictionary *termination = [@{@"exited": @YES, @"exitCode": @0, @"exitSignal": NSNull.null,
+        @"transportAckVerified": @YES, @"channelPoisoned": @NO} mutableCopy];
+    NSMutableDictionary *application = [@{@"environmentId": environment, @"registrationId": registration, @"versionId": version,
+        @"leaseSHA256": [NSString stringWithUTF8String:hash], @"ownedResourcesReclaimed": @YES, @"cleanupStepCompletions": steps,
+        @"channelTermination": termination, @"transport": @{@"schema": @ENVARA_APP_TRANSPORT_PROTOCOL, @"runId": run,
+            @"environmentId": environment}, @"resumed": @YES} mutableCopy];
+    NSMutableDictionary *record = [@{@"schema": @"envara.macos-pf-owned-registry/v1", @"runId": run, @"supervisorPid": @100,
+        @"phase": @"stopping", @"cleanupUncertain": @NO, @"rootHook": @{@"verified": @YES, @"removed": @YES, @"receiptRetired": @YES,
+            @"lease": hook}, @"ownedPFReference": @{@"released": @YES}, @"application": application} mutableCopy];
+    if (!reclaim_stop_matches(record, lease, hash)) return 80;
+    application[@"resumed"] = @NO;
+    if (!reclaim_stop_matches(record, lease, hash)) return 81;
+    for (NSString *key in @[@"stoppingConfirmed", @"transportReleased", @"transportExited", @"referenceReleased", @"hookRetired", @"groupsRemoved"]) {
+        steps[key] = @NO;
+        if (reclaim_stop_matches(record, lease, hash)) return 82;
+        steps[key] = @YES;
+    }
+    termination[@"exitSignal"] = @"SIGKILL";
+    if (reclaim_stop_matches(record, lease, hash)) return 83;
+    termination[@"exitSignal"] = NSNull.null;
+    termination[@"channelPoisoned"] = @YES;
+    if (reclaim_stop_matches(record, lease, hash)) return 84;
+    termination[@"channelPoisoned"] = @NO;
+    record[@"cleanupUncertain"] = @YES;
+    /* The controller latches prior uncertainty until it releases the lock.
+     * The independently verified stop and tail can resolve that old state. */
+    if (!reclaim_stop_matches(record, lease, hash)) return 85;
+    application[@"versionId"] = @"00000000-0000-4000-8000-000000000005";
+    if (reclaim_stop_matches(record, lease, hash)) return 86;
+    application[@"versionId"] = version;
+    if (reclaim_stop_matches(record, lease, "wrong-hash")) return 87;
+    puts("{\"ok\":true,\"confirmedStopAccepted\":true,\"unconfirmedOrMismatchedStopRefused\":true}");
+    return 0;
+}
 static int json_fixture(void) {
     char bytes[ENVARA_PF_RUN_LEASE_LIMIT + 1]; size_t size = envara_factory_fixture_hook(bytes);
     if (!size || envara_factory_fixture_parse_hook(bytes, size) != 1) return 10;
@@ -181,6 +226,7 @@ int main(int argc, char **argv) {
     @autoreleasepool {
         if (argc == 2 && !strcmp(argv[1], "staged-ticket")) return staged_ticket_fixture();
         if (argc == 2 && !strcmp(argv[1], "diagnostic-recovery")) return diagnostic_recovery_fixture();
+        if (argc == 2 && !strcmp(argv[1], "reclaim-stop")) return reclaim_stop_fixture();
         if (argc == 2 && !strcmp(argv[1], "json")) return json_fixture();
         if (argc == 3 && !strcmp(argv[1], "manifest")) return manifest_fixture(argv[2]);
         if (argc == 3 && !strcmp(argv[1], "manifest-file")) return public_manifest_fixture(argv[2]);

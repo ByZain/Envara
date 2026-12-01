@@ -1,10 +1,8 @@
 # Native application registry source
 
 `app-registry.c` implements registration, immutable snapshot copying, current
-version resolution and permanent retirement. It is a library; no installed CLI,
-controller, installer or resource map calls it. Its inspection results always
-have `ready=false` and `protected_ready=false`. It has no launch, resume or
-snapshot deletion API.
+version resolution and storage retirement for the native PF helper. Its
+inspection results always have `ready=false` and `protected_ready=false`.
 
 Production uses only `/Library/PrivilegedHelperTools/io.envara.pf-apps`, separate
 from the installed routing component. It requires real/effective root and
@@ -15,8 +13,9 @@ in production.
 
 An immutable descriptor pins the original canonical bundle, bundle identifier
 and designated signature requirement. Before copying, registration appends and
-flushes a version intent. An incomplete or uncertain intent permanently blocks
-that registration; it never silently restores an older snapshot. Committing
+flushes a version intent. A validated interrupted intent blocks fallback to an
+older snapshot and can be followed by a fresh copy. An unverified journal
+refuses further registration. Committing
 requires a complete copied-tree manifest, strict original and copied nested
 signature validation, equal code identity/content/executable hashes, unchanged
 original identity, exact directory inventories and current named-file identity.
@@ -36,20 +35,22 @@ need an explicitly reviewed preservation policy; refusal is intentional.
 
 Updates require the exact previous current version and the pinned original
 path/identifier/designated requirement. An original update invalidates existing
-resolution. Only the latest complete version resolves. Retirement appends a
-durable tombstone and retains every object. Capacity is bounded to 32 app IDs,
-8 permanent versions per app and 20,000 entries/2 GiB per snapshot; unknown
-content or exhausted capacity stops work rather than deleting history.
+resolution. Only the latest committed snapshot resolves once its copy intent
+has completed. It is the sole retained generation after reclamation. Capacity
+remains bounded to 32 app IDs, 8 versions per app and 20,000 entries/2 GiB per
+snapshot.
 
-The next integration must add fixed authenticated native registration/resolution
-commands to the root helper, bind registration/version IDs to its private launch
-lease, and pass resolver-produced original/snapshot manifests to `envara_gui_stage`.
-Wire callers must not supply manifests, arbitrary paths, commands or function
-pointers. This registry establishes snapshot identity only. Console bootstrap,
-durable realm denial, app/child/helper ownership, private SOCKS/DNS delegation,
-independent whole-guard and all live network acceptance gates remain required
-before a separate authorized resume implementation can exist.
+`app-reclaim-generations` binds to the authenticated controller's sealed lease
+after confirmed native stop. The registry holds an exclusive lock against copy
+and managed launch, checks the old executable paths for live processes, and
+writes and syncs a retirement journal before deleting. Descriptor-relative
+operations remove only verified snapshot payloads and their generation records.
+A later confirmed stop can complete an interrupted retirement. The checkpoint
+preserves the latest commit's predecessor and reports cumulative reclaimed
+allocation in the storage inventory. Tickets, scoped data and installation
+trust records are outside this operation.
 
-The standalone fixture suite compiles with warnings as errors and uses only
-temporary self-owned bundles. It skips production signature/root validation and
-does not execute copied application bytes, install anything or alter networking.
+The standalone fixture suite compiles with warnings as errors and uses
+temporary self-owned bundles. It exercises process inventory with a disposable
+inert fixture executable. Production signature, privileges and live PF behavior
+require separate acceptance.

@@ -1,4 +1,5 @@
 import { sanitizeClaudeKeychainDiagnostic } from '../shared/claude-keychain-diagnostic.mjs';
+import { sanitizeSshDiagnostic } from '../shared/ssh-diagnostic.mjs';
 import { isInterfaceLanguage } from '../shared/interface-languages.mjs';
 import { isAppearancePreference, workspaceAppearance } from '../shared/appearance.mjs';
 import { parseGoogleMapsLocation } from '../shared/network-location.mjs';
@@ -126,6 +127,8 @@ export const api = desktop ? {
       if (typeof failure?.code === 'string') error.code = failure.code;
       const keychainDiagnostic = sanitizeClaudeKeychainDiagnostic(failure?.keychainDiagnostic);
       if (keychainDiagnostic) error.keychainDiagnostic = keychainDiagnostic;
+      const sshDiagnostic = sanitizeSshDiagnostic(failure?.sshDiagnostic);
+      if (sshDiagnostic) error.sshDiagnostic = sshDiagnostic;
       throw error;
     }
   },

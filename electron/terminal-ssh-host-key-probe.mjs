@@ -10,8 +10,32 @@ import { createSshDirectTransport } from './terminal-ssh-direct.mjs';
 import { parseSshPublicKey } from './terminal-ssh-key.mjs';
 import { terminalFenceProfile, TERMINAL_FENCE_EXECUTABLE } from './terminal-network-fence.mjs';
 import { captureTerminalProcess, closeTerminalProcess } from './terminal-process.mjs';
+import { isSshDiagnosticAlgorithm, sanitizeSshDiagnostic } from '../shared/ssh-diagnostic.mjs';
 
-const fail = code => Object.assign(new Error('The SSH host key could not be observed safely.'), { code });
+const fail = (code, sshDiagnostic) =>
+  Object.assign(new Error('The SSH host key could not be observed safely.'), { code, ...(sshDiagnostic ? { sshDiagnostic } : {}) });
+const setupFailure = { stage: 'setup', reason: 'setup-failed' };
+const OUTPUT_LIMIT = 65536;
+
+export function classifySshProbeStderr(stderr) {
+  if (/^(?:(?:\/usr\/bin\/)?sandbox-exec:|[^\r\n]* line \d+: Bad configuration option:|[^\r\n]*: terminating, \d+ bad configuration options)/im.test(stderr))
+    return { ...setupFailure };
+  const mismatch = /^(?:Unable to negotiate with [^\r\n]*?: )?no matching (host key type|key exchange method|cipher|MAC) found[.]?(?: Their offer: ([^\r\n]*))?$/m.exec(stderr);
+  if (mismatch) {
+    const offered = (mismatch[2] ?? '').split(',').filter(isSshDiagnosticAlgorithm).slice(0, 16);
+    return { stage: 'ssh', reason: mismatch[1] === 'host key type' ? 'host-key-algorithm' : 'kex-algorithm',
+      ...(offered.length ? { offered } : {}) };
+  }
+  if (/^(?:ssh: connect to host [^\r\n]+: |(?:kex_exchange_identification|banner exchange): )?Connection time(?:d out|out during banner exchange)(?:[^\r\n]*)$/im.test(stderr))
+    return { stage: 'ssh', reason: 'timeout' };
+  if (/^(?:kex_exchange_identification: )?Connection closed by\b/m.test(stderr))
+    return { stage: 'ssh', reason: 'closed' };
+  if (/^kex_exchange_identification: read: Connection reset by peer\b/m.test(stderr))
+    return { stage: 'ssh', reason: 'reset' };
+  if (/^(?:kex_exchange_identification:|Bad remote protocol version identification\b|Protocol major versions differ\b)/m.test(stderr))
+    return { stage: 'ssh', reason: 'not-ssh' };
+  return { stage: 'ssh', reason: 'no-host-key' };
+}
 const shellQuote = value => `'${value.replaceAll("'", "'\\''")}'`;
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 const safePath = value => typeof value === 'string' && path.isAbsolute(value) && path.normalize(value) === value &&
@@ -50,17 +74,27 @@ export async function probeSshHostKey({ target, routeBinding, connector, isActiv
     const executable = await lstat(nodeExecutable), sandbox = await lstat(TERMINAL_FENCE_EXECUTABLE);
     if (!executable.isFile() || executable.isSymbolicLink() || executable.mode & 0o022 || await realpath(nodeExecutable) !== nodeExecutable ||
         !sandbox.isFile() || sandbox.isSymbolicLink() || sandbox.uid !== 0 || sandbox.mode & 0o022) throw fail('SSH_HOST_PROBE_INVALID');
-  } catch { throw fail('SSH_HOST_PROBE_INVALID'); }
+  } catch { throw fail('SSH_HOST_PROBE_INVALID', { ...setupFailure }); }
   const active = () => { try { return !signal?.aborted && isActive() === true; } catch { return false; } };
   if (signal?.aborted) throw fail('SSH_HOST_PROBE_CANCELLED');
   if (!active()) throw fail('SSH_HOST_PROBE_REVOKED');
-  const ownedDirectory = await mkdtemp(path.join(root, 'probe-'));
-  const ownedIdentity = await directoryIdentity(ownedDirectory);
+  let ownedDirectory, ownedIdentity;
+  try {
+    ownedDirectory = await mkdtemp(path.join(root, 'probe-'));
+    ownedIdentity = await directoryIdentity(ownedDirectory);
+  } catch { throw fail('SSH_HOST_PROBE_INVALID', { ...setupFailure }); }
   const publicDirectory = path.join(ownedDirectory, 'public');
   const outputDirectory = path.join(ownedDirectory, 'capture');
   const home = path.join(ownedDirectory, 'home');
   let transport, partialTransportCleanup, child, identity, exit, cleanupPending, failure, result, deadlineTimer, revokeTimer;
+  let launched = false, connectorDiagnostic, outputBytes = 0, stderrBytes = 0;
+  const stderr = Buffer.alloc(OUTPUT_LIMIT);
   const controller = new AbortController();
+  const drain = chunk => { outputBytes += chunk.length; if (outputBytes > OUTPUT_LIMIT) controller.abort(); };
+  const captureStderr = chunk => {
+    drain(chunk);
+    if (outputBytes <= OUTPUT_LIMIT) { chunk.copy(stderr, stderrBytes); stderrBytes += chunk.length; }
+  };
   const abort = () => controller.abort();
   signal?.addEventListener('abort', abort, { once:true });
   // Owned-directory creation yields after the initial caller-signal check.
@@ -88,15 +122,15 @@ export async function probeSshHostKey({ target, routeBinding, connector, isActiv
   try {
     for (const directory of [publicDirectory,outputDirectory,home]) await mkdir(directory,{mode:0o700});
     const direct = path.join(publicDirectory,'terminal-ssh-direct.mjs');
-    const proxy = path.join(publicDirectory,'terminal-ssh-proxy.mjs');
     const helper = path.join(publicDirectory,'capture.cjs');
-    for (const [file,source] of [[direct,new URL('./terminal-ssh-direct.mjs',import.meta.url)],[proxy,new URL('./terminal-ssh-proxy.mjs',import.meta.url)]])
-      await writeFile(file,await readFile(source),{mode:0o400,flag:'wx'});
+    for (const name of ['terminal-ssh-direct.mjs', 'terminal-ssh-proxy.mjs', 'terminal-ssh-errors.mjs'])
+      await writeFile(path.join(publicDirectory,name),await readFile(new URL(name,import.meta.url)),{mode:0o400,flag:'wx'});
     await writeFile(helper,captureSource,{mode:0o400,flag:'wx'});
     const alias = 'envara-host-key-probe', nonce=randomBytes(32).toString('hex');
     const captureFile=path.join(outputDirectory,'key.json');
     transport=await createTransport({directory:ownedDirectory,connections:[{alias,...checked}],
       isActive:() => !controller.signal.aborted && active(), connectTimeoutMs:Math.min(timeoutMs,10000),
+      onConnectFailure: diagnostic => { connectorDiagnostic = sanitizeSshDiagnostic(diagnostic); },
       connect:options=>{
         if (!active() || controller.signal.aborted || !sameSshTarget(options,checked)) throw fail('SSH_HOST_PROBE_REVOKED');
         return connector({...options,signal:controller.signal});
@@ -130,15 +164,16 @@ export async function probeSshHostKey({ target, routeBinding, connector, isActiv
     child=spawn('/bin/sh',['-c','IFS= read -r ready; [ "$ready" = start ] || exit 1; exec "$@"','envara-probe',
       TERMINAL_FENCE_EXECUTABLE,'-p',profile,'/usr/bin/ssh','-F',config,'-n','-N','-T',alias],
       {cwd:home,env:environment,detached:true,stdio:['pipe','pipe','pipe']});
-    exit=new Promise((resolve,reject)=>{child.once('error',()=>reject(fail('SSH_HOST_PROBE_FAILED')));child.once('close',(code,signal)=>resolve({code,signal}));});
+    exit=new Promise((resolve,reject)=>{child.once('error',()=>reject(fail('SSH_HOST_PROBE_FAILED', { ...setupFailure })));child.once('close',(code,signal)=>resolve({code,signal}));});
     void exit.catch(()=>{});
-    // Bound output, retaining neither server banners nor endpoint diagnostics.
-    let outputBytes=0;
-    const drain=chunk=>{outputBytes+=chunk.length;if(outputBytes>65536)controller.abort();};
-    child.stdout.on('data',drain);child.stderr.on('data',drain);
+    child.stdin.on('error', () => {});
+    child.stdout.on('data',drain);
+    child.stderr.on('data',captureStderr);
     identity=await captureTerminalProcess(child.pid);
     const interrupted=new Promise((_,reject)=>{
-      const cancelled=()=>reject(fail(signal?.aborted?'SSH_HOST_PROBE_CANCELLED':'SSH_HOST_PROBE_REVOKED'));
+      const cancelled=()=>reject(signal?.aborted ? fail('SSH_HOST_PROBE_CANCELLED')
+        : outputBytes > OUTPUT_LIMIT ? fail('SSH_HOST_PROBE_FAILED', { stage: 'ssh', reason: 'unknown' })
+        : fail('SSH_HOST_PROBE_REVOKED'));
       controller.signal.addEventListener('abort',cancelled,{once:true});
       // Cancellation during native identity capture already fired its event;
       // registering a listener alone would wait until the unrelated deadline.
@@ -148,11 +183,12 @@ export async function probeSshHostKey({ target, routeBinding, connector, isActiv
     });
     const completion=Promise.race([exit,interrupted]);
     if (!active()) controller.abort();
-    else child.stdin.end('start\n');
+    else { launched = true; child.stdin.end('start\n'); }
     const completed=await completion;
     clearTimeout(deadlineTimer);clearInterval(revokeTimer);
     if (!active()) throw fail(signal?.aborted?'SSH_HOST_PROBE_CANCELLED':'SSH_HOST_PROBE_REVOKED');
-    if (completed.code!==255 || completed.signal!==null || outputBytes>65536) throw fail('SSH_HOST_PROBE_FAILED');
+    if (outputBytes > OUTPUT_LIMIT) throw fail('SSH_HOST_PROBE_FAILED', { stage: 'ssh', reason: 'unknown' });
+    if (completed.code!==255 || completed.signal!==null) throw fail('SSH_HOST_PROBE_FAILED');
     const info=await lstat(captureFile);
     if (!info.isFile()||info.isSymbolicLink()||info.nlink!==1||info.mode&0o077||info.size<1||info.size>32768||
         process.getuid&&info.uid!==process.getuid())throw fail('SSH_HOST_PROBE_FAILED');
@@ -170,12 +206,23 @@ export async function probeSshHostKey({ target, routeBinding, connector, isActiv
     // A transport can own a bound socket before its factory returns. Preserve
     // its cleanup capability even though assignment to transport never ran.
     if(typeof error?.sshCleanup==='function')partialTransportCleanup=error.sshCleanup;
-    failure=fail(/^SSH_HOST_PROBE_(?:INVALID|CANCELLED|TIMEOUT|REVOKED)$/.test(error?.code??'')?error.code:'SSH_HOST_PROBE_FAILED');
+    const code=/^SSH_HOST_PROBE_(?:INVALID|CANCELLED|TIMEOUT|REVOKED)$/.test(error?.code??'')?error.code:'SSH_HOST_PROBE_FAILED';
+    let diagnostic;
+    if (code !== 'SSH_HOST_PROBE_CANCELLED' && code !== 'SSH_HOST_PROBE_REVOKED') {
+      diagnostic = connectorDiagnostic ?? sanitizeSshDiagnostic(error?.sshDiagnostic)
+        ?? (!launched || code === 'SSH_HOST_PROBE_INVALID' ? { ...setupFailure }
+          : code === 'SSH_HOST_PROBE_TIMEOUT' ? { stage: 'ssh', reason: 'timeout' }
+          : classifySshProbeStderr(stderr.toString('utf8',0,stderrBytes)));
+    }
+    failure=fail(code,diagnostic);
   } finally {
+    child?.stderr.off('data', captureStderr);
+    child?.stderr.resume();
+    stderr.fill(0);
     clearTimeout(deadlineTimer);clearInterval(revokeTimer);signal?.removeEventListener('abort',abort);
     try {await cleanup();}catch {cleanupPending=async()=>cleanup();}
   }
-  if(cleanupPending){const error=fail('SSH_HOST_PROBE_CLEANUP_FAILED');error.cleanupRequired=true;error.sshCleanup=cleanupPending;throw error;}
+  if(cleanupPending){const error=fail('SSH_HOST_PROBE_CLEANUP_FAILED',failure?.sshDiagnostic);error.cleanupRequired=true;error.sshCleanup=cleanupPending;throw error;}
   if(failure)throw failure;
   if(!active())throw fail(signal?.aborted?'SSH_HOST_PROBE_CANCELLED':'SSH_HOST_PROBE_REVOKED');
   return result;

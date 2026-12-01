@@ -100,6 +100,10 @@ test('standalone app control and private tickets refuse missing authority, stale
       assert.deepEqual(image(archive), beforeArchive);
     }
     const basic = setup(); const original = image(basic.bundle);
+    for (const command of ['app-current', 'app-delete']) {
+      assert.equal(control(basic, [command, basic.registration], 'none', false).reason, 'APPLICATION_NOT_REGISTERED');
+      assert.equal(existsSync(basic.registry), false);
+    }
     const registered = register(basic); assert.equal(registered.applicationIdentityVerified, true);
     assert.equal(registered.ticketIssued, false); assert.deepEqual(image(basic.bundle), original);
     const beforePlan = image(basic.parent);

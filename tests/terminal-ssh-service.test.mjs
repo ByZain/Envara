@@ -2,12 +2,21 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import os from 'node:os';
 import path from 'node:path';
+import http from 'node:http';
+import net from 'node:net';
+import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { Readable, Writable } from 'node:stream';
+import { promisify } from 'node:util';
 import { chmod, copyFile, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { TerminalService } from '../electron/terminal-service.mjs';
 import { ensureClaudeInstallation } from '../electron/claude-code-installation.mjs';
 import { exportEnvironment } from '../electron/environment-transfer.mjs';
 import { readEnvironmentExport } from '../electron/environment-export.mjs';
 import { describeSshSession } from '../electron/terminal-ssh-command.mjs';
+import { createSshDirectTransport, runSshDirect } from '../electron/terminal-ssh-direct.mjs';
+import { TerminalSshManager } from '../electron/terminal-ssh-manager.mjs';
+import { parseSshPublicKey } from '../electron/terminal-ssh-key.mjs';
 
 const connections = [{ id: 'ssh_fixture', alias: 'envara-aaaaaaaaaaaa', name: 'Synthetic server', host: 'host.invalid', port: 22, user: 'fixture',
   keyLabel: 'Synthetic identity', keyFingerprint: 'SHA256:synthetic-key', hostFingerprints: ['SHA256:synthetic-host'] }];
@@ -15,6 +24,7 @@ const publicConnections = connections.map(({ id, alias, name }) => ({ id, alias,
 const manifestConnections = values => values.map(({ id, alias, name, host, port, user }) => ({ id, alias, name, host, port, user }));
 const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; };
 const noLiveUpdate = { status: 'none', sessions: 0, failed: 0, reason: null };
+const execute = promisify(execFile);
 
 class FakePty {
   constructor(options, pid) { this.options = options; this.pid = pid; this.exits = new Set(); this.written = []; this.kills = 0; }
@@ -33,12 +43,13 @@ async function fixture(t, options = {}) {
   await writeFile(privateKey, 'synthetic-private-key-not-a-real-key', { mode: 0o600 });
   await writeFile(privateRecord, JSON.stringify({ keyPath: privateKey }), { mode: 0o600 });
   const context = { id: 'chosen', name: 'Synthetic environment', timezone: 'UTC', locale: 'en-US', proxyId: 'route_a', managedProxy: true,
+    managedRoute: { routeIdentity: 'fixture-core-a' },
     proxy: { protocol: 'http', host: '127.0.0.1', port: 49123, username: 'fixture', password: 'synthetic-route-password' }, ...options.context };
   const fakes = [], bindings = [], browserBindings = [], wraps = [], clock = { now: Date.now() };
   const savedConnections = new Map([['chosen', structuredClone(options.connections ?? connections)]]);
   const selectedConnections = id => savedConnections.get(id) ?? options.connections ?? connections;
   const calls = { list: [], describe: [], browserCreate: [], create: [], save: [], remove: [], prepare: [], preparePassword: [], setPassword: [], forgetPassword: [], close: 0, processClose: 0, installer: 0 };
-  const sshManager = { ready: Promise.resolve(),
+  const sshManager = options.makeSshManager?.({ root, resolveRoute: args => service.resolveSshRoute(args) }) ?? { ready: Promise.resolve(),
     list: async ({ id }) => { calls.list.push({ id }); return { supported: options.supported !== false, connections: structuredClone(selectedConnections(id)) }; },
     prepareIdentity: async args => { calls.prepare.push(args); return { selectionToken: 'synthetic-selection', liveEligible: false }; },
     preparePassword: async args => { calls.preparePassword.push(args); return { authType: 'password', selectionToken: 'synthetic-password-selection', liveEligible: true }; },
@@ -77,6 +88,7 @@ async function fixture(t, options = {}) {
     claudeKeychain: { prepare: async () => ({ status: 'not-required', changed: false }) },
     availableLocales: ['C', 'en_US.UTF-8'], resolveContext: async id => ({ ...structuredClone(context), id }),
     ...(options.resolveSshContext ? { resolveSshContext: options.resolveSshContext } : {}),
+    runningSshRoute: options.runningSshRoute,
     linkChannel: { executableDirectory: async () => '/owned/link-bin', environment: () => ({ ENVARA_LINK_SOCKET: '/owned/link.sock', ENVARA_LINK_TOKEN: 'synthetic-link-token' }) },
     browserBroker: { createSession: async args => {
       calls.browserCreate.push(args);
@@ -110,11 +122,13 @@ for (const kind of ['shell', 'claude-code']) {
     for (const [key, value] of Object.entries(binding.environment)) assert.equal(env[key], value, key);
     assert.ok(env.PATH.split(path.delimiter).includes(binding.binDirectory));
     assert.equal(f.calls.create[0].sessionId, result.sessionId); assert.equal(f.calls.create[0].profileId, 'chosen');
-    assert.equal(f.calls.create[0].proxyUrl, env.HTTPS_PROXY);
+    assert.equal(f.calls.create[0].proxyUrl, env.ENVARA_SSH_PROXY_URL);
+    assert.notEqual(env.ENVARA_SSH_PROXY_URL, env.HTTPS_PROXY);
     assert.deepEqual(f.wraps[0].settings.sshProtection.protectedPaths, binding.protectedPaths);
     assert.equal(f.wraps[0].settings.sshProtection.agentSocket, binding.agentSocket);
     assert.deepEqual(f.wraps[0].settings.sshProtection.allowedSockets, binding.allowedSockets);
-    assert.equal(f.wraps[0].settings.routePort, f.context.proxy.port);
+    assert.equal(f.wraps[0].settings.routePort, Number(new URL(env.HTTPS_PROXY).port));
+    assert.equal(f.wraps[0].settings.upstreamPort, f.context.proxy.port);
     assert.deepEqual(result.ssh, { privateKeyProtection: true, available: true, connections: publicConnections });
     const snapshot = JSON.stringify(await f.service.snapshot());
     for (const secret of [f.privateKey, binding.agentSocket, ...['ENVARA_SSH_CONFIG', 'ENVARA_SSH_CONNECTIONS', 'ENVARA_SSH_TARGETS', 'ENVARA_SSH_DIRECT_TOKEN'].map(key => binding.environment[key]), 'synthetic-route-password']) assert.ok(!snapshot.includes(secret));
@@ -292,7 +306,8 @@ test('cross-environment SSH capability pins configuration rather than temporary 
   const second = await f.service.resolveSshRoute({ ...input, sessionId: 'sshsave_0123456789abcdef' });
   assert.equal(first.routeIdentity, second.routeIdentity, 'Temporary listener auth and ports are not saved configuration identity.');
   const owner = await f.start(); assert.equal(owner.network.mode, 'http');
-  assert.equal(f.fakes[0].options.env.HTTPS_PROXY.includes(':49123'), true, 'B must not replace the owner terminal route.');
+  assert.equal(new URL(f.fakes[0].options.env.ENVARA_SSH_PROXY_URL).port, '49123', 'B must not replace the owner terminal route.');
+  assert.equal(new URL(f.fakes[0].options.env.HTTPS_PROXY).port, String(f.wraps[0].settings.routePort));
   const publicState = JSON.stringify(await f.service.snapshot());
   for (const secret of [first.proxyUrl, second.proxyUrl, first.routeIdentity, 'synthetic-b-first', 'synthetic-b-second']) assert(!publicState.includes(secret));
   await f.service.invalidateSshRouteProfiles(['network_b']); assert(!first.isActive() && !second.isActive());
@@ -310,7 +325,7 @@ test('environment SSH rejects unconfigured, remote, unauthenticated and unsuppor
   for (const proxy of candidates) await t.test(proxy?.protocol + '/' + (proxy?.host ?? 'missing'), async t => {
     const f = await fixture(t, { resolveSshContext: async id => ({ id, proxyId: 'proxy_b', proxy }) });
     await assert.rejects(f.service.resolveSshRoute({ ownerProfileId: 'chosen', route: { kind: 'environment', profileId: 'network_b' }, sessionId: 'sshprep_0123456789abcdef' }),
-      { code: 'SSH_ROUTE_UNCONFIGURED' });
+      { code: 'SSH_ROUTE_UNCONFIGURED', sshDiagnostic: { stage: 'route', reason: 'proxy-unavailable' } });
     assert.equal(f.service.sshRouteLeases.size, 0); assert.equal(f.fakes.length, 0);
   });
 });
@@ -326,17 +341,30 @@ test('route resolution reserves a cross-environment dependency before await and 
   assert.equal(f.service.sshRouteLeases.size, 0); assert.equal(f.fakes.length, 0);
 });
 
-test('secondary SSH core failure revokes SSH and duplication without killing the owner shell or its Claude browser route', async t => {
+test('route resolver failures preserve their code with a safe proxy diagnostic', async t => {
+  const f = await fixture(t, { resolveSshContext: async () => {
+    throw Object.assign(new Error('private core output and endpoint'), { code: 'PROXY_CORE_UNAVAILABLE' });
+  } });
+  await assert.rejects(f.service.resolveSshRoute({ ownerProfileId: 'chosen', route: { kind: 'environment', profileId: 'network_b' }, sessionId: 'sshprep_0123456789abcdef' }), error => {
+    assert.equal(error.code, 'PROXY_CORE_UNAVAILABLE');
+    assert.deepEqual(error.sshDiagnostic, { stage: 'route', reason: 'proxy-unavailable' });
+    assert.doesNotMatch(error.message, /private/);
+    return true;
+  });
+  assert.equal(f.service.sshRouteLeases.size, 0);
+});
+
+test('secondary SSH core failure invalidates its lease while the owner terminal can keep running and duplicate', async t => {
   for (const kind of ['shell', 'claude-code']) await t.test(kind, async t => {
-    const f = await fixture(t, { resolveSshContext: async id => ({ id, proxyId: 'proxy_b', managedProxy: true,
+    const f = await fixture(t, { resolveSshContext: async id => ({ id, proxyId: 'proxy_b', managedRoute: { routeIdentity: 'fixture-core' },
       proxy: { protocol: 'http', host: '127.0.0.1', port: 49124, username: 'fixture', password: 'synthetic-b' } }) });
     const result = await f.start(kind), session = f.service.sessions.get(result.sessionId);
     const lease = await f.service.resolveSshRoute({ ownerProfileId: 'chosen', route: { kind: 'environment', profileId: 'network_b' }, sessionId: result.sessionId });
     await f.service.invalidateManagedProxy('proxy_b');
-    assert.equal(lease.isActive(), false); assert.equal(f.bindings[0].disposed, 1);
+    assert.equal(lease.isActive(), false); assert.equal(f.bindings[0].disposed, 0);
     assert.equal(session.status, 'running'); assert.equal(f.fakes[0].kills, 0); assert.equal(session.networkFailure, undefined);
     if (kind === 'claude-code') assert.equal(f.browserBindings[0].disposed, 0);
-    await assert.rejects(f.service.duplicate({ sessionId: result.sessionId }), { code: 'TERMINAL_NOT_RUNNING' });
+    assert.equal((await f.service.duplicate({ sessionId: result.sessionId })).status, 'running');
     assert.deepEqual(f.service.activeSshRouteProfileIds(), ['network_b'], 'Retain the dependency until its manager confirms cleanup.');
     await lease.dispose(); assert.deepEqual(f.service.activeSshRouteProfileIds(), []);
   });
@@ -575,19 +603,160 @@ test('a route failure during asynchronous SSH preparation rejects the late bindi
   assert.equal([...f.service.sessions.values()][0].sshBinding, null);
 });
 
-test('a failed route revokes ordinary SSH once while preserving the shell and unrelated route bindings', async t => {
+test('failure of a shell’s own proxy keeps its host SSH grants and refuses duplication of its stale shell route', async t => {
   const f = await fixture(t), first = await f.start();
   f.context.proxyId = 'route_b';
   const other = await f.start('shell', 'other');
   await f.service.invalidateManagedProxy('route_a'); await f.service.invalidateManagedProxy('route_a');
-  assert.equal(f.bindings[0].disposed, 1); assert.equal(f.bindings[1].disposed, 0);
+  assert.equal(f.bindings[0].disposed, 0); assert.equal(f.bindings[1].disposed, 0);
   assert.equal(f.calls.processClose, 0); assert.equal(f.fakes[0].kills, 0);
   assert.equal(f.service.sessions.get(first.sessionId).status, 'running');
-  assert.equal(f.service.metadata(f.service.sessions.get(first.sessionId)).ssh.available, false);
+  assert.equal(f.service.metadata(f.service.sessions.get(first.sessionId)).ssh.available, true);
   assert.equal(f.service.metadata(f.service.sessions.get(other.sessionId)).ssh.available, true);
+  await assert.rejects(f.service.duplicate({ sessionId: first.sessionId }), { code: 'TERMINAL_NOT_RUNNING' });
   await f.service.write({ sessionId: first.sessionId, data: 'still-an-idle-shell\r' });
   assert.deepEqual(f.fakes[0].written, ['still-an-idle-shell\r']);
   await f.service.close({ sessionId: first.sessionId }); assert.equal(f.bindings[0].disposed, 1);
+});
+
+test('a failed SSH route stays isolated and recovers on the same proxy and epoch after a core restart', { skip: process.platform !== 'darwin' }, async t => {
+  const temporary = await realpath(await mkdtemp(path.join(os.tmpdir(), 'evsr-')));
+  t.after(() => rm(temporary, { recursive: true, force: true }));
+  const hostHome = path.join(temporary, 'home'), keyPath = path.join(hostHome, '.ssh', 'identity');
+  const nodeExecutable = await realpath(process.execPath);
+  await mkdir(path.dirname(keyPath), { recursive: true, mode: 0o700 });
+  await execute('/usr/bin/ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-f', keyPath]);
+  const hostKey = parseSshPublicKey(await readFile(`${keyPath}.pub`, 'utf8'));
+  const requests = [];
+  const listen = async connection => {
+    const server = net.createServer(connection);
+    await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
+    t.after(() => new Promise(resolve => server.close(resolve)));
+    return server.address().port;
+  };
+  const host = '127.0.0.1', port = await listen(socket => socket.end('host'));
+  const origin = http.createServer((_request, response) => response.end('host HTTP service'));
+  await new Promise((resolve, reject) => { origin.once('error', reject); origin.listen(0, host, resolve); });
+  t.after(() => new Promise(resolve => origin.close(resolve)));
+  const upstream = http.createServer((_request, response) => response.end('owner environment proxy'));
+  await new Promise((resolve, reject) => { upstream.once('error', reject); upstream.listen(0, host, resolve); });
+  t.after(() => new Promise(resolve => upstream.close(resolve)));
+  const proxyRoute = async proxyId => ({
+    managedRoute: { proxyId, routeIdentity: `core-${proxyId}` },
+    proxy: { protocol: 'http', host, username: 'fixture', password: 'synthetic',
+      port: await listen(socket => {
+        let head = '';
+        socket.on('data', chunk => {
+          head += chunk;
+          if (!head.includes('\r\n\r\n')) return;
+          requests.push({ proxyId, head });
+          socket.end(`HTTP/1.1 200 OK\r\n\r\n${proxyId}`);
+        });
+      }) },
+  });
+  const original = await proxyRoute('proxy_b');
+  const running = new Map([['proxy_b', original], ['proxy_c', await proxyRoute('proxy_c')]]);
+  const cleanupEntered = deferred(), cleanupRelease = deferred();
+  const passwords = new Map();
+  let resolveCount = 0, holdCleanup = false;
+  const f = await fixture(t, { context: { proxy: { protocol: 'http', host, port: upstream.address().port,
+    username: 'fixture', password: 'synthetic-owner' } }, runningSshRoute: proxyId => running.get(proxyId), resolveSshContext: async id => {
+    resolveCount++;
+    return { id, ...running.get(id) };
+  }, makeSshManager: ({ root, resolveRoute }) => new TerminalSshManager({
+    dataDir: path.join(root, 'data'), hostHome, nodeExecutable, agentRoot: path.join(temporary, 'a'),
+    resolveRoute, probeHost: async ({ routeBinding }) => ({ routeBinding, unverified: true, hostKeys: [hostKey] }),
+    passwordStorage: { isEncryptionAvailable: () => true,
+      encryptString(value) { const token = randomUUID(); passwords.set(token, value); return Buffer.from(token); },
+      decryptString: token => passwords.get(token.toString()) },
+    createDirectTransport: async settings => {
+      const transport = await createSshDirectTransport(settings);
+      return { ...transport, dispose: async () => {
+        if (holdCleanup) {
+          cleanupEntered.resolve();
+          await cleanupRelease.promise;
+        }
+        await transport.dispose();
+      } };
+    },
+  }) });
+  const saved = [];
+  for (const [name, route] of [['host', { kind: 'host' }], ...['proxy_b', 'proxy_c'].map(profileId => [profileId, { kind: 'environment', profileId }])]) {
+    const { selectionToken } = await f.sshManager.prepareIdentity({ id: 'chosen', host, port, user: 'fixture', keyPath, route });
+    saved.push(await f.sshManager.save({ id: 'chosen', name, selectionToken, hostKeyConfirmed: true }));
+  }
+  const { selectionToken } = await f.sshManager.preparePassword({ id: 'chosen', host, port, user: 'fixture',
+    route: { kind: 'environment', profileId: 'proxy_b' } });
+  const password = await f.sshManager.save({ id: 'chosen', name: 'password-proxy-b', selectionToken, password: 'synthetic', hostKeyConfirmed: true });
+  const started = await f.start('claude-code'), session = f.service.sessions.get(started.sessionId);
+  const binding = session.sshBinding, readMcp = f.calls.browserCreate[0].readSshConnections;
+  const [hostAlias, lostAlias, otherAlias] = saved.map(record => record.alias);
+  assert.equal(readMcp().connections.find(record => record.alias === hostAlias).hostNetworkAccess, 'all-ports-via-proxy');
+  assert.equal(readMcp().connections.find(record => record.alias === lostAlias).hostNetworkAccess, undefined);
+  const curl = () => execute('/usr/bin/curl', ['-q', '--fail', '--silent', '--show-error', '--noproxy', '', `http://${host}:${origin.address().port}/`],
+    { env: f.fakes[0].options.env, timeout: 5000 });
+  assert.equal((await curl()).stdout, 'host HTTP service');
+  const status = alias => readMcp().connections.find(record => record.alias === alias)?.status;
+  const run = (program, args) => execute(path.join(binding.binDirectory, program), args, { timeout: 5000 });
+  const manifest = async () => JSON.parse(await readFile(binding.environment.ENVARA_SSH_CONNECTIONS, 'utf8'));
+  const direct = async alias => {
+    let result = '';
+    await runSshDirect({ alias, socket: binding.environment.ENVARA_SSH_DIRECT_SOCKET, token: binding.environment.ENVARA_SSH_DIRECT_TOKEN,
+      input: Readable.from([]), output: new Writable({ write(chunk, _encoding, done) { result += chunk; done(); } }), connectTimeoutMs: 2000 });
+    return result;
+  };
+  assert.equal(await direct(lostAlias), 'proxy_b');
+  running.delete('proxy_b');
+  try {
+    const revocation = f.service.invalidateManagedProxy('proxy_b');
+    assert.equal(status(lostAlias), 'unavailable');
+    assert.equal(status(password.alias), 'unavailable');
+    await revocation;
+    assert.equal(readMcp().connections.find(record => record.alias === lostAlias).reason, 'route-lost');
+    assert.equal(readMcp().status, 'ready');
+    assert.equal(status(hostAlias), 'ready'); assert.equal(status(otherAlias), 'ready');
+    assert.equal(await direct(hostAlias), 'host'); assert.equal(await direct(otherAlias), 'proxy_c');
+    assert.equal((await curl()).stdout, 'host HTTP service');
+    await assert.rejects(direct(lostAlias), { code: 'SSH_DIRECT_AUTHORIZATION' });
+    assert.deepEqual((await manifest()).connections.map(record => record.alias), [hostAlias, otherAlias]);
+    assert.deepEqual((await manifest()).unavailableConnections.map(record => record.alias), [lostAlias, password.alias]);
+    await assert.rejects(readFile(path.join(path.dirname(binding.binDirectory), `${saved[1].id}.pub`)), { code: 'ENOENT' });
+    assert.match((await run('envara-ssh', ['list'])).stdout, /\[unavailable: route-lost\]/);
+    assert.deepEqual(JSON.parse((await run('envara-ssh', ['list', '--json'])).stdout), readMcp());
+    await assert.rejects(run('ssh', [lostAlias]), { code: 2, stderr: /Envara SSH \[SSH_ROUTE_LOST\].*No other route was used\./ });
+
+    const attemptsBeforeRecovery = resolveCount;
+    running.set('proxy_b', original);
+    await f.service.restoreManagedSshRoutes('proxy_b');
+    assert.equal(resolveCount, attemptsBeforeRecovery, 'recovery never invokes the resolver that can start a core');
+    assert.equal(status(lostAlias), 'ready'); assert.equal(await direct(lostAlias), 'proxy_b');
+    assert.equal(status(password.alias), 'ready'); assert.equal(await direct(password.alias), 'proxy_b');
+    assert.equal((await manifest()).unavailableConnections, undefined);
+    assert.deepEqual(requests.map(request => request.proxyId), ['proxy_b', 'proxy_c', 'proxy_b', 'proxy_b']);
+    for (const { head } of requests) assert.match(head, new RegExp(`^CONNECT ${host}:${port} HTTP/1.1`));
+
+    running.delete('proxy_b'); await f.service.invalidateManagedProxy('proxy_b');
+    // A restarted core rotates its identity; the same proxy and epoch recover.
+    running.set('proxy_b', { ...original, managedRoute: { ...original.managedRoute, routeIdentity: 'replacement' } });
+    await f.service.restoreManagedSshRoutes('proxy_b');
+    assert.equal(status(lostAlias), 'ready'); assert.equal(await direct(lostAlias), 'proxy_b');
+    running.delete('proxy_b'); await f.service.invalidateManagedProxy('proxy_b');
+    assert.equal(status(lostAlias), 'unavailable');
+    await assert.rejects(direct(lostAlias), { code: 'SSH_DIRECT_AUTHORIZATION' });
+    running.set('proxy_b', original);
+    f.service.sshRouteEpochs.set('proxy_b', 1);
+    await f.service.restoreManagedSshRoutes('proxy_b');
+    assert.equal(status(lostAlias), 'unavailable');
+
+    holdCleanup = true;
+    const configChange = f.service.invalidateSshRouteProfiles(['proxy_b']);
+    await cleanupEntered.promise;
+    assert.equal(binding.describe().status, 'closed'); assert.equal(readMcp().status, 'unavailable');
+    assert.equal((await curl()).stdout, 'owner environment proxy');
+    assert.equal((await manifest()).closed, true);
+    assert.equal(JSON.parse((await run('envara-ssh', ['list', '--json'])).stdout).status, 'closed');
+    cleanupRelease.resolve(); await configChange;
+  } finally { cleanupRelease.resolve(); }
 });
 
 test('natural PTY exit disposes SSH and clears all sensitive session binding references', async t => {

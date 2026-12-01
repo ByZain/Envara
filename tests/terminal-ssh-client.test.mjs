@@ -237,8 +237,10 @@ const invalidFrames = [
   ['empty line', '\n'],
   ['invalid JSON', 'private internal error\n'],
   ['oversized line', ' '.repeat(128 * 1024) + '\n'],
-  ['server error', encode({ type: 'error', code: 'SSH_AUTHORIZATION_EXPIRED' })],
+  ['unknown server error', encode({ type: 'error', code: 'SSH_UNKNOWN_FIXTURE' })],
   ['unsafe server error', encode({ type: 'error', code: 'private /path password' })],
+  ['unsafe connect error', encode({ type: 'error', code: 'SSH_DIRECT_CONNECT', reason: 'refused', errno: 'fixture.invalid:22' })],
+  ['extra connect error data', encode({ type: 'error', code: 'SSH_DIRECT_CONNECT', reason: 'refused', host: 'fixture.invalid' })],
 ];
 for (const [name, payload] of invalidFrames) {
   test(`fails closed on ${name} without displaying protocol content`, async t => {
@@ -252,6 +254,25 @@ for (const [name, payload] of invalidFrames) {
   });
 }
 
+test('recognized broker errors produce a specific action and never print frame data', async t => {
+  const messages = {
+    SSH_BROKER_BUSY: 'This terminal already has four connections to saved password hosts. Wait or close one, then retry.',
+    SSH_AUTHORIZATION_EXPIRED: 'SSH authorization has expired. Start a new terminal session to load the saved connections again. No authorization was renewed.',
+    SSH_TARGET_NOT_AUTHORIZED: 'This request does not match the saved SSH connection. No other network route was used. Run envara-ssh list and use the intended saved alias and user.',
+    SSH_BROKER_UNAVAILABLE: 'The protected SSH password broker is unavailable. Start a new terminal session.',
+    SSH_DIRECT_CONNECT: 'The saved host refused the connection (ECONNREFUSED) on its saved route. No other route was used. Check the saved host and route, then retry.',
+  };
+  for (const [code, message] of Object.entries(messages)) {
+    const fixture = await broker(t, (client, frame) => {
+      if (frame.type !== 'start') return;
+      const details = code === 'SSH_DIRECT_CONNECT' ? { reason: 'refused', errno: 'ECONNREFUSED' } : {};
+      client.end(encode({ type: 'error', code, ...details }));
+    });
+    const state = options(fixture.socket);
+    assert.equal(await runPasswordSshClient(state.args), 255);
+    assert.equal(state.err.bytes().toString(), `Envara SSH [${code}]: ${message}\n`);
+  }
+});
 test('input failure cancels the owned socket and restores raw mode', async t => {
   const input = terminalInput();
   let closed = false;
@@ -286,6 +307,25 @@ test('output write failure closes the socket and restores raw mode without leaki
   assert.equal(output.listenerCount('error'), 0);
 });
 
+test('a downstream stdout EPIPE cancels the broker and returns SIGPIPE status quietly', async t => {
+  let disconnected;
+  const closed = new Promise(resolve => { disconnected = resolve; });
+  const fixture = await broker(t, (client, frame) => {
+    if (frame.type === 'start') {
+      client.once('close', disconnected);
+      client.write(encode({ type: 'ready' }) + encode(dataFrame('stdout', 'fixture')));
+    }
+  });
+  const output = new Writable({ write(_chunk, _encoding, done) {
+    setImmediate(() => done(Object.assign(new Error('broken pipe'), { code: 'EPIPE' })));
+  } });
+  const state = options(fixture.socket, { output });
+  assert.equal(await runPasswordSshClient(state.args), 141);
+  await closed;
+  assert.equal(state.err.bytes().length, 0);
+  assert.equal(output.listenerCount('error'), 0);
+});
+
 test('retains error protection for pending writes after a peer error', async t => {
   const fixture = await broker(t, (client, frame) => {
     if (frame.type === 'start') client.write(encode({ type: 'ready' })
@@ -300,7 +340,7 @@ test('retains error protection for pending writes after a peer error', async t =
   assert.equal(await runPasswordSshClient(state.args), 255);
   await completed;
   await new Promise(resolve => output.once('close', resolve));
-  assert.equal(state.err.bytes().toString(), failure);
+  assert.equal(state.err.bytes().toString(), 'Envara SSH [SSH_BROKER_UNAVAILABLE]: The protected SSH password broker is unavailable. Start a new terminal session.\n');
   assert.equal(output.listenerCount('error'), 0);
 });
 

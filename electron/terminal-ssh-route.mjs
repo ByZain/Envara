@@ -1,4 +1,10 @@
-const invalid = () => Object.assign(new Error('SSH 网络路线无效，请重新选择。'), { code: 'SSH_ROUTE_INVALID' });
+export function sshRouteFailure(code, message, route) {
+  const sshDiagnostic = code === 'SSH_ROUTE_INVALID' ? { stage: 'setup', reason: 'setup-failed' }
+    : { stage: 'route', reason: route?.kind === 'environment' && code !== 'SSH_ROUTE_CHANGED' ? 'proxy-unavailable' : 'unknown' };
+  return Object.assign(new Error(message), { code, sshDiagnostic });
+}
+
+const invalid = () => sshRouteFailure('SSH_ROUTE_INVALID', 'SSH 网络路线无效，请重新选择。');
 
 /** Stored references never contain listeners, credentials or mutable labels. */
 export function normalizeSshRoute(value, { legacy = false } = {}) {

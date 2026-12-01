@@ -149,7 +149,6 @@ test('a failed observation on a poisoned client ends the running state without t
 
 test('a failed imported application-data restore is reported and retried before any new native launch', async () => {
   const value = fixture(), events = [];
-  value.trial.storage = async () => ({ registrations: [] });
   value.trial.pruneApplicationData = async () => 0;
   value.trial.onEvent = event => events.push(event);
   let refused = true, attempts = 0;

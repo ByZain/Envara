@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import { readFileSync } from 'node:fs';
 import { mkdtemp, mkdir, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { BrowseForgeService } from '../electron/browseforge-service.mjs';
 import { ProxyNetworkProbe } from '../electron/proxy-network.mjs';
+import { ProxyCoreManager } from '../electron/proxy-core-manager.mjs';
 import { createNetworkRecoveryMonitor, initialNetworkRecoveryState } from '../electron/network-recovery.mjs';
 import { languages } from '../shared/interface-languages.mjs';
 import { networkApplicationChoices, chooseApplicationProfile, createdProfileFromSnapshot } from '../src/network-flow-state.mjs';
@@ -1604,8 +1607,8 @@ test('AnyTLS old failed lookup cannot overwrite a recovered successful context a
 });
 
 test('network recovery refreshes existing managed routes and measured egress without altering saved context or sessions', async t => {
-  const managed = managedProxyFixture(); let recoveries = 0, ip = '8.8.8.8';
-  managed.proxyCore.recoverNetwork = async () => { recoveries++; return { ok: true }; };
+  const managed = managedProxyFixture(), recoveries = []; let ip = '8.8.8.8';
+  managed.proxyCore.recoverNetwork = async options => { recoveries.push(options); return { ok: true }; };
   const networkProbe = new ProxyNetworkProbe({ transport: async () => ({ ...networkGeo, ip }) });
   const { service, client } = await fixture(t, { ...managed, networkProbe });
   const first = (await service.call('saveProxy', { proxy: anytlsConfig() })).proxies[0];
@@ -1616,7 +1619,7 @@ test('network recovery refreshes existing managed routes and measured egress wit
   const before = JSON.stringify(await service.store.read()), sessions = structuredClone(client.sessions);
   const wire = structuredClone(managed.wires.get(first.id));
   ip = '1.1.1.1';
-  assert.deepEqual(await service.recoverNetwork(), { ok: true, checkedRouteCount: 1 });
+  assert.deepEqual(await service.recoverNetwork({ networkTransition: 1 }), { ok: true, checkedRouteCount: 1 });
   const snapshot = await service.snapshot();
   assert.equal(snapshot.networkRevision, 1);
   assert.equal(snapshot.profiles[0].network.ip, '1.1.1.1');
@@ -1624,7 +1627,8 @@ test('network recovery refreshes existing managed routes and measured egress wit
   assert.equal(snapshot.proxies.find(item => item.name === 'unused').network, null);
   assert.equal(snapshot.profiles[0].resolvedTimezone, 'Asia/Tokyo');
   assert.deepEqual(client.sessions, sessions); assert.deepEqual(managed.wires.get(first.id), wire);
-  assert.equal(JSON.stringify(await service.store.read()), before); assert.equal(recoveries, 1);
+  assert.equal(JSON.stringify(await service.store.read()), before);
+  assert.deepEqual(recoveries.map(({ retry, networkTransition }) => ({ retry, networkTransition })), [{ retry: false, networkTransition: 1 }]);
   assert.equal(managed.calls.some(item => item.host === 'unused.example.test'), false);
 });
 
@@ -1808,4 +1812,321 @@ test('a saved node first checked offline is retried after connectivity returns w
   assert.deepEqual(await service.recoverNetwork(), { ok: true, checkedRouteCount: 1 });
   assert.equal(managed.calls.length, 2); assert.equal(managed.calls[1].id, saved.id);
   assert.equal(managed.probes.length, 1); assert.equal(managed.wires.has(saved.id), true);
+});
+
+const startupSocks = (id, port) => ({ id, name: id, protocol: 'socks5', host: '127.0.0.1', port });
+
+test('cold startup checks effective saved and legacy routes once, shares manual checks and leaves disk unchanged', { timeout: 5000 }, async t => {
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  const ports = []; let active = 0, peak = 0;
+  const managed = managedProxyFixture();
+  const { service, client } = await fixture(t, { proxyCore: managed.proxyCore, networkProbe: new ProxyNetworkProbe({
+    transport: async ({ agent }) => {
+      assert.equal(agent.proxy.hostname ?? agent.proxy.host, '127.0.0.1');
+      ports.push(Number(agent.proxy.port));
+      peak = Math.max(peak, ++active);
+      if (active === 3) entered.resolve();
+      try { await release.promise; return networkGeo; } finally { active--; }
+    },
+  }) });
+  t.after(() => release.resolve());
+  const direct = startupSocks('direct', 1081), unused = startupSocks('unused', 1082);
+  const managedProxy = { id: 'managed', ...anytlsConfig({ host: '127.0.0.1' }),
+    location: { mode: 'ip', confirmed: true, timezone: 'Asia/Tokyo' } };
+  const masked = startupSocks('masked', 1083), empty = startupSocks('empty', 1084);
+  const legacyGroup = 'Legacy active';
+  await service.store.transaction(workspace => {
+    workspace.proxies.push(direct, managedProxy, unused, masked, empty);
+    workspace.profiles.push({ id: 'profile_a', proxyId: direct.id }, { id: 'profile_b', proxyId: direct.id }, { id: 'grouped', proxyId: masked.id });
+    workspace.groups = [{ name: 'Managed', proxyId: managedProxy.id, proxyMode: 'enforced' }, { name: 'Empty saved', proxyId: empty.id }];
+  });
+  client.profiles = [
+    { id: 'profile_a', name: 'A', launch_overrides: { timezone: 'Asia/Tokyo' } },
+    { id: 'profile_b', name: 'B' },
+    { id: 'grouped', name: 'Grouped', group: 'Managed', managed_proxy_required: true },
+    { id: 'inline', name: 'Inline', proxy: { type: 'socks5', host: '127.0.0.1', port: 1085 } },
+    { id: 'legacy_group', name: 'Legacy group member', group: legacyGroup },
+  ];
+  client.groups = [
+    { name: legacyGroup, proxy: { type: 'socks5', host: '127.0.0.1', port: 1086 } },
+    { name: 'Empty legacy', proxy: { type: 'socks5', host: '127.0.0.1', port: 1087 } },
+  ];
+  const before = await readFile(service.store.file);
+  const nativeBefore = structuredClone([client.profiles, client.groups]);
+  const cold = await service.snapshot();
+  assert.ok(cold.proxies.every(proxy => proxy.network === null && proxy.runtime === null));
+  const selected = [...new Set(cold.profiles.map(profile => profile.proxyId))];
+  assert.deepEqual(selected.sort(), ['direct', `group_${Buffer.from(legacyGroup).toString('hex')}`, 'inline_inline', 'managed']);
+  const startup = service.checkStartupEgress();
+  await entered.promise;
+  const manual = service.call('checkProxy', { id: managedProxy.id });
+  try {
+    const checking = (await service.snapshot()).proxies.filter(proxy => proxy.runtime != null);
+    assert.deepEqual(checking.map(proxy => proxy.id), ['direct', 'managed', 'inline_inline']);
+    for (const { runtime } of checking) assert.deepEqual(runtime, { status: 'checking', since: new Date(runtime.since).toISOString(), attempts: 0 });
+  } finally { release.resolve(); }
+  assert.equal((await manual).ip, networkGeo.ip);
+  await startup;
+  assert.equal(peak, 3);
+  assert.deepEqual(ports.toSorted((a, b) => a - b), [1081, 1085, 1086, managed.wires.get(managedProxy.id).port]);
+  assert.deepEqual(managed.calls.map(proxy => proxy.id), [managedProxy.id]);
+  const completed = await service.snapshot();
+  assert.ok(completed.proxies.every(proxy => proxy.runtime === null));
+  assert.deepEqual(completed.proxies.filter(proxy => proxy.network?.ip === networkGeo.ip).map(proxy => proxy.id).sort(), selected);
+  assert.deepEqual(completed.proxies.find(proxy => proxy.id === managedProxy.id).location, managedProxy.location);
+  assert.equal(completed.profiles[0].resolvedTimezone, 'Asia/Tokyo');
+  assert.deepEqual(await readFile(service.store.file), before);
+  assert.deepEqual([client.profiles, client.groups], nativeBefore);
+});
+
+test('a manual check already in flight supplies the startup pass without a second managed ensure', { timeout: 5000 }, async t => {
+  const managed = managedProxyFixture();
+  const entered = Promise.withResolvers(), release = Promise.withResolvers(), selected = Promise.withResolvers();
+  let probes = 0;
+  const { service } = await fixture(t, { proxyCore: managed.proxyCore, networkProbe: new ProxyNetworkProbe({ transport: async () => {
+    probes++; entered.resolve(); await release.promise; return networkGeo;
+  } }) });
+  const proxy = (await service.call('saveProxy', { proxy: anytlsConfig({ host: '127.0.0.1' }) })).proxies[0];
+  await create(service, { proxyId: proxy.id });
+  const checkProxy = service.checkProxy.bind(service);
+  service.checkProxy = (...args) => { if (args[2]?.startup) selected.resolve(); return checkProxy(...args); };
+  const manual = service.call('checkProxy', { id: proxy.id });
+  await entered.promise;
+  const startup = service.checkStartupEgress();
+  try { await selected.promise; } finally { release.resolve(); }
+  await startup;
+  assert.equal((await manual).ip, networkGeo.ip);
+  assert.equal(probes, 1);
+  assert.equal(managed.calls.length, 1);
+});
+
+test('a manual request still checks a node unbound while its startup worker was queued', { timeout: 5000 }, async t => {
+  const release = Promise.withResolvers(), selected = Promise.withResolvers();
+  let probes = 0;
+  const { service, client } = await fixture(t, { networkProbe: new ProxyNetworkProbe({
+    transport: async () => { probes++; return networkGeo; },
+  }) });
+  const proxy = (await service.call('saveProxy', { proxy: { name: 'Queued', protocol: 'socks5', host: '127.0.0.1', port: 1080 } })).proxies[0];
+  await create(service, { proxyId: proxy.id });
+  const checkProxy = service.checkProxy.bind(service);
+  service.checkProxy = (...args) => { if (args[2]?.startup) selected.resolve(); return checkProxy(...args); };
+  const ahead = service.serialize(() => release.promise);
+  const startup = service.checkStartupEgress();
+  let manual;
+  try {
+    await selected.promise;
+    client.profiles = [];
+    manual = service.checkProxy({ id: proxy.id });
+  } finally { release.resolve(); }
+  await Promise.all([ahead, startup]);
+  assert.equal((await manual).ip, networkGeo.ip);
+  assert.equal(probes, 1);
+});
+
+test('network revision changes and shutdown abort the startup probe and discard queued work', async t => {
+  for (const reason of ['network change', 'shutdown']) await t.test(reason, { timeout: 5000 }, async t => {
+    const entered = Promise.withResolvers();
+    const ports = [], probeSignals = [];
+    const { service, client } = await fixture(t, { networkProbe: new ProxyNetworkProbe({ transport: async ({ agent, controller }) => {
+      ports.push(Number(agent.proxy.port));
+      if (ports.length > 3) return { ...networkGeo, ip: '1.1.1.1' };
+      probeSignals.push(controller.signal);
+      if (probeSignals.length === 3) entered.resolve();
+      await new Promise(resolve => controller.signal.addEventListener('abort', resolve, { once: true }));
+      return networkGeo;
+    } }) });
+    await service.store.transaction(workspace => {
+      for (let i = 1; i <= 4; i++) {
+        const id = `profile_${i}`, proxy = startupSocks(`proxy_${i}`, 1080 + i);
+        workspace.proxies.push(proxy); workspace.profiles.push({ id, proxyId: proxy.id });
+        client.profiles.push({ id, name: id });
+      }
+    });
+    const startup = service.checkStartupEgress();
+    await entered.promise;
+    const manual = service.checkProxy({ id: 'proxy_1' });
+    const cancelled = assert.rejects(manual, { code: reason === 'shutdown' ? 'APP_CLOSING' : 'NETWORK_CHANGED' });
+    if (reason === 'shutdown') await service.shutdown();
+    else assert.deepEqual(await service.recoverNetwork(), { ok: true, checkedRouteCount: 3 });
+    await Promise.all([startup, cancelled]);
+    assert.ok(probeSignals.every(signal => signal.aborted));
+    assert.ok(!ports.includes(1084));
+    const snapshot = await service.snapshot();
+    assert.ok(snapshot.proxies.every(proxy => proxy.runtime === null));
+    assert.ok(snapshot.proxies.every(proxy => proxy.network?.ip !== networkGeo.ip));
+  });
+});
+
+async function crashRecoveryFixture(t, { verifyRecoveryPort, measure = async () => networkGeo } = {}) {
+  let clock = 0, online = true, recover, monitor;
+  const children = [], events = [], probes = [];
+  const networkProbe = new ProxyNetworkProbe({ transport: async ({ agent, controller }) => {
+    assert.equal(agent.proxy.hostname, '127.0.0.1');
+    probes.push(Number(agent.proxy.port));
+    return measure({ controller, count: probes.length });
+  } });
+  const { service, directory } = await fixture(t, { networkProbe });
+  const core = new ProxyCoreManager({ dataDir: directory, resourcesDir: directory, platform: 'darwin',
+    resolveBinary: async () => process.execPath, choosePort: async () => 42000 + children.length,
+    verifyRecoveryPort: verifyRecoveryPort ?? (async () => {}), probeListener: async () => {},
+    spawn: (_binary, args) => {
+      const child = new EventEmitter();
+      child.pid = 50000 + children.length;
+      child.kill = () => queueMicrotask(() => child.emit('exit', 0));
+      children.push({ child, config: JSON.parse(readFileSync(args[3], 'utf8')) });
+      return child;
+    },
+    nowMs: () => clock,
+    recheckRecoveredProxy: (...args) => (recover = service.recheckRecoveredProxy(...args)),
+    onChange(event) {
+      if (event) events.push(event);
+      if (event?.status === 'failed') service.invalidateManagedProxy(event.id);
+      service.changed();
+    },
+  });
+  service.options.proxyCore = core;
+  monitor = createNetworkRecoveryMonitor({
+    isOnline: () => online, interfaces: () => ({}),
+    timers: { setInterval: () => 1, clearInterval() {} },
+    recover: options => service.recoverNetwork(options),
+    onPoll: (...args) => core.pollRecovery(...args),
+  });
+  t.after(() => monitor.close());
+  return { service, core, children, probes, events, recovery: () => recover,
+    async poll(value) {
+      online = value; clock += 2000;
+      monitor.check();
+      await service.networkRecovery;
+    },
+    async save(patch = {}, location) {
+      const proxy = anytlsConfig({ host: '127.0.0.1', ...patch });
+      if (!location) return (await service.call('saveProxy', { proxy })).proxies.at(-1);
+      const preview = await service.previewProxyNetwork({ proxy });
+      return (await service.call('saveProxy', { proxy: { ...proxy, location }, locationPreviewToken: preview.locationPreviewToken })).proxies.at(-1);
+    },
+  };
+}
+
+test('stable reconnect recovers the same owned listener, shares a manual check and publishes measured egress', async t => {
+  const startup = Promise.withResolvers(), allowed = Promise.withResolvers();
+  let ip = '8.8.8.8', timezone = 'America/New_York';
+  const f = await crashRecoveryFixture(t, {
+    verifyRecoveryPort: async () => { startup.resolve(); await allowed.promise; },
+    measure: async () => ({ ...networkGeo, ip, timezone: { id: timezone } }),
+  });
+  const saved = await f.save({}, { mode: 'ip', confirmed: true });
+  await create(f.service, { proxyId: saved.id, timezone: 'Asia/Tokyo' });
+  await f.service.checkProxy({ id: saved.id });
+  const before = await f.service.store.read();
+  const wire = f.core.runningRoute(saved.id).proxy, original = f.children.at(-1);
+  const eventsBefore = f.events.length;
+  original.child.emit('exit', 1);
+  const waiting = (await f.service.snapshot()).proxies[0];
+  assert.equal(waiting.network, null);
+  assert.deepEqual(waiting.runtime, { status: 'recovering', since: new Date(waiting.runtime.since).toISOString(), attempts: 0 });
+  await f.poll(false); await f.poll(true); await f.poll(false); await f.poll(true);
+  assert.equal(f.recovery(), undefined, 'single online samples do not recover');
+  assert.equal(f.children.length, 2);
+  assert.equal(f.probes.length, 2);
+
+  ip = '1.1.1.1'; timezone = 'America/Los_Angeles';
+  await f.poll(true); await startup.promise;
+  assert.deepEqual((await f.service.snapshot()).proxies[0].runtime, { ...waiting.runtime, attempts: 1 });
+  const manual = f.service.call('checkProxy', { id: saved.id });
+  try {
+    assert.equal(f.probes.length, 2);
+    assert.equal(f.children.length, 2);
+  } finally { allowed.resolve(); }
+  assert.equal((await manual).ip, ip);
+  await f.recovery();
+  const recovered = (await f.service.snapshot()).proxies[0];
+  assert.deepEqual(recovered.runtime, { ...waiting.runtime, status: 'recovered', attempts: 1 });
+  assert.equal(recovered.network.ip, ip);
+  assert.equal(recovered.network.timezone, timezone);
+  assert.deepEqual(recovered.location, saved.location);
+  assert.deepEqual(await f.service.store.read(), before);
+  assert.deepEqual(f.core.runningRoute(saved.id).proxy, wire);
+  assert.deepEqual(f.children.at(-1).config.authentication, original.config.authentication);
+  assert.equal(f.events.slice(eventsBefore).filter(event => event.id === saved.id && event.status === 'running').length, 1);
+  assert.equal(f.children.length, 3);
+  assert.deepEqual(f.probes, [42000, wire.port, wire.port]);
+  await f.poll(true); await f.poll(true);
+  assert.equal(f.probes.length, 3);
+});
+
+test('pending automatic recovery is discarded after a saved edit, deletion, release or normal stop', async t => {
+  for (const operation of ['edit', 'delete', 'release', 'stop']) await t.test(operation, async t => {
+    const f = await crashRecoveryFixture(t);
+    const saved = await f.save();
+    await f.service.checkProxy({ id: saved.id });
+    if (operation !== 'stop') {
+      f.children[0].child.emit('exit', 1);
+      await f.poll(false);
+      assert.ok((await f.service.snapshot()).proxies[0].runtime);
+    }
+    if (operation === 'edit') await f.save({ id: saved.id, port: 444 });
+    else if (operation === 'delete') await f.service.call('deleteProxy', { id: saved.id });
+    else await f.service.releaseProxy(saved);
+    await f.poll(true); await f.poll(true); await f.poll(true);
+    assert.equal(f.recovery(), undefined);
+    assert.equal(f.children.length, 1);
+    assert.equal(f.probes.length, 1);
+    assert.equal((await f.service.snapshot()).proxies[0]?.runtime ?? null, null);
+  });
+});
+
+test('deleting a recovered route during its egress re-check aborts the measurement and keeps it deleted', async t => {
+  const started = Promise.withResolvers();
+  const f = await crashRecoveryFixture(t, { measure: async ({ count, controller }) => {
+    if (count === 1) return networkGeo;
+    return new Promise((resolve, reject) => {
+      started.resolve(controller.signal);
+      controller.signal.addEventListener('abort', () => reject(controller.signal.reason), { once: true });
+    });
+  } });
+  const saved = await f.save();
+  await f.service.checkProxy({ id: saved.id });
+  f.children[0].child.emit('exit', 1);
+  await f.poll(false); await f.poll(true); await f.poll(true);
+  const signal = await started.promise;
+  const rejected = assert.rejects(f.recovery(), { code: 'NETWORK_CHANGED' });
+  await f.service.call('deleteProxy', { id: saved.id });
+  await rejected;
+  assert.ok(signal.aborted);
+  assert.equal(f.core.runningRoute(saved.id), null);
+  assert.deepEqual((await f.service.snapshot()).proxies, []);
+  await f.poll(true); await f.poll(true);
+  assert.equal(f.children.length, 2);
+  assert.equal(f.probes.length, 2);
+});
+
+test('a reconnect that flaps during egress verification retries the measurement on the recovered core', async t => {
+  const started = Promise.withResolvers();
+  const f = await crashRecoveryFixture(t, { measure: async ({ count, controller }) => {
+    if (count !== 2) return { ...networkGeo, ip: count === 1 ? networkGeo.ip : '1.1.1.1' };
+    return new Promise((resolve, reject) => {
+      started.resolve();
+      controller.signal.addEventListener('abort', () => reject(controller.signal.reason), { once: true });
+    });
+  } });
+  const saved = await f.save();
+  await f.service.checkProxy({ id: saved.id });
+  f.children[0].child.emit('exit', 1);
+  await f.poll(false); await f.poll(true); await f.poll(true);
+  await started.promise;
+  const interrupted = f.recovery();
+  const rejected = assert.rejects(interrupted, { code: 'NETWORK_CHANGED' });
+  const identity = f.core.routingIdentity(saved.id);
+  await f.poll(false); await rejected;
+  assert.equal((await f.service.snapshot()).proxies[0].runtime.status, 'failed');
+  await f.poll(true);
+  assert.equal(f.recovery(), interrupted);
+  await f.poll(true); await f.recovery();
+  const proxy = (await f.service.snapshot()).proxies[0];
+  assert.equal(proxy.runtime.status, 'recovered');
+  assert.equal(proxy.runtime.attempts, 2);
+  assert.equal(proxy.network.ip, '1.1.1.1');
+  assert.deepEqual(f.core.routingIdentity(saved.id), identity);
+  assert.equal(f.children.length, 2);
+  assert.equal(f.probes.length, 3);
 });

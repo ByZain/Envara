@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { normalizeSshRoute, sameSshRoute } from './terminal-ssh-route.mjs';
+import { normalizeSshRoute, sameSshRoute, sshRouteFailure } from './terminal-ssh-route.mjs';
 import { TerminalAttachments } from './terminal-attachments.mjs';
 const fail = (message, code = 'TERMINAL_ACTION_FAILED') => Object.assign(new Error(message), { code });
 const identifier = (value) => {
@@ -96,7 +96,7 @@ export class TerminalController {
     const { routeOptions, defaultRoute } = await this.sshRouteOptions(id);
     const route = normalizeSshRoute(input === undefined ? defaultRoute : input);
     if (!routeOptions.some(option => option.available && sameSshRoute(option.route, route)))
-      throw fail('SSH 所选环境尚未配置可用代理，请选择其他路线。', 'SSH_ROUTE_UNCONFIGURED');
+      throw sshRouteFailure('SSH_ROUTE_UNCONFIGURED', 'SSH 所选环境尚未配置可用代理，请选择其他路线。', route);
     return route;
   }
 

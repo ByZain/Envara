@@ -1,11 +1,14 @@
 // Copied into the protected terminal runtime. Keep this client standalone and
-// limited to Node builtins; passwords belong exclusively to the main process.
+// limited to the copied helpers and Node builtins.
 import net from 'node:net';
 import path from 'node:path';
+import { sshBrokerMessage, sshConnectDetails } from './terminal-ssh-errors.mjs';
 
 const MAX_LINE = 128 * 1024;
 const MAX_DATA = 48 * 1024;
 const MAX_BUFFER = 1024 * 1024;
+const OUTPUT_HIGH_WATER = 256 * 1024;
+const OUTPUT_LOW_WATER = 128 * 1024;
 const FAILURE = 'Envara: SSH connection failed.\n';
 const SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'];
 const ERROR_CODE = /^SSH_[A-Z_]{1,64}$/;
@@ -25,7 +28,7 @@ function decodeData(value) {
 export async function runPasswordSshClient({ socket: socketPath, argv, tty = false, cols = 80, rows = 24,
   input = process.stdin, output = process.stdout, errorOutput = process.stderr,
   signals = process, connect = net.createConnection } = {}) {
-  const report = () => {
+  const report = (message = FAILURE) => {
     if (!errorOutput?.write || errorOutput.destroyed || errorOutput.writableEnded || errorOutput.errored) return;
     let pending = true, failed = false, observedError = false, closed = false;
     const release = () => {
@@ -40,7 +43,7 @@ export async function runPasswordSshClient({ socket: socketPath, argv, tty = fal
       // temporary listener until that event, including an asynchronous destroy.
       errorOutput.on?.('error', onError);
       errorOutput.on?.('close', onClose);
-      errorOutput.write(FAILURE, error => {
+      errorOutput.write(message, error => {
         pending = false;
         failed = Boolean(error || errorOutput.errored);
         release();
@@ -71,14 +74,12 @@ export async function runPasswordSshClient({ socket: socketPath, argv, tty = fal
     let incoming = Buffer.alloc(0), pendingInput = Buffer.alloc(0), inputOffset = 0;
     let inputEnded = Boolean(input.readableEnded), eofSent = false, wireBlocked = false;
     let rawChanged = false, originalRaw = Boolean(input.isRaw), exitCode = null;
-    let outputBytes = 0, outputWrites = 0, outputBlocked = null;
+    let outputBytes = 0, outputWrites = 0, outputBlocked = null, outputPaused = false;
     const outputStreams = [...new Set([output, errorOutput])];
     const pendingWrites = new Map(outputStreams.map(stream => [stream, 0]));
     const failedWrites = new Set(), observedErrors = new Set(), closedOutputs = new Set();
     const signalHandlers = new Map();
 
-    const bufferedBytes = () => incoming.length + pendingInput.length - inputOffset
-      + outputBytes + (wire?.writableLength || 0);
     const releaseOutputErrors = stream => {
       if (pendingWrites.get(stream)) return;
       // Writable emits a failed write's error after invoking its callback.
@@ -116,13 +117,24 @@ export async function runPasswordSshClient({ socket: socketPath, argv, tty = fal
       cleanup();
       resolve(code);
     };
-    const fail = () => {
-      if (settled) return;
+    const cancel = () => {
       if (connected && !wire.destroyed && !wire.writableEnded && (wire.writableLength || 0) < MAX_BUFFER - 32) {
         try { wire.write('{"type":"cancel"}\n'); } catch { /* Disconnect also cancels. */ }
       }
-      report();
+    };
+    const fail = message => {
+      if (settled) return;
+      cancel();
+      report(message);
       finish(255);
+    };
+    const failOutput = (stream, error) => {
+      if (settled) return;
+      if (stream !== output || error?.code !== 'EPIPE') return fail();
+      // A downstream command such as head can close stdout after getting
+      // enough data. End the owned run with the shell's SIGPIPE status.
+      cancel();
+      finish(141);
     };
     const complete = () => {
       if (exitCode !== null && outputWrites === 0) finish(exitCode);
@@ -130,7 +142,8 @@ export async function runPasswordSshClient({ socket: socketPath, argv, tty = fal
     const send = frame => {
       if (settled || !connected || wire.destroyed || wire.writableEnded) return false;
       const line = typeof frame === 'string' ? frame : `${JSON.stringify(frame)}\n`;
-      if (Buffer.byteLength(line) > MAX_LINE || bufferedBytes() + Buffer.byteLength(line) > MAX_BUFFER) {
+      const lineBytes = Buffer.byteLength(line);
+      if (lineBytes > MAX_LINE || (wire.writableLength || 0) + lineBytes > MAX_BUFFER) {
         fail();
         return false;
       }
@@ -162,7 +175,7 @@ export async function runPasswordSshClient({ socket: socketPath, argv, tty = fal
       if (settled || exitCode !== null) return;
       try {
         const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-        if (bufferedBytes() + bytes.length > MAX_BUFFER) return fail();
+        if (pendingInput.length - inputOffset + bytes.length > MAX_BUFFER) return fail();
         pendingInput = inputOffset < pendingInput.length
           ? Buffer.concat([pendingInput.subarray(inputOffset), bytes]) : bytes;
         inputOffset = 0;
@@ -172,10 +185,11 @@ export async function runPasswordSshClient({ socket: socketPath, argv, tty = fal
     }
     function onInputEnd() { inputEnded = true; pumpInput(); }
     function onInputClose() { if (!inputEnded && !input.readableEnded) fail(); }
-    function onStreamError() {
-      if (pendingWrites.has(this)) observedErrors.add(this);
-      fail();
-      if (settled && pendingWrites.has(this)) releaseOutputErrors(this);
+    function onStreamError(error) {
+      if (!pendingWrites.has(this)) return fail();
+      observedErrors.add(this);
+      failOutput(this, error);
+      if (settled) releaseOutputErrors(this);
     }
     function onOutputClose() {
       closedOutputs.add(this);
@@ -185,11 +199,15 @@ export async function runPasswordSshClient({ socket: socketPath, argv, tty = fal
     function onWireDrain() { wireBlocked = false; pumpInput(); }
     function onOutputDrain() {
       outputBlocked = null;
+      resumeOutput();
+    }
+    function resumeOutput() {
+      if (settled || outputBlocked || outputPaused) return;
       consume();
-      if (!settled && !outputBlocked) wire.resume();
+      if (!settled && !outputBlocked && !outputPaused) wire.resume();
     }
     const writeOutput = (stream, bytes) => {
-      if (bufferedBytes() + bytes.length > MAX_BUFFER) return fail();
+      if (incoming.length + outputBytes + bytes.length > MAX_BUFFER) return fail();
       outputBytes += bytes.length;
       outputWrites++;
       pendingWrites.set(stream, pendingWrites.get(stream) + 1);
@@ -199,15 +217,23 @@ export async function runPasswordSshClient({ socket: socketPath, argv, tty = fal
           outputBytes -= bytes.length;
           outputWrites--;
           pendingWrites.set(stream, pendingWrites.get(stream) - 1);
-          if (error) { failedWrites.add(stream); fail(); }
+          if (error) { failedWrites.add(stream); failOutput(stream, error); }
           else complete();
           if (settled) releaseOutputErrors(stream);
+          else if (outputPaused && outputBytes <= OUTPUT_LOW_WATER) {
+            outputPaused = false;
+            resumeOutput();
+          }
         });
-      } catch {
+      } catch (error) {
         outputBytes -= bytes.length;
         outputWrites--;
         pendingWrites.set(stream, pendingWrites.get(stream) - 1);
-        return fail();
+        return failOutput(stream, error);
+      }
+      if (outputBytes >= OUTPUT_HIGH_WATER && !settled) {
+        outputPaused = true;
+        wire.pause();
       }
       if (!accepted && !settled) {
         outputBlocked = stream;
@@ -218,7 +244,13 @@ export async function runPasswordSshClient({ socket: socketPath, argv, tty = fal
     const handleFrame = frame => {
       if (!frame || typeof frame !== 'object' || Array.isArray(frame) || typeof frame.type !== 'string' || exitCode !== null) return fail();
       if (frame.type === 'error') {
-        if (!exactKeys(frame, ['type', 'code']) || typeof frame.code !== 'string' || !ERROR_CODE.test(frame.code)) return fail();
+        if (typeof frame.code !== 'string' || !ERROR_CODE.test(frame.code)) return fail();
+        if (exactKeys(frame, ['type', 'code'])) return fail(sshBrokerMessage(frame.code));
+        if (frame.code === 'SSH_DIRECT_CONNECT' &&
+            exactKeys(frame, Object.hasOwn(frame, 'errno') ? ['type', 'code', 'reason', 'errno'] : ['type', 'code', 'reason'])) {
+          const details = sshConnectDetails(frame);
+          if (details) return fail(sshBrokerMessage(frame.code, details));
+        }
         return fail();
       }
       if (frame.type === 'ready') {
@@ -255,7 +287,7 @@ export async function runPasswordSshClient({ socket: socketPath, argv, tty = fal
       fail();
     };
     function consume() {
-      while (!settled && !outputBlocked) {
+      while (!settled && !outputBlocked && !outputPaused) {
         const newline = incoming.indexOf(10);
         if (newline < 0) {
           if (incoming.length >= MAX_LINE || remoteEnded && exitCode === null) fail();
@@ -273,7 +305,7 @@ export async function runPasswordSshClient({ socket: socketPath, argv, tty = fal
     }
     function onWireData(chunk) {
       if (settled) return;
-      if (bufferedBytes() + chunk.length > MAX_BUFFER || exitCode !== null) return fail();
+      if (incoming.length + outputBytes + chunk.length > MAX_BUFFER || exitCode !== null) return fail();
       incoming = Buffer.concat([incoming, chunk]);
       consume();
     }
@@ -283,7 +315,7 @@ export async function runPasswordSshClient({ socket: socketPath, argv, tty = fal
     }
     function onWireEnd() {
       remoteEnded = true;
-      if (!settled && !outputBlocked) consume();
+      if (!settled && !outputBlocked && !outputPaused) consume();
     }
     const onResize = () => {
       if (!ready || !tty || settled || exitCode !== null) return;
@@ -309,7 +341,7 @@ export async function runPasswordSshClient({ socket: socketPath, argv, tty = fal
       signalHandlers.set('SIGWINCH', onResize);
       signals.on('SIGWINCH', onResize);
       wire = connect({ path: socketPath });
-      wire.on('error', fail);
+      wire.on('error', () => fail());
       wire.on('connect', onConnect);
       wire.on('data', onWireData);
       wire.on('drain', onWireDrain);

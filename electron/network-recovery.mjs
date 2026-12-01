@@ -13,18 +13,19 @@ export function initialNetworkRecoveryState() {
   return { revision: 0, phase: 'idle', reason: null, attempt: 0, retryAt: null, checkedAt: null };
 }
 
-/** Main-process observer; online hints schedule routed HTTPS checks only.
+/** Main-process observer for routed recovery and HTTPS egress checks.
  * Published state describes attempts on previously used routes, never network
  * addresses, credentials, or a claim about every consumer's connectivity.
  */
 export function createNetworkRecoveryMonitor({ recover, isOnline = () => true, powerMonitor,
   interfaces = networkInterfaces, pollIntervalMs = 5000, retryDelaysMs = [1000, 3000, 10000, 30000],
-  timers = globalThis, nowMs = Date.now, onChange = () => {} } = {}) {
+  timers = globalThis, nowMs = Date.now, onChange = () => {}, onPoll = () => {} } = {}) {
   if (typeof recover !== 'function' || typeof isOnline !== 'function' || typeof interfaces !== 'function' ||
       typeof nowMs !== 'function' || typeof onChange !== 'function' ||
       !Number.isFinite(pollIntervalMs) || pollIntervalMs < 1 || !Array.isArray(retryDelaysMs) ||
       retryDelaysMs.some(value => !Number.isFinite(value) || value < 1)) throw new TypeError('Invalid network recovery monitor');
   let closed = false, running = false, retry = null, attempts = 0, revision = 0;
+  let startupTimer = null, startupCheck = null, startupController = null, startupScheduled = false;
   let state = initialNetworkRecoveryState();
   const snapshot = () => ({ ...state });
   const publish = next => {
@@ -32,13 +33,43 @@ export function createNetworkRecoveryMonitor({ recover, isOnline = () => true, p
     try { Promise.resolve(onChange(snapshot())).catch(() => {}); } catch { /* Observation never controls recovery. */ }
   };
   const timestamp = () => new Date(nowMs()).toISOString();
-  const read = () => { try { return `${isOnline() === true}:${signature(interfaces())}`; } catch { return null; } };
-  let previous = read();
+  const read = () => {
+    let online = null, interfaceSignature = null;
+    try { online = isOnline() === true; } catch { /* Connectivity hint unavailable. */ }
+    try { interfaceSignature = signature(interfaces()); } catch { /* Interface inventory unavailable. */ }
+    return { online, interfaceSignature };
+  };
+  const sameObservation = (a, b) => a.online === b.online && a.interfaceSignature === b.interfaceSignature;
+  const isAvailable = observation => observation.online === true && observation.interfaceSignature !== null;
+  let previous = read(), lastOnline = previous.online, networkTransition = 0;
+  const observe = (current, resumed = false) => {
+    // Carry an observed transition forward so a superseding check can finish
+    // restarting routes that the previous check did not reach.
+    if (resumed || (lastOnline === false && current.online === true)) networkTransition++;
+    lastOnline = current.online ?? lastOnline;
+    previous = current;
+  };
   const controllers = new Set();
   const cancelRetry = () => { if (retry != null) timers.clearTimeout(retry); retry = null; };
+  const startStartupEgress = () => {
+    if (closed || running || startupTimer != null || !startupCheck || !isAvailable(previous) || !sameObservation(read(), previous)) return;
+    const checkEgress = startupCheck;
+    startupCheck = null;
+    const controller = new AbortController();
+    startupController = controller;
+    void Promise.resolve().then(() => {
+      if (!controller.signal.aborted) return checkEgress({ signal: controller.signal });
+    }).catch(() => {}).finally(() => { startupController = null; });
+  };
+  const cancelStartupEgress = () => {
+    if (startupTimer != null) timers.clearTimeout(startupTimer);
+    startupTimer = null; startupCheck = null;
+    startupController?.abort();
+  };
   const run = async (retrying, reason) => {
     if (closed) return;
     if (running && retrying) return;
+    if (!retrying) startupController?.abort();
     const current = ++revision;
     for (const controller of controllers) controller.abort();
     const controller = new AbortController(); controllers.add(controller);
@@ -47,7 +78,7 @@ export function createNetworkRecoveryMonitor({ recover, isOnline = () => true, p
     publish({ phase: 'checking', reason, attempt, retryAt: null, checkedAt: retrying ? state.checkedAt : null });
     let result;
     try {
-      if (!closed && current === revision) result = await recover({ retry: retrying, signal: controller.signal });
+      if (!closed && current === revision) result = await recover({ retry: retrying, signal: controller.signal, networkTransition });
     } catch { /* Retry transient route and DHCP failures without exposing details. */ }
     finally {
       controllers.delete(controller);
@@ -67,18 +98,33 @@ export function createNetworkRecoveryMonitor({ recover, isOnline = () => true, p
           retry?.unref?.();
         }
       }
+      startStartupEgress();
     }
   };
   const check = () => {
     if (closed) return;
     const current = read();
-    if (current !== previous) { previous = current; attempts = 0; cancelRetry(); void run(false, 'network-change'); }
+    const changed = !sameObservation(current, previous);
+    if (changed) { observe(current); attempts = 0; cancelRetry(); void run(false, 'network-change'); }
+    onPoll(isAvailable(current), changed);
+    startStartupEgress();
   };
-  const resume = () => { if (!closed) { previous = read(); attempts = 0; cancelRetry(); void run(false, 'resume'); } };
+  const resume = () => {
+    if (closed) return;
+    observe(read(), true); attempts = 0; cancelRetry(); onPoll(false); void run(false, 'resume');
+  };
   const interval = timers.setInterval(check, pollIntervalMs); interval?.unref?.();
   powerMonitor?.on?.('resume', resume);
   return Object.freeze({
     check, snapshot,
+    scheduleStartupEgress(checkEgress) {
+      if (closed || startupScheduled) return;
+      startupScheduled = true;
+      startupCheck = checkEgress;
+      startupTimer = timers.setTimeout(() => { startupTimer = null; startStartupEgress(); }, 2500);
+      startupTimer?.unref?.();
+    },
+    cancelStartupEgress,
     retryNow(args = {}) {
       // Renderer requests choose no route, target, retry policy or credentials.
       if (!args || typeof args !== 'object' || Array.isArray(args) || Object.getPrototypeOf(args) !== Object.prototype || Reflect.ownKeys(args).length)
@@ -88,14 +134,18 @@ export function createNetworkRecoveryMonitor({ recover, isOnline = () => true, p
       const current = read();
       // A manual retry can arrive before the next interface poll. That change
       // still requires fresh route/cache invalidation, not failed-node retries.
-      const retrying = state.phase === 'waiting' && current === previous;
+      const changed = !sameObservation(current, previous);
+      const retrying = state.phase === 'waiting' && !changed;
       if (!retrying) attempts = 0;
-      previous = current; cancelRetry(); void run(retrying, 'manual');
+      observe(current);
+      if (changed) onPoll(false);
+      cancelRetry(); void run(retrying, 'manual');
       return snapshot();
     },
     close() {
       if (closed) return;
       closed = true; revision++; running = false;
+      cancelStartupEgress();
       for (const controller of controllers) controller.abort();
       cancelRetry(); timers.clearInterval(interval); powerMonitor?.removeListener?.('resume', resume);
       publish({ phase: 'idle', reason: null, attempt: 0, retryAt: null, checkedAt: null });

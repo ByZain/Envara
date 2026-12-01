@@ -74,20 +74,28 @@ function publicSshDescription(value) {
   // Only bounded, authored output crosses into the model transcript. Never
   // forward a provider's arbitrary metadata, usage text, or error message.
   if (!value || !['empty', 'ready', 'expired', 'closed', 'unavailable'].includes(value.status)) throw fail('SSH connection status is unavailable. Start a new terminal session.', 'CLAUDE_BROWSER_SSH_UNAVAILABLE');
-  const unavailableAliases = [];
+  const unavailableAliases = [], unavailableConnections = [];
+  let connections = value.connections;
   if (value.version === 2 && Array.isArray(value.connections)) {
+    connections = [];
     for (const connection of value.connections) {
       if (!connection || !['ready', 'expired', 'unavailable'].includes(connection.status)
         || connection.available !== (connection.status === 'ready')) throw fail('SSH connection status is unavailable. Start a new terminal session.', 'CLAUDE_BROWSER_SSH_UNAVAILABLE');
-      if (connection.status === 'unavailable') unavailableAliases.push(connection.alias);
+      if (connection.status === 'unavailable' && connection.reason === 'route-lost') unavailableConnections.push(connection);
+      else {
+        connections.push(connection);
+        if (connection.status === 'unavailable') unavailableAliases.push(connection.alias);
+      }
     }
   }
-  const result = describeSshSession({ schema: value.schema, version: value.version,
-    connections: value.connections, expiresAt: value.expiresAt }, Date.now(),
-  { closed: value.status === 'closed', unavailable: value.status === 'unavailable', unavailableAliases });
+  const result = describeSshSession({ schema: value.schema, version: value.version, connections,
+    expiresAt: value.expiresAt, ...(unavailableConnections.length ? { unavailableConnections } : {}) }, Date.now(),
+  { closed: value.status === 'closed', unavailable: value.status === 'unavailable' && !unavailableConnections.length, unavailableAliases });
   if (result.status !== value.status || result.available !== value.available) throw fail('SSH connection status changed. Refresh the connection list.', 'CLAUDE_BROWSER_SSH_UNAVAILABLE');
-  if (result.version === 2 && result.connections.some((connection, index) => connection.status !== value.connections[index].status
-    || connection.available !== value.connections[index].available)) throw fail('SSH connection status changed. Refresh the connection list.', 'CLAUDE_BROWSER_SSH_UNAVAILABLE');
+  if (result.version === 2 && result.connections.some((connection, index) => {
+    const source = (index < connections.length ? connections[index] : unavailableConnections[index - connections.length]);
+    return connection.status !== source.status || connection.available !== source.available;
+  })) throw fail('SSH connection status changed. Refresh the connection list.', 'CLAUDE_BROWSER_SSH_UNAVAILABLE');
   return { ...result, connections: result.connections.map(connection => ({ ...connection, command: `ssh ${connection.alias}` })) };
 }
 const SNAPSHOT = `(() => {
@@ -248,7 +256,7 @@ export class TerminalBrowserBroker {
     const response = result => ({ jsonrpc: '2.0', id: request.id, result });
     if (request.method === 'initialize') {
       const requested = request.params?.protocolVersion;
-      return response({ protocolVersion: ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'].includes(requested) ? requested : '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'envara-browser', version: '1.0.0' }, instructions: 'Browser tools operate only the browser and network selected for this terminal. Use them for browser tasks; do not launch a separate browser or use other browser MCP servers. For SSH tasks, first call envara_ssh_connections for saved authorizations and routing usage. It is read-only and does not connect or authorize servers. Saved SSH aliases use the host network, whose exit IP is visible to the server. Unconfigured explicit user@host targets use the environment proxy. Execute SSH through the terminal; do not read host private keys, bypass a locked authorization or switch routes after a failure. Remote commands run under the server\'s permissions and network, outside this Mac\'s process fence; their output can include the client IP.' });
+      return response({ protocolVersion: ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'].includes(requested) ? requested : '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'envara-browser', version: '1.0.0' }, instructions: 'Browser tools operate only the browser and network selected for this terminal. Use them for browser tasks. Do not launch a separate browser or use other browser MCP servers. For SSH tasks, first call envara_ssh_connections for saved authorizations and routing usage. It is read-only and does not connect or authorize servers. Each saved SSH alias uses its selected route, whose exit IP is visible to the server. A connection with hostNetworkAccess set to all-ports-via-proxy allows proxy-aware TCP traffic to that saved host over the host network on any port. Raw off-loopback traffic remains blocked by the network fence. Unconfigured explicit user@host targets use the environment proxy. Execute SSH through the terminal. Do not read host private keys, bypass a locked authorization or switch routes after a failure. Remote commands run under the server\'s permissions and network, outside this Mac\'s process fence. Their output can include the client IP.' });
     }
     if (request.method === 'ping') return response({});
     if (request.method === 'tools/list') return response({ tools: TERMINAL_TOOLS });

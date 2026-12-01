@@ -4,8 +4,10 @@ import net from 'node:net';
 import tls from 'node:tls';
 import { normalizeSshRoute } from './terminal-ssh-route.mjs';
 import { validateSshProxyUrl, validateSshTarget } from './terminal-ssh-proxy.mjs';
+import { sshConnectDiagnostic } from './terminal-ssh-errors.mjs';
 
-const fail = (code = 'SSH_ROUTE_UNAVAILABLE') => Object.assign(new Error('SSH 所选网络不可用，未切换其他路线。'), { code });
+const fail = (code = 'SSH_ROUTE_UNAVAILABLE', sshDiagnostic) =>
+  Object.assign(new Error('SSH 所选网络不可用，未切换其他路线。'), { code, ...(sshDiagnostic ? { sshDiagnostic } : {}) });
 
 export async function openSshRouteSocket({ target, routeContext, signal, timeoutMs = 10000,
   connect = net.connect, secureConnect = tls.connect } = {}) {
@@ -17,15 +19,16 @@ export async function openSshRouteSocket({ target, routeContext, signal, timeout
       || !Number.isInteger(timeoutMs) || timeoutMs < 10 || timeoutMs > 120000) throw fail('SSH_ROUTE_INVALID');
     if (route.kind === 'environment') proxy = validateSshProxyUrl(routeContext.proxyUrl);
     else if (routeContext.proxyUrl != null) throw fail('SSH_ROUTE_INVALID');
-  } catch { throw fail('SSH_ROUTE_INVALID'); }
+  } catch { throw fail('SSH_ROUTE_INVALID', { stage: 'setup', reason: 'setup-failed' }); }
   const active = () => { try { return routeContext.isActive() === true; } catch { return false; } };
-  if (!active()) throw fail('SSH_ROUTE_CHANGED');
+  const routeChanged = () => fail('SSH_ROUTE_CHANGED', { stage: 'route', reason: 'unknown' });
+  if (!active()) throw routeChanged();
   if (signal?.aborted) throw fail('SSH_ROUTE_CANCELLED');
   return new Promise((resolve, reject) => {
     let socket, settled = false, buffer = Buffer.alloc(0);
     const cleanup = () => {
       clearTimeout(timer); signal?.removeEventListener('abort', aborted);
-      socket?.off('data', response); socket?.off('error', errored); socket?.off('close', closed);
+      socket?.off('data', response); socket?.off('error', errored); socket?.off('close', closed); socket?.off('end', closed);
       socket?.off('connect', connected); socket?.off('secureConnect', connected);
     };
     const finish = error => {
@@ -35,20 +38,25 @@ export async function openSshRouteSocket({ target, routeContext, signal, timeout
       else { socket.pause(); resolve(socket); }
     };
     const aborted = () => finish(fail('SSH_ROUTE_CANCELLED'));
-    const errored = () => finish(fail());
-    const closed = () => finish(fail());
-    const timer = setTimeout(() => finish(fail()), timeoutMs);
+    const connectionFailure = (error, reason) => fail('SSH_ROUTE_UNAVAILABLE', sshConnectDiagnostic(error, { proxy: !!proxy, reason }));
+    const errored = error => finish(connectionFailure(error));
+    const closed = () => finish(connectionFailure(undefined, 'closed'));
+    const timer = setTimeout(() => finish(connectionFailure(undefined, 'timeout')), timeoutMs);
     const response = chunk => {
       buffer = Buffer.concat([buffer, chunk]);
       const end = buffer.indexOf('\r\n\r\n');
-      if (end < 0) { if (buffer.length > 16384) finish(fail()); return; }
-      if (end + 4 > 16384) { finish(fail()); return; }
+      if (end < 0) { if (buffer.length > 16384) finish(connectionFailure()); return; }
+      if (end + 4 > 16384) { finish(connectionFailure()); return; }
       const lines = buffer.subarray(0, end).toString('latin1').split('\r\n');
-      if (!/^HTTP\/1\.[01] 200(?: [\x20-\x7e]*)?$/.test(lines.shift())
-        || lines.some(line => !/^[!#$%&'*+.^_`|~\da-z-]+:[\t\x20-\x7e\x80-\xff]*$/i.test(line))) {
-        finish(fail()); return;
+      const status = /^HTTP\/1\.[01] ([1-5]\d\d)(?: [\x20-\x7e]*)?$/.exec(lines.shift());
+      if (status && status[1] !== '200') {
+        finish(fail('SSH_ROUTE_UNAVAILABLE', { stage: 'route', reason: 'proxy-rejected', httpStatus: Number(status[1]) })); return;
       }
-      if (!active()) { finish(fail('SSH_ROUTE_CHANGED')); return; }
+      if (!status
+        || lines.some(line => !/^[!#$%&'*+.^_`|~\da-z-]+:[\t\x20-\x7e\x80-\xff]*$/i.test(line))) {
+        finish(connectionFailure()); return;
+      }
+      if (!active()) { finish(routeChanged()); return; }
       socket.pause();
       const head = buffer.subarray(end + 4); buffer = null;
       socket.off('data', response);
@@ -56,12 +64,13 @@ export async function openSshRouteSocket({ target, routeContext, signal, timeout
       finish();
     };
     const connected = () => {
-      if (!active()) { finish(fail('SSH_ROUTE_CHANGED')); return; }
+      if (!active()) { finish(routeChanged()); return; }
       if (!proxy) { finish(); return; }
-      if (proxy.secure && socket.authorized === false) { finish(fail()); return; }
+      if (proxy.secure && socket.authorized === false) { finish(connectionFailure()); return; }
       const authority = `${net.isIP(checked.host) === 6 ? `[${checked.host}]` : checked.host}:${checked.port}`;
       socket.on('data', response);
-      socket.write(`CONNECT ${authority} HTTP/1.1\r\nHost: ${authority}\r\nProxy-Authorization: ${proxy.authorization}\r\n\r\n`);
+      try { socket.write(`CONNECT ${authority} HTTP/1.1\r\nHost: ${authority}\r\nProxy-Authorization: ${proxy.authorization}\r\n\r\n`); }
+      catch (error) { finish(connectionFailure(error)); }
     };
     try {
       socket = proxy ? (proxy.secure ? secureConnect : connect)({ host: proxy.host, port: proxy.port,
@@ -70,10 +79,10 @@ export async function openSshRouteSocket({ target, routeContext, signal, timeout
       if (!socket?.once || !socket?.pause || !socket?.destroy || !socket?.write || !socket?.unshift) throw fail();
       // The receiving transport attaches its own listeners in the next microtask.
       socket.on('error', () => {});
-      socket.once('error', errored); socket.once('close', closed);
+      socket.once('error', errored); socket.once('close', closed); socket.once('end', closed);
       socket.once(proxy?.secure ? 'secureConnect' : 'connect', connected);
       signal?.addEventListener('abort', aborted, { once: true });
       if (signal?.aborted) aborted();
-    } catch { finish(fail()); }
+    } catch (error) { finish(connectionFailure(error)); }
   });
 }

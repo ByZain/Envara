@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
+import dns from 'node:dns';
 import { once } from 'node:events';
 import { chmod, mkdtemp, readFile, rm } from 'node:fs/promises';
 import http from 'node:http';
@@ -18,6 +19,12 @@ const quietResolver = () => ({ resolve: async () => { throw new Error('Unexpecte
 const execute = promisify(execFile);
 
 async function tlsFixture(t) {
+  // Keep the named TLS fixture on loopback regardless of the host resolver.
+  t.mock.method(dns, 'lookup', (hostname, options, callback) => {
+    assert.ok(hostname === 'localhost' || hostname === '127.0.0.1');
+    if (options.all) process.nextTick(callback, null, [{ address: '127.0.0.1', family: 4 }]);
+    else process.nextTick(callback, null, '127.0.0.1', 4);
+  });
   const directory = await mkdtemp(join(tmpdir(), 'envara-proxy-compatibility-tls-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const keyPath = join(directory, 'fixture.key');
@@ -406,13 +413,13 @@ test('source-address refresh recovers real proxy traffic without replacing the l
   assert.deepEqual({ host: bridge.host, port: bridge.port, username: bridge.username, password: bridge.password }, identity);
 });
 
-test('network refresh aborts pending handshakes and resolver work while established tunnels stay usable', async t => {
+test('same-address refresh aborts pending handshakes and resolver work and preserves established tunnels', async t => {
   const generations = []; let pendingResolver = false; let resolverAborted = false;
   const { bridge } = await fixture(t, ({ request, socket }) => {
     if (request.url === 'pending.invalid:443') return reply(socket, 502);
     socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
     socket.on('data', chunk => socket.write(chunk));
-  }, { resolver: undefined, localAddress: '127.0.0.1', resolverFactory: (_proxy, context) => {
+  }, { resolver: undefined, upstreamAddress: '127.0.0.1', localAddress: '127.0.0.1', resolverFactory: (_proxy, context) => {
     const record = { context, closed: false }; generations.push(record);
     return { close() { record.closed = true; }, resolve(_name, { signal }) {
       pendingResolver = true;
@@ -436,6 +443,41 @@ test('network refresh aborts pending handshakes and resolver work while establis
   established.write('still-established'); await until(() => Buffer.concat(chunks).includes(Buffer.from('still-established')));
   await until(() => bridge.snapshot().pendingConnections === 0);
   await bridge.close(); assert.equal(generations[1].closed, true);
+});
+
+test('address changes close both ends of established tunnels and preserve the authenticated listener', async t => {
+  for (const address of ['localAddress', 'upstreamAddress']) {
+    await t.test(address, async t => {
+      let upstreamClosed = false;
+      const { bridge } = await fixture(t, ({ response, socket }) => {
+        if (response) return response.end('fresh connection');
+        socket.once('close', () => { upstreamClosed = true; });
+        socket.once('end', () => socket.end());
+        socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+        socket.resume();
+      }, { resolver: undefined, resolverFactory: quietResolver });
+      const client = net.connect(bridge.port, bridge.host);
+      t.after(() => client.destroy());
+      client.on('error', () => {});
+      let clientClosed = false;
+      client.once('close', () => { clientClosed = true; });
+      await once(client, 'connect');
+      client.write(connectBytes(bridge));
+      let response = '';
+      client.on('data', chunk => { response += chunk; });
+      await until(() => response.includes('\r\n\r\n'));
+      assert.match(response, /^HTTP\/1\.1 200 /);
+      assert.equal(bridge.snapshot().pendingConnections, 0);
+
+      bridge.updateNetworkContext({ [address]: '127.0.0.1' });
+
+      await until(() => clientClosed && upstreamClosed);
+      await until(() => bridge.snapshot().ownedSockets === 0);
+      const reconnected = await httpRequest(bridge);
+      assert.equal(reconnected.status, 200);
+      assert.equal(reconnected.body.toString(), 'fresh connection');
+    });
+  }
 });
 
 test('network refresh refuses invalid or cleared pins and factory failure preserves the active binding', async t => {

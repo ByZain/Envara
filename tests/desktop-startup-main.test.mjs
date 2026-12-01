@@ -146,6 +146,37 @@ test('the actual Electron-ready entry opens its window and installs IPC without 
   assert.ok(f.events.includes('published'));
 });
 
+test('macOS schedules the egress pass after the workspace window and services are ready, with smoke opt-outs', async t => {
+  for (const mode of ['normal', 'smoke', 'workspace smoke']) await t.test(mode, async () => {
+    const backend = deferred(), window = deferred(), events = [];
+    const desktopStartup = createDesktopStartup({ initialize: () => backend.promise });
+    const entry = main.slice(main.indexOf("if (ownsLock) void startupStep('electron-ready'"));
+    let task;
+    vm.runInNewContext(entry, {
+      ownsLock: true, quitting: false, desktopStartup,
+      workspaceWindow: { markReady() {}, open: () => window.promise },
+      startupStep: async (_name, operation) => operation(), app: { whenReady: async () => {} },
+      registerDesktopIPC() {}, ipcMain: {}, views: new Map(), environmentTransferLock: {}, handleCall() {}, fullWorkspaceSnapshot() {},
+      Menu: { buildFromTemplate: value => value, setApplicationMenu() {} },
+      process: { platform: 'darwin' }, startupDiagnostics: null, runtimeDiagnostics: null,
+      isSmoke: mode === 'smoke', isWorkspaceSmoke: mode === 'workspace smoke',
+      publish() { events.push('published'); }, setInterval: () => ({ unref() {} }),
+      networkRecovery: { scheduleStartupEgress(callback) { events.push('scheduled'); task = callback; } },
+      service: { checkStartupEgress: options => options },
+      reportStartupFailure: error => assert.fail(error.message),
+    }, { filename: 'startup-egress-entry-fixture.mjs' });
+    await turn(); assert.deepEqual(events, []);
+    backend.resolve(); await desktopStartup.ready; await turn();
+    assert.deepEqual(events, ['published']);
+    window.resolve({ isDestroyed: () => false }); await turn();
+    assert.deepEqual(events, mode === 'normal' ? ['published', 'scheduled'] : ['published']);
+    if (task) {
+      const options = { signal: new AbortController().signal };
+      assert.equal(task(options), options);
+    }
+  });
+});
+
 test('the actual publish callback suppresses partial settings snapshots while backend readiness is pending', async () => {
   const hold = deferred(), f = fixture({ initialize: async () => hold.promise });
   const declaration = main.match(/async function publish\(\) \{[\s\S]*?\n\}/);
@@ -477,5 +508,26 @@ test('desktop IPC retains only allowlisted Keychain diagnostics across its prelo
       assert.equal(JSON.stringify(error.keychainDiagnostic), diagnostic.stage === 'scoped-query' ? JSON.stringify(diagnostic) : undefined);
       return true;
     });
+  }
+});
+
+test('desktop IPC and preload forward only allowlisted SSH preparation and save diagnostics', async () => {
+  const f = fixture(); await f.startup.start();
+  const safe = { stage: 'route', reason: 'proxy-rejected', httpStatus: 403 };
+  for (const method of ['prepareTerminalSshIdentity', 'prepareTerminalSshPassword', 'saveTerminalSshConnection']) {
+    for (const diagnostic of [safe, { ...safe, stderr: 'private detail' },
+      { stage: 'ssh', reason: 'host-key-algorithm', offered: ['fixture.invalid'] }]) {
+      f.context.handleCall = async () => { throw Object.assign(new Error('Synthetic SSH failure'), {
+        code: 'SSH_HOST_PROBE_FAILED', sshDiagnostic: diagnostic, stderr: 'private native output',
+      }); };
+      const response = await f.invoke({ method, args: { id: 'fixture' } });
+      assert.deepEqual(response.error, { code: 'SSH_HOST_PROBE_FAILED', message: 'Synthetic SSH failure',
+        ...(diagnostic === safe ? { sshDiagnostic: safe } : {}) });
+      await assert.rejects(f.api.call(method, { id: 'fixture' }), error => {
+        assert.equal(JSON.stringify(error.sshDiagnostic), diagnostic === safe ? JSON.stringify(safe) : undefined);
+        assert.equal(error.stderr, undefined);
+        return true;
+      });
+    }
   }
 });

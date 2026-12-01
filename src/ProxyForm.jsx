@@ -13,16 +13,20 @@ export function NetworkResult({
   network,
   checking = false,
   compact = false,
-  showDiagnostics = true
+  showDiagnostics = true,
+  runtime = null
 }) {
+  // A startup check reports progress through runtime, like a manual check.
+  checking = checking || runtime?.status === "checking";
   const {
     t,
     language
   } = useI18n();
   const verified = network?.ok === true && network?.scope === "egress" && !!network.ip;
-  return <div className="network-result-block"><div role="status" aria-live="polite" className={`network-result ${compact ? "compact" : ""} ${verified ? "verified" : network?.ok === false ? "failed" : ""}`}>
-    {checking ? <><ArrowsClockwise size={16} className="spin" /><div><strong>{t("正在识别出口…")}</strong><small>{t("通过代理访问出口查询服务")}</small></div></> : verified ? <><CheckCircle size={17} /><div><strong className="mono-value">{network.ip}</strong>{networkPlace(network) && <small>{networkPlace(network)}</small>}<small>{network.timezone || t("时区尚未识别")}</small><span className="network-source">{network.source || t("出口查询")}{network.checkedAt ? ` · ${relativeTime(network.checkedAt, language, t)}` : ""}</span></div></> : network ? <><WarningCircle size={17} /><div><strong>{t("出口识别失败")}</strong><small>{networkFailureText(network.errorCode, t) || network.message || t("未获得有效的出口资料，请检查代理参数后重试。")}</small></div></> : <><GlobeHemisphereWest size={17} /><div><strong>{t("尚未识别")}</strong><small>{t("检测实际出口 IP、地区和时区")}</small></div></>}
-  </div>{!checking && showDiagnostics && <NetworkDiagnostics diagnostics={network?.diagnostics} />}</div>;
+  const recovering = !checking && runtime?.status === "recovering";
+  return <div className="network-result-block"><div role="status" aria-live="polite" className={`network-result ${compact ? "compact" : ""} ${verified && !recovering ? "verified" : network?.ok === false && !recovering ? "failed" : ""}`}>
+    {recovering ? <><ArrowsClockwise size={16} className="spin" /><div><strong>{t("网络恢复中…")}</strong><small>{t("网络恢复后会自动重连并重新识别出口")}</small></div></> : checking ? <><ArrowsClockwise size={16} className="spin" /><div><strong>{t("正在识别出口…")}</strong><small>{t("通过代理访问出口查询服务")}</small></div></> : verified ? <><CheckCircle size={17} /><div><strong className="mono-value">{network.ip}</strong>{networkPlace(network) && <small>{networkPlace(network)}</small>}<small>{network.timezone || t("时区尚未识别")}</small><span className="network-source">{network.source || t("出口查询")}{network.checkedAt ? ` · ${relativeTime(network.checkedAt, language, t)}` : ""}</span></div></> : network ? <><WarningCircle size={17} /><div><strong>{t("出口识别失败")}</strong><small>{networkFailureText(network.errorCode, t) || network.message || t("未获得有效的出口资料，请检查代理参数后重试。")}</small></div></> : <><GlobeHemisphereWest size={17} /><div><strong>{t("尚未识别")}</strong><small>{t("检测实际出口 IP、地区和时区")}</small></div></>}
+  </div>{!checking && !recovering && runtime?.status === "recovered" && verified && <span className="network-runtime-note is-recovered">{t("断网后已自动恢复")}</span>}{!checking && runtime?.status === "failed" && <span className="network-runtime-note">{t("自动重连未成功，网络稳定后会继续尝试；也可以点「识别」立即重试。")}</span>}{!checking && !recovering && showDiagnostics && <NetworkDiagnostics diagnostics={network?.diagnostics} />}</div>;
 }
 
 export function ProxyForm({

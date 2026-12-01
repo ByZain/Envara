@@ -21,6 +21,7 @@ const flags = { ready: false, protected: false, productionReady: false, genericA
 const facts = ['coreReaped', 'frontReaped', 'childReaped', 'scopeQuiescentObserved', 'originalUTunClosed', 'originalListenerClosed', 'filterEmptyVerified',
   'privateJournalRetired', 'transportExitConfirmed', 'ownedGIDProcessesAbsent', 'ownedGroupsRemoved', 'ownedRootHookRemoved', 'originalRootRestored',
   'namespaceReclaimed', 'receiptRetired', 'ownedPFReferenceReleased', 'unrelatedPFUnchanged', 'unrelatedRoutesUnchanged', 'hostDNSUnchanged', 'sealedContextRetired', 'registryReleased'];
+const generationReclamation = { bytesReclaimed: 4096, generationsReclaimed: 2, generationsRetained: 1, reason: 'current' };
 const request = () => ({ application: { id: 'notion_bound', profileId: 'owned_profile', executablePath: '/Applications/Notion.app/Contents/MacOS/Notion' },
   workspace: { cwd: '/tmp', timezone: 'Asia/Manila', locale: 'en-PH', timezoneSource: 'proxy-egress' },
   route: { protocol: 'socks5', host: '127.0.0.1', port: 20101, username: 'PRIVATE_SHARED_USERNAME', password: 'PRIVATE_SHARED_PASSWORD', udpPolicy: 'block' },
@@ -48,7 +49,8 @@ function rootSession({ canCreate, onPrepareRoute, hangStatus = false, refusePrep
   const cleanupFailure = { stage: 'cleanup', code: 'APPLICATION_APP_STOP_TIMEOUT' };
   const failedState = () => ({ ...state('cleanup-required'), staged: false, cleanupUncertain: true, cleanupRetryable: true,
     failure: initialFailure, initialFailure, cleanupFailure: cleanupFailed ? cleanupFailure : null });
-  const cleanup = () => ({ ...state('cleaned'), cleanupComplete: true, cleanupEvidence: { schema: 'envara.macos-pf-notion-cleanup/v1',
+  const cleanup = () => ({ ...state('cleaned'), cleanupComplete: true, generationReclamation: { ...generationReclamation, privatePath: '/private/fixture' },
+    cleanupEvidence: { schema: 'envara.macos-pf-notion-cleanup/v1',
     source: 'native-notion-controller', ...bound, profile: 'seatbelt-front-only', complete: true, cleanupUncertain: false,
     ...Object.fromEntries(facts.map(key => [key, true])) } });
   const controller = { closed: false,
@@ -72,7 +74,8 @@ function rootSession({ canCreate, onPrepareRoute, hangStatus = false, refusePrep
       return state('staged'); },
     applicationStorage: async () => { calls.push('storage');
       return { ...flags, profile: 'seatbelt-front-only', readOnly: true, attachedApplicationActive: false,
-        registrations: [{ registrationId: storageIds.registration, identifier: 'notion.id', bundle: '/Applications/Notion.app', versions: 1, retired: false, bytes: 307232768 }],
+        registrations: [{ registrationId: storageIds.registration, identifier: 'notion.id', bundle: '/Applications/Notion.app', versions: 1,
+          retired: false, bytes: 307232768, reclamation: { ...generationReclamation, privatePath: '/private/fixture' } }],
         environments: [{ environmentId: storageIds.environment, bytes: 141000000 }] }; },
     reclaimApplicationStorage: async value => { calls.push('reclaim'); reclaimed.push(value);
       return { ...flags, profile: 'seatbelt-front-only', registrations: value.registrationIds.map(registrationId => ({ registrationId, outcome: 'deleted' })),
@@ -160,8 +163,8 @@ test('the default shared channel runs two attachments in one launch over one car
   assert.equal(f.carrier.sessions.length, 1, 'the administrator password is asked once per launch');
   const session = f.carrier.sessions[0];
   await f.trial.housekeeping;
-  assert.deepEqual(session.root.calls, ['status', 'prepareRoute', 'prepare', 'resume', 'stop', 'snapshot', 'reclaim',
-    'status', 'prepareRoute', 'prepare', 'resume', 'stop', 'snapshot', 'reclaim']);
+  assert.deepEqual(session.root.calls, ['status', 'prepareRoute', 'prepare', 'resume', 'stop', 'snapshot',
+    'status', 'prepareRoute', 'prepare', 'resume', 'stop', 'snapshot']);
   assert.equal(session.exited, false, 'ending a run leaves the shared root session open');
   await f.trial.shutdownAll(); await until(() => session.exited);
   assert.equal(session.root.shutdowns(), 1); assert.equal(f.carrier.sessions.length, 1, 'quitting opens no new session');
@@ -411,6 +414,7 @@ test('storage is listed and removed on a channel of its own, never while an appl
   const f = attachFixture();
   const listed = await f.trial.applicationStorage();
   assert.equal(listed.registrations[0].bundle, '/Applications/Notion.app'); assert.equal(listed.environments[0].bytes, 141000000);
+  assert.deepEqual(listed.registrations[0].reclamation, generationReclamation);
   const removed = await f.trial.reclaimApplicationStorage({ registrationIds: [storageIds.registration], environmentIds: [storageIds.environment] });
   assert.deepEqual(removed.registrations, [{ registrationId: storageIds.registration, outcome: 'deleted' }]);
   assert.deepEqual(f.carrier.sessions[0].root.reclaimed, [{ registrationIds: [storageIds.registration], environmentIds: [storageIds.environment] }]);
@@ -423,14 +427,15 @@ test('storage is listed and removed on a channel of its own, never while an appl
   await f.trial.shutdownAll();
 });
 
-test('a confirmed stop removes that run\'s copy and caches on the open session; sign-in data and the session stay', async () => {
+test('a confirmed stop reports generation reclamation and keeps the registration available for reuse', async () => {
   const f = attachFixture();
   const done = await f.attach();
   assert.equal(done.phase, 'cleaned');
+  assert.deepEqual(done.generationReclamation, generationReclamation);
   const outcome = await f.trial.housekeeping;
   const session = f.carrier.sessions[0], registrationId = '4bf0f214-bcaa-4cea-af6f-b7e29800b4c5';
-  assert.deepEqual(session.root.reclaimed, [{ registrationIds: [registrationId], environmentIds: [] }], 'only the copy, never the data');
-  assert.equal(outcome.copy, 'deleted'); assert.equal(outcome.cacheBytesFreed, 1024);
+  assert.deepEqual(session.root.reclaimed, []);
+  assert.equal(outcome.cacheBytesFreed, 1024);
   assert.equal(f.pruned.length, 1); assert.equal(f.pruned[0].registrationId, registrationId);
   assert.equal(f.carrier.sessions.length, 1); assert.equal(session.exited, false, 'cleanup opens no session and closes none');
   await f.trial.shutdownAll();
@@ -442,7 +447,8 @@ test('quitting right after a stop waits for its housekeeping before the session 
   await run;
   await f.trial.shutdownAll();
   const session = f.carrier.sessions[0];
-  assert.ok(session.root.calls.indexOf('reclaim') > session.root.calls.indexOf('snapshot'));
+  assert.ok(session.root.calls.includes('snapshot'));
+  assert.equal(session.root.calls.includes('reclaim'), false);
   assert.equal(f.pruned.length, 1);
   await until(() => session.exited); assert.equal(session.root.shutdowns(), 1);
 });
@@ -456,7 +462,7 @@ test('a run without confirmed cleanup, and a session that ended, get no housekee
   await refused.trial.shutdownAll();
   const ended = attachFixture();
   await ended.attach(); await ended.trial.housekeeping; await ended.trial.disposeShared();
-  const outcome = await ended.trial.scheduleHousekeeping(request());
-  assert.equal(outcome.copy, 'failed', 'an ended session is not reopened for cleanup');
+  await ended.trial.scheduleHousekeeping(request());
+  assert.equal(ended.carrier.sessions[0].root.calls.includes('reclaim'), false);
   assert.equal(ended.carrier.sessions.length, 1, 'no administrator prompt for housekeeping');
 });

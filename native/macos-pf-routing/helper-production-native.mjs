@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { isPFRoutingRunId } from './policy.mjs';
+import { isPFRoutingRunId, projectPFGenerationReclamation } from './policy.mjs';
 import { verifyPFInstallation } from './controller.mjs';
 
 export const APP_NATIVE_PROTOCOL = 'envara.pf-app-control/v1';
@@ -53,12 +53,15 @@ export function parseStorageInventory(value) {
       value.schema !== 1 || value.ok !== true || value.error !== 0 || value.ready !== false || value.protected !== false || value.activatesSystem !== false ||
       !Array.isArray(value.registrations) || !Array.isArray(value.environments) || value.registrations.length > 256 || value.environments.length > 256) fail('NATIVE_RESPONSE_INVALID');
   const registrations = value.registrations.map(item => {
-    if (!object(item) || Object.keys(item).sort().join('|') !== 'bundle|bytes|identifier|registrationId|retired|versions' ||
+    if (!object(item) || !['bundle|bytes|identifier|registrationId|retired|versions', 'bundle|bytes|identifier|reclamation|registrationId|retired|versions'].includes(Object.keys(item).sort().join('|')) ||
         !isPFRoutingRunId(item.registrationId) || typeof item.identifier !== 'string' || item.identifier.length > 255 ||
         typeof item.bundle !== 'string' || item.bundle.length > 4095 || /[\0\r\n]/.test(item.bundle) ||
         !Number.isSafeInteger(item.versions) || item.versions < 0 || item.versions > 64 || typeof item.retired !== 'boolean' ||
         !Number.isSafeInteger(item.bytes) || item.bytes < 0) fail('NATIVE_RESPONSE_INVALID');
-    return Object.freeze({ ...item });
+    if (!Object.hasOwn(item, 'reclamation')) return Object.freeze({ ...item });
+    const reclamation = projectPFGenerationReclamation(item.reclamation);
+    if (!reclamation || Object.keys(item.reclamation).length !== 4) fail('NATIVE_RESPONSE_INVALID');
+    return Object.freeze({ ...item, reclamation: Object.freeze(reclamation) });
   });
   const environments = value.environments.map(item => {
     if (!object(item) || Object.keys(item).sort().join('|') !== 'bytes|environmentId' || !isPFRoutingRunId(item.environmentId) ||
@@ -110,7 +113,8 @@ export class NativeApplicationCommands {
       child.once('close', code => {
         if (settled) return;
         try { const decoded = JSON.parse(buffer.toString('utf8').trim());
-          const value = parse ? parse(decoded) : parseNativeApplicationEnvelope(decoded, ids, args[0]); if (code !== 0) fail('NATIVE_OPERATION_REFUSED'); finish(null, value); }
+          const value = parse ? parse(decoded, code) : parseNativeApplicationEnvelope(decoded, ids, args[0]);
+          if (code !== 0) fail('NATIVE_OPERATION_REFUSED'); finish(null, value); }
         catch (error) { finish(error?.code === 'APPLICATION_NATIVE_REFUSED' ? error : refusal('NATIVE_RESPONSE_INVALID')); }
       });
       child.stdin.end();
@@ -168,6 +172,27 @@ export class NativeApplicationCommands {
   }
   async storageInventory() {
     return this.#call(['app-storage-inventory'], {}, false, { maxBytes: 131072, parse: parseStorageInventory });
+  }
+  async reclaimGenerations(input) {
+    const { registrationId, versionId, runId } = request(input, ['registrationId', 'versionId', 'runId']);
+    try {
+      return await this.#call(['app-reclaim-generations', registrationId, versionId, runId], {}, true, { parse: (value, exitCode) => {
+        const result = projectPFGenerationReclamation(value);
+        if (!result || result.reason === 'reclamation-unconfirmed' || !object(value) ||
+            Object.keys(value).sort().join('|') !== 'bytesReclaimed|error|generationsReclaimed|generationsRetained|ok|reason|registrationId|schema|versionId' ||
+            value.schema !== 1 || value.registrationId !== registrationId || value.versionId !== versionId || typeof value.ok !== 'boolean' ||
+            !Number.isInteger(value.error) || value.error < 0 || value.error > 1024 || value.ok !== (value.error === 0) ||
+            exitCode !== (value.ok ? 0 : 1) || value.ok && (result.reason !== 'current' || result.generationsRetained !== 1)) fail('NATIVE_RESPONSE_INVALID');
+        if (!value.ok) {
+          if (result.generationsRetained === 0) result.generationsRetained = null;
+          throw Object.assign(refusal('NATIVE_OPERATION_REFUSED'), { generationReclamation: Object.freeze(result) });
+        }
+        return Object.freeze(result);
+      } });
+    } catch (error) {
+      if (error.generationReclamation) return error.generationReclamation;
+      throw error;
+    }
   }
   async prepareTicket(input) {
     const value = request(input, ['ticketId', 'registrationId', 'versionId', 'environmentId', 'runId']);

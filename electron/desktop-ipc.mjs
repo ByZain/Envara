@@ -1,4 +1,5 @@
 import { sanitizeClaudeKeychainDiagnostic } from '../shared/claude-keychain-diagnostic.mjs';
+import { sanitizeSshDiagnostic } from '../shared/ssh-diagnostic.mjs';
 import { TERMINAL_METHODS } from './terminal-controller.mjs';
 import { terminalViewSnapshot } from './terminal-view.mjs';
 import { environmentMutationProfile } from './environment-import-lifecycle.mjs';
@@ -60,8 +61,9 @@ export function registerDesktopIPC({ ipcMain, views, startup, lifecycle, service
       return await dispatch();
     } catch (error) {
       const keychainDiagnostic = sanitizeClaudeKeychainDiagnostic(error.keychainDiagnostic);
+      const sshDiagnostic = sanitizeSshDiagnostic(error.sshDiagnostic);
       return { ok: false, error: { message: error.message, code: error.code || 'ACTION_FAILED',
-        ...(keychainDiagnostic ? { keychainDiagnostic } : {}) } };
+        ...(keychainDiagnostic ? { keychainDiagnostic } : {}), ...(sshDiagnostic ? { sshDiagnostic } : {}) } };
     }
   }));
   onReady();

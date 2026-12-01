@@ -174,8 +174,24 @@ test('fingerprint confirmation is bound to the selected route generation and can
   const prepared = await selected.manager.prepareIdentity({ id: 'profile-a', ...target, keyPath: f.keyPath, route: { kind: 'host' } });
   generation = 'second-generation';
   await assert.rejects(selected.manager.save({ id: 'profile-a', name: 'Changed route', selectionToken: prepared.selectionToken,
-    hostKeyConfirmed: true }), code('SSH_ROUTE_CHANGED'));
+    hostKeyConfirmed: true }), { code: 'SSH_ROUTE_CHANGED', sshDiagnostic: { stage: 'route', reason: 'unknown' } });
   assert.deepEqual((await selected.manager.list({ id: 'profile-a' })).connections, []);
+  assert.equal(selected.handles.every(handle => handle.disposed), true);
+});
+
+test('identity and password preparation preserve probe errors and release their routes', async t => {
+  const f = await fixture(t);
+  const sshDiagnostic = { stage: 'ssh', reason: 'host-key-algorithm', offered: ['ssh-rsa'] };
+  const selected = selectedRoutes(f, { probeHost: async () => {
+    throw Object.assign(new Error('Synthetic probe failure'), { code: 'SSH_HOST_PROBE_FAILED', sshDiagnostic });
+  } });
+  const args = { id: 'profile-a', ...target, route: { kind: 'host' } };
+  await assert.rejects(selected.manager.prepareIdentity({ ...args, keyPath: f.keyPath }), { code: 'SSH_HOST_PROBE_FAILED', sshDiagnostic });
+  await assert.rejects(selected.manager.preparePassword(args), { code: 'SSH_HOST_PROBE_FAILED', sshDiagnostic });
+  const unavailable = selectedRoutes(f, { unavailable: () => true });
+  await assert.rejects(unavailable.manager.preparePassword({ ...args, route: { kind: 'environment', profileId: 'route-b' } }),
+    { code: 'SSH_ROUTE_UNAVAILABLE', sshDiagnostic: { stage: 'route', reason: 'proxy-unavailable' } });
+  assert.equal(selected.handles.length, 2);
   assert.equal(selected.handles.every(handle => handle.disposed), true);
 });
 
@@ -200,6 +216,46 @@ test('new sessions pin each alias to its saved route and invalidate without chan
   assert.equal(binding.describe().connections[0].available, true);
   assert.deepEqual(contexts.map(context => context.route), saved.map(record => record.route));
   await binding.dispose(); assert.equal(contexts.every(context => context.disposed), true);
+});
+
+test('host access follows committed SSH records and revokes synchronously with their lease', async t => {
+  const relays = directTransports(t), brokers = passwordBrokers(t);
+  const f = await fixture(t, { createPasswordBroker: brokers.create, createDirectTransport: relays.create });
+  const { manager } = selectedRoutes(f), controller = new AbortController();
+  const save = async (name, host, route) => manager.save({ id: 'profile-a', name, hostKeyConfirmed: true,
+    selectionToken: (await manager.preparePassword({ id: 'profile-a', ...target, host, route })).selectionToken, password: 'synthetic' });
+  const saved = await save('Saved host', '127.0.0.2', { kind: 'host' });
+  const reports = [];
+  const binding = await manager.createSession({ profileId: 'profile-a', sessionId: 'grant-session', proxyUrl,
+    signal: controller.signal, onHostNetworkGrantsChanged: hosts => reports.push(hosts) });
+  assert.deepEqual(reports, [['127.0.0.2']]);
+
+  const environment = await save('Environment alias', '127.0.0.3', { kind: 'environment', profileId: 'route-b' });
+  const duplicate = await save('Second alias for saved host', '127.0.0.2', { kind: 'host' });
+  const added = await save('Hot-added host', '127.0.0.4', { kind: 'host' });
+  assert.deepEqual(added.liveUpdate, update('applied', 1));
+  assert.deepEqual(reports, [['127.0.0.2'], ['127.0.0.2', '127.0.0.4']]);
+  const description = binding.describe();
+  for (const { alias, hostNetworkAccess } of description.connections) {
+    assert.equal(hostNetworkAccess, alias === environment.alias ? undefined : 'all-ports-via-proxy');
+  }
+  const cli = path.join(binding.binDirectory, 'envara-ssh');
+  assert.deepEqual(JSON.parse((await run(cli, ['list', '--json'])).stdout), description);
+
+  await assert.rejects(manager.remove({ id: 'profile-a', connectionId: added.id }), code('SSH_CONNECTION_IN_USE'));
+  manager.clearPassword(saved.id);
+  assert.equal(reports.length, 2, 'the second alias still authorizes this host');
+  manager.clearPassword(duplicate.id);
+  assert.deepEqual(reports.at(-1), ['127.0.0.4']);
+  assert.ok(binding.describe().connections.filter(connection => !connection.available).every(connection => !connection.hostNetworkAccess));
+  await manager.sessions.get('grant-session').extension;
+  const refreshed = JSON.parse((await run(cli, ['list', '--json'])).stdout);
+  assert.deepEqual(refreshed.connections.filter(connection => connection.hostNetworkAccess).map(connection => connection.alias), [added.alias]);
+  controller.abort();
+  assert.deepEqual(reports.at(-1), []);
+  await binding.dispose();
+  await manager.remove({ id: 'profile-a', connectionId: added.id });
+  assert.equal(binding.describe().status, 'closed');
 });
 
 test('unavailable saved routes remain in the immutable configured refusal set and never become ad-hoc targets', async t => {
@@ -1177,7 +1233,9 @@ test('native key authorization has no timer and discovery only conceals explicit
   const commands = [], launches = [], execute = f.manager.execute, spawn = f.manager.spawn;
   f.manager.execute = async (...args) => { commands.push({ command: args[0], args: args[1] }); return execute(...args); };
   f.manager.spawn = (...args) => { launches.push({ command: args[0], args: args[1] }); return spawn(...args); };
-  const session = await f.session();
+  const reports = [];
+  const session = await f.session({ onHostNetworkGrantsChanged: hosts => reports.push(hosts) });
+  assert.deepEqual(reports, [[host]]);
   const before = commands.length;
   assert.equal(session.describe().status, 'ready');
   assert.equal(session.describe().expiresAt, null);
@@ -1192,10 +1250,15 @@ test('native key authorization has no timer and discovery only conceals explicit
   assert.match(loaded.stdout, /^ssh-ed25519 /);
   assert.equal(commands.length, before, 'Discovery and elapsed time never reload identities');
   const lease = [...f.manager.sessions.values()][0];
-  lease.processError = true;
+  const stopped = once(lease.child, 'exit');
+  lease.child.kill('SIGTERM');
+  await stopped;
+  assert.deepEqual(reports, [[host], []]);
   assert.equal(session.describe().status, 'unavailable'); assert.deepEqual(session.describe().connections, []);
   assert.equal(session.describe().expiresAt, null);
-  lease.processError = false;
+  await lease.extension;
+  const refreshed = JSON.parse((await run(path.join(session.binDirectory, 'envara-ssh'), ['list', '--json'], { env })).stdout);
+  assert.equal(refreshed.connections[0].hostNetworkAccess, undefined);
   await session.dispose(); assert.equal(session.describe().status, 'closed');
 });
 

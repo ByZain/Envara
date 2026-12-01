@@ -140,6 +140,8 @@ export class BrowseForgeService {
     this.workspaceContexts = new Map();
     this.browserLaunchReceipts = new Map();
     this.proxyWires = new Map();
+    this.automaticProxyChecks = new Map();
+    this.savedProxyChecks = new Map();
     this.managedProxyRevisions = new Map();
     this.locationPreviews = new Map();
     this.networkRevision = 0; this.checkedProxyIds = new Set(); this.networkRecovery = null; this.networkRecoveryFailures = new Set();
@@ -174,8 +176,9 @@ export class BrowseForgeService {
     settled.then(() => { if (this.profileQueues.get(profileId) === settled) this.profileQueues.delete(profileId); });
     return result;
   }
-  async remote() {
-    const results = await Promise.all([this.request('GET', '/api/profiles'), this.request('GET', '/api/sessions'), this.request('GET', '/api/runtimes'), this.request('GET', '/api/groups')]);
+  async remote(signal) {
+    const options = signal && { signal };
+    const results = await Promise.all(['/api/profiles', '/api/sessions', '/api/runtimes', '/api/groups'].map(route => this.request('GET', route, undefined, options)));
     return { profiles: array(results[0]), sessions: array(results[1]), descriptors: array(results[2]), defaultEngine: results[2].default_runtime_id ?? null, groups: array(results[3]) };
   }
   directory(profile) {
@@ -211,7 +214,16 @@ export class BrowseForgeService {
   }
   proxies(workspace, remote) {
     const result = [...workspace.proxies];
-    const networkFor = (proxy) => usesManagedProxy(proxy) ? (this.proxyWires.has(proxy.id) ? this.networkProbe.peek(this.proxyWires.get(proxy.id)) : null) : this.networkProbe.peek(proxy);
+    const networkFor = (proxy) => this.proxyWires.has(proxy.id) ? this.networkProbe.peek(this.proxyWires.get(proxy.id)) :
+      usesManagedProxy(proxy) ? null : this.networkProbe.peek(proxy);
+    // Public runtime is null or { status, since: ISO timestamp, attempts: number }.
+    // Startup uses 'checking' with zero attempts. Core recovery retains
+    // 'recovering', 'recovered' and 'failed' with its own attempt count.
+    const runtimeFor = proxy => {
+      const pending = this.savedProxyChecks?.get(proxy.id);
+      if (pending?.runtime && pending.revision === this.networkRevision && !pending.signal?.aborted) return { ...pending.runtime };
+      return this.options?.proxyCore?.recoverySnapshot?.(proxy) ?? null;
+    };
     const isBoundProjection = (inline, boundId) => {
       const saved = boundId && workspace.proxies.find((proxy) => proxy.id === boundId);
       if (!saved || saved.protocol === 'anytls') return false;
@@ -221,7 +233,9 @@ export class BrowseForgeService {
     };
     for (const profile of remote.profiles) if (profile.proxy && !result.some((proxy) => sameProxy(proxy, profile.proxy)) && !isBoundProjection(profile.proxy, workspace.profiles.find((item) => item.id === profile.id)?.proxyId)) result.push({ id: `inline_${profile.id}`, name: `${profile.name} · 配置内代理`, ...proxyConfig(profile.proxy), source: 'profile', profileId: profile.id });
     for (const group of remote.groups) if (group.proxy && !result.some((proxy) => sameProxy(proxy, group.proxy)) && !isBoundProjection(group.proxy, workspace.groups?.find((item) => item.name === group.name)?.proxyId)) result.push({ id: `group_${Buffer.from(group.name).toString('hex').slice(0, 70)}`, name: `${group.name} · 分组代理`, ...proxyConfig(group.proxy), source: 'group', groupName: group.name });
-    return result.map((proxy) => ({ ...proxy, network: networkFor(proxy), compatibility: this.options?.proxyCore?.compatibilitySnapshot?.(proxy.id) ?? null }));
+    return result.map((proxy) => ({ ...proxy, network: networkFor(proxy),
+      compatibility: this.options?.proxyCore?.compatibilitySnapshot?.(proxy.id) ?? null,
+      runtime: runtimeFor(proxy) }));
   }
   groups(workspace, remoteGroups) {
     const groups = remoteGroups.map((group) => ({ ...group }));
@@ -247,10 +261,25 @@ export class BrowseForgeService {
   }
   effectiveProxy(profile, groups, workspace = { profiles: [], proxies: [] }, explicitProxyId) {
     const group = this.groups(workspace, groups).find((item) => item.name === profile.group);
+    return this.resolveEffectiveProxy(profile, group, workspace, explicitProxyId);
+  }
+  resolveEffectiveProxy(profile, group, workspace, explicitProxyId) {
     const own = this.profileProxy(profile, workspace, explicitProxyId);
     if (group?.proxy_mode === 'enforced' && group.proxy) return { proxy: group.proxy, source: 'group', mode: 'enforced' };
     if (own) return { proxy: own, source: 'profile', mode: group?.proxy_mode ?? 'default' };
     return { proxy: group?.proxy ?? null, source: group?.proxy ? 'group' : 'direct', mode: group?.proxy_mode ?? 'default' };
+  }
+  usedProxyIds(workspace, remote, proxies) {
+    const groups = new Map(this.groups(workspace, remote.groups).map(group => [group.name, group]));
+    const byId = new Map(proxies.map(proxy => [proxy.id, proxy]));
+    const ids = new Set();
+    for (const profile of remote.profiles) {
+      const { proxy } = this.resolveEffectiveProxy(profile, groups.get(profile.group), workspace);
+      if (!proxy) continue;
+      const selected = byId.get(proxy.id) ?? proxies.find(item => sameProxy(item, proxy));
+      if (selected) ids.add(selected.id);
+    }
+    return ids;
   }
   async snapshot() {
     await this.ready;
@@ -670,16 +699,16 @@ export class BrowseForgeService {
     await this.store.transaction((next) => { next.proxies = next.proxies.filter((item) => item.id !== proxyId); event(next, 'proxy', `删除网络出口「${proxy.name}」`); });
     await this.releaseProxy(proxy);
   }
-  async prepareProxy(proxy, { requireManagedRoute = false, signal } = {}) {
+  async prepareProxy(proxy, { requireManagedRoute = false, signal, recovery, skipAutomaticRecovery = false, recoverable = true } = {}) {
     if (!proxy && requireManagedRoute) throw error('托管网络出口绑定缺失，请先选择代理节点。', 'MANAGED_PROXY_BINDING_MISSING');
     if (!proxy) return { wire: null, managed: false };
     assertHttpProxyUsername(proxy.protocol ?? proxy.type, proxy.username);
     if (!usesManagedProxy(proxy) && !requireManagedRoute) return { wire: { ...proxyConfig(proxy), region: browseForgeRegionFor(proxy) ?? '' }, managed: false };
     if (!this.options.proxyCore?.ensure) throw error('内置代理网络内核尚未就绪。', 'PROXY_CORE_UNAVAILABLE');
     let candidate;
-    try { candidate = await this.options.proxyCore.ensure({ ...proxyConfig(proxy), id: identifier(proxy.id) }, { signal }); }
+    try { candidate = await this.options.proxyCore.ensure({ ...proxyConfig(proxy), id: identifier(proxy.id) }, { signal, recovery, skipAutomaticRecovery, recoverable }); }
     catch (value) {
-      if (signal?.aborted) throw value;
+      if (signal?.aborted || value?.code === 'PROXY_CORE_RECOVERY_PENDING' || recovery && value?.code === 'PROXY_CORE_CANCELLED') throw value;
       this.invalidateManagedProxy(proxy.id);
       let message = String(value?.message ?? '未知错误');
       for (const secret of [proxy.password, proxy.username]) if (secret) message = message.split(secret).join('[redacted]');
@@ -689,6 +718,7 @@ export class BrowseForgeService {
     if (wire.protocol !== 'http' || wire.host !== '127.0.0.1' || !wire.username || !wire.password) throw error('内置代理网络入口无效，已阻止直接连接。', 'INVALID_PROXY_CORE');
     wire.region = browseForgeRegionFor(proxy) ?? '';
     if (this.closed) { await this.options.proxyCore.release?.(proxy.id); throw error('应用正在退出。', 'APP_CLOSING'); }
+    if (signal?.aborted) throw error('网络已改变，请重新识别实际出口。', 'NETWORK_CHANGED');
     this.proxyWires.set(proxy.id, wire);
     return { wire, managed: true };
   }
@@ -708,13 +738,52 @@ export class BrowseForgeService {
   }
   async releaseProxy(proxy) {
     this.checkedProxyIds.delete(proxy.id); this.networkRecoveryFailures.delete(proxy.id);
+    this.savedProxyChecks.delete(proxy.id);
     if (proxy.protocol !== 'anytls') this.networkProbe.invalidate(proxy);
     const wire = this.proxyWires.get(proxy.id);
     if (wire) this.networkProbe.invalidate(wire);
     this.proxyWires.delete(proxy.id);
     await this.options.proxyCore?.release?.(proxy.id);
   }
-  async checkProxy({ id: proxyId, proxy: draft } = {}, afterProbe, { signal } = {}) {
+  recheckRecoveredProxy(id, recovery, signal) {
+    const operation = this.checkProxy({ id }, undefined, { recovery, signal }).then(result => {
+      this.networkRecoveryFailures.delete(id);
+      return result;
+    });
+    const pending = { operation, signal };
+    this.automaticProxyChecks.set(id, pending);
+    operation.finally(() => {
+      if (this.automaticProxyChecks.get(id) === pending) this.automaticProxyChecks.delete(id);
+    }).catch(() => {});
+    return operation;
+  }
+  async checkProxy(args = {}, afterProbe, options = {}) {
+    const { id, proxy: draft } = args;
+    const { signal, startup } = options;
+    if (draft != null || afterProbe || (signal && !startup)) return this.measureProxy(args, afterProbe, options);
+    const automatic = this.automaticProxyChecks.get(id);
+    if (!startup && automatic && !automatic.signal.aborted) return automatic.operation;
+    const existing = this.savedProxyChecks.get(id);
+    const revision = this.networkRevision;
+    if (existing?.revision === revision && !existing.signal?.aborted) {
+      const result = await existing.operation;
+      // Startup can skip a route that a manual request is still allowed to check.
+      if (!startup && existing.runtime && result === null) return this.checkProxy(args, afterProbe, options);
+      return result;
+    }
+    const pending = { revision, signal, runtime: startup ? { status: 'checking', since: now(), attempts: 0 } : null };
+    pending.operation = this.measureProxy(args, afterProbe, options).catch(value => {
+      if (startup && value?.code === 'PROXY_CORE_RECOVERY_PENDING') return null;
+      throw value;
+    }).finally(() => {
+      if (this.savedProxyChecks.get(id) === pending) this.savedProxyChecks.delete(id);
+      if (startup) this.changed();
+    });
+    this.savedProxyChecks.set(id, pending);
+    if (startup) this.changed();
+    return pending.operation;
+  }
+  async measureProxy({ id: proxyId, proxy: draft }, afterProbe, { signal, recovery, skipAutomaticRecovery = false, startup = false }) {
     const networkRevision = this.networkRevision;
     const assertCurrent = () => {
       this.assertNetworkRevision(networkRevision);
@@ -725,27 +794,45 @@ export class BrowseForgeService {
       if (this.closed) throw error('应用正在退出。', 'APP_CLOSING');
       let proxy;
       if (draft != null) { if (proxyId != null) throw error('请选择已保存代理或草稿，不能同时提供。'); proxy = { ...proxyConfig(draft), id: `draft_${randomUUID()}` }; }
-      else { const [workspace, remote] = await Promise.all([this.store.read(), this.remote()]); proxy = this.proxies(workspace, remote).find((item) => item.id === proxyId); if (!proxy) throw error('网络出口不存在。', 'PROXY_NOT_FOUND'); }
+      else {
+        const [workspace, remote] = await Promise.all([this.store.read(), this.remote(startup ? signal : undefined)]);
+        assertCurrent();
+        const proxies = this.proxies(workspace, remote);
+        proxy = proxies.find(item => item.id === proxyId);
+        if (!proxy) throw error('网络出口不存在。', 'PROXY_NOT_FOUND');
+        if (startup && (!this.usedProxyIds(workspace, remote, proxies).has(proxyId) || proxy.network && !proxy.network.stale)) return null;
+      }
       const revision = this.managedProxyRevisions.get(proxy.id) ?? 0;
       assertCurrent();
+      const recoveryPending = this.options.proxyCore?.recoveryPending?.(proxy.id);
+      if (skipAutomaticRecovery && recoveryPending) throw error('代理内核正在自动恢复。', 'PROXY_CORE_RECOVERY_PENDING');
       // Remember a valid saved selection even if its first route preparation
       // fails offline, so the next network event can retry that same node.
       if (draft == null) this.checkedProxyIds.add(proxy.id);
-      try { return { proxy, revision, ...(await this.prepareProxy(proxy, { signal })) }; }
-      catch (value) { if (draft != null && usesManagedProxy(proxy)) await this.releaseProxy(proxy); throw value; }
+      const requireManagedRoute = !!recovery || recoveryPending || this.proxyWires.has(proxy.id);
+      try { return { proxy, revision, ...(await this.prepareProxy(proxy, { signal, recovery, skipAutomaticRecovery, recoverable: draft == null, requireManagedRoute })) }; }
+      catch (value) {
+        if (draft != null && usesManagedProxy(proxy)) await this.releaseProxy(proxy);
+        if (startup) assertCurrent();
+        throw value;
+      }
     };
-    const { proxy, wire, revision, managed } = draft == null ? await this.serialize(prepare) : await prepare();
-    try {
-      assertCurrent();
-      const result = await this.networkProbe.probe(wire, { force: true });
+    const prepared = draft == null ? await this.serialize(prepare) : await prepare();
+    if (!prepared) return null;
+    const { proxy, wire, revision, managed } = prepared;
+    const assertRoute = () => {
       assertCurrent();
       if (managed && revision !== (this.managedProxyRevisions.get(proxy.id) ?? 0)) throw error('代理网络内核在检测期间中断，请重试。', 'PROXY_CORE_STOPPED');
+    };
+    try {
+      assertRoute();
+      const result = await this.networkProbe.probe(wire, { force: true, signal: recovery || startup ? signal : undefined });
+      assertRoute();
       // Main-only callback keeps optional map context on the exact verified
       // wire until the owned draft is released. IPC cannot supply this callback.
       if (afterProbe) await afterProbe(result, wire);
-      assertCurrent();
-      if (managed && revision !== (this.managedProxyRevisions.get(proxy.id) ?? 0)) throw error('代理网络内核在检测期间中断，请重试。', 'PROXY_CORE_STOPPED');
-      if (draft == null) this.changed();
+      assertRoute();
+      if (draft == null && !startup) this.changed();
       return result;
     } finally { if (draft != null && managed) await this.releaseProxy(proxy); }
   }
@@ -753,10 +840,39 @@ export class BrowseForgeService {
     if (this.closed) throw error('应用正在退出。', 'APP_CLOSING');
     if (revision !== this.networkRevision) throw error('网络已改变，请重新识别实际出口。', 'NETWORK_CHANGED');
   }
+  /** One desktop launch pass over the current profiles' effective routes. */
+  async checkStartupEgress({ signal } = {}) {
+    const revision = this.networkRevision;
+    const controller = new AbortController();
+    this.startupEgressAbort = controller;
+    const checkSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+    const current = () => !checkSignal.aborted && !this.closed && revision === this.networkRevision;
+    try {
+      if (!current()) return;
+      const [workspace, remote] = await Promise.all([this.store.read(), this.remote(checkSignal)]);
+      if (!current()) return;
+      const proxies = this.proxies(workspace, remote);
+      const ids = this.usedProxyIds(workspace, remote, proxies);
+      const selected = proxies.filter(proxy => ids.has(proxy.id) && (!proxy.network || proxy.network.stale));
+      let cursor = 0;
+      await Promise.all(Array.from({ length: Math.min(3, selected.length) }, async () => {
+        while (current() && cursor < selected.length) {
+          const { id } = selected[cursor++];
+          try { await this.checkProxy({ id }, undefined, { startup: true, signal: checkSignal, skipAutomaticRecovery: true }); }
+          catch { /* Each route completes independently. The manual check remains available. */ }
+        }
+      }));
+    } finally { if (this.startupEgressAbort === controller) this.startupEgressAbort = null; }
+  }
   /** Native lifecycle hook, never renderer-selected routes or replacement settings. */
-  recoverNetwork({ retry = false, signal } = {}) {
+  recoverNetwork({ retry = false, signal, networkTransition = 0 } = {}) {
     if (this.networkRecovery && retry) return this.networkRecovery;
+    // Preserve exclusions across the asynchronous inventory read. A core
+    // recovered during that read already has a dedicated egress check.
+    const supervised = proxyId => this.options.proxyCore?.recoveryPending?.(proxyId);
+    const excluded = new Set([...this.checkedProxyIds, ...this.proxyWires.keys()].filter(supervised));
     if (!retry) {
+      this.startupEgressAbort?.abort();
       this.networkRecoveryAbort?.abort();
       this.networkRevision++;
       this.networkProbe.invalidateNetwork?.();
@@ -775,10 +891,11 @@ export class BrowseForgeService {
     const operation = (async () => {
       await this.ready;
       this.assertNetworkRevision(revision);
-      const core = await this.options.proxyCore?.recoverNetwork?.({ retry, signal: controller.signal });
+      const core = await this.options.proxyCore?.recoverNetwork?.({ retry, signal: controller.signal, networkTransition });
       this.assertNetworkRevision(revision);
       const [workspace, remote] = await Promise.all([this.store.read(), this.remote()]);
-      const selected = this.proxies(workspace, remote).filter(proxy => retry ? this.networkRecoveryFailures.has(proxy.id) : this.checkedProxyIds.has(proxy.id) || this.proxyWires.has(proxy.id));
+      const selected = this.proxies(workspace, remote).filter(proxy => !excluded.has(proxy.id) && !supervised(proxy.id) &&
+        (retry ? this.networkRecoveryFailures.has(proxy.id) : this.checkedProxyIds.has(proxy.id) || this.proxyWires.has(proxy.id)));
       let ok = core?.ok !== false;
       // Keep background verification bounded when many nodes are saved. Only
       // previously used or measured nodes are contacted, through their own route.
@@ -788,8 +905,12 @@ export class BrowseForgeService {
           const proxy = selected[cursor++];
           this.assertNetworkRevision(revision);
           let network;
-          try { network = await this.checkProxy({ id: proxy.id }, undefined, { signal: controller.signal }); }
-          catch { this.assertNetworkRevision(revision); this.networkRecoveryFailures.add(proxy.id); ok = false; continue; }
+          try { network = await this.checkProxy({ id: proxy.id }, undefined, { signal: controller.signal, skipAutomaticRecovery: true }); }
+          catch (failure) {
+            this.assertNetworkRevision(revision);
+            if (failure.code === 'PROXY_CORE_RECOVERY_PENDING') continue;
+            this.networkRecoveryFailures.add(proxy.id); ok = false; continue;
+          }
           this.assertNetworkRevision(revision);
           if (!network.ok) { this.networkRecoveryFailures.add(proxy.id); ok = false; }
           else this.networkRecoveryFailures.delete(proxy.id);
@@ -845,7 +966,7 @@ export class BrowseForgeService {
     const draft = { ...config, id: `draft_${randomUUID()}` };
     const revision = this.managedProxyRevisions.get(draft.id) ?? 0;
     try {
-      const { wire, managed } = await this.prepareProxy(draft);
+      const { wire, managed } = await this.prepareProxy(draft, { recoverable: false });
       const result = await this.addressGeocoder.search({ query, language, proxy: wire, routeKey: rawProxyFingerprint(config), bias: preview.network.geolocation });
       if (managed && revision !== (this.managedProxyRevisions.get(draft.id) ?? 0)) throw error('代理网络内核在地址查询期间中断，请重试。', 'PROXY_CORE_STOPPED');
       return result;
@@ -1083,7 +1204,7 @@ export class BrowseForgeService {
     return { migratedCount: created.length, backupDir, createdIds: created.map((item) => item.profile.id) };
   }
   async shutdown({ strict = false } = {}) {
-    await this.ready; this.closed = true; this.networkRecoveryAbort?.abort(); this.locationPreviews.clear();
+    await this.ready; this.closed = true; this.startupEgressAbort?.abort(); this.networkRecoveryAbort?.abort(); this.locationPreviews.clear();
     this.networkProbe.close?.(); this.addressGeocoder.close?.(); await this.options.cancelInstall?.();
     await Promise.allSettled([this.queue, ...(this.networkRecovery ? [this.networkRecovery] : []), ...this.profileQueues.values(), ...(this.pendingInstall ? [this.pendingInstall] : [])]);
     const closeBackend = () => this.options.shutdown ? this.options.shutdown() : this.request('POST', '/api/shutdown');

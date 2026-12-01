@@ -21,6 +21,9 @@ const compatibilityErrorCodes = new Set(['AUTH_REQUIRED', 'DENIED', 'RATE_LIMITE
 const execute = promisify(execFile);
 const fail = (code, message) => Object.assign(new Error(message), { code });
 const cancelled = () => fail('PROXY_CORE_CANCELLED', '代理内核启动已取消。');
+const recoveryPollsRequired = 2;
+const recoveryDelay = attempt => Math.min(60000, 2000 * 2 ** Math.min(attempt, 5));
+const settingsDigest = settings => createHash('sha256').update(JSON.stringify(settings)).digest('hex');
 const safeField = (value, max, optional = false) => typeof value === 'string' && value.length <= max &&
   (optional || value.length > 0) && !/[\x00-\x1f\x7f]/.test(value);
 
@@ -41,9 +44,9 @@ export async function detectMacPhysicalInterface({ command = execute, interfaces
     throw fail('PROXY_CORE_INTERFACE_UNAVAILABLE', '未找到可用的默认物理网络接口，请连接网络后重试。');
   }
 }
-export function bootstrapLocalAddress(interfaceName, interfaces = networkInterfaces()) {
+export function bootstrapLocalAddress(interfaceName, interfaces = networkInterfaces(), { required = true } = {}) {
   const address = interfaces[interfaceName]?.find(item => !item.internal && ['IPv4', 4].includes(item.family) && net.isIP(item.address) === 4)?.address;
-  if (!physicalInterfacePattern.test(interfaceName ?? '') || !address) throw fail('PROXY_CORE_INTERFACE_UNAVAILABLE', '节点解析需要默认物理接口的 IPv4 地址。');
+  if (!physicalInterfacePattern.test(interfaceName ?? '') || required && !address) throw fail('PROXY_CORE_INTERFACE_UNAVAILABLE', '节点解析需要默认物理接口的 IPv4 地址。');
   // This binds the owned HTTPS socket's source address; it does not change routes
   // or claim that an arbitrary system VPN cannot capture that socket.
   return address;
@@ -214,7 +217,8 @@ export class ProxyCoreManager {
     probeListener = probeCoreListener, onChange = () => {}, startupTimeoutMs = 8000,
     retryDelayMs = 75, portAttempts = 3, stopTimeoutMs = 1500, platform = process.platform,
     detectInterface = detectMacPhysicalInterface, resolveBootstrapHost = resolveProxyBootstrapHost,
-    bootstrapAddress = bootstrapLocalAddress, createCompatibilityBridge = createProxyCompatibilityBridge } = {}) {
+    bootstrapAddress = bootstrapLocalAddress, createCompatibilityBridge = createProxyCompatibilityBridge,
+    recheckRecoveredProxy, nowMs = () => performance.now() } = {}) {
     if (!path.isAbsolute(dataDir ?? '') || !path.isAbsolute(resourcesDir ?? '')) throw fail('INVALID_PROXY_CORE_PATH', '代理内核目录无效。');
     this.baseDir = path.join(dataDir, 'proxy-core'); this.resourcesDir = resourcesDir;
     this.resolveBinary = resolveBinary ?? (() => this._bundledBinary());
@@ -225,7 +229,9 @@ export class ProxyCoreManager {
     this.resolveBootstrapHost = resolveBootstrapHost; this.bootstrapAddress = bootstrapAddress;
     this.createCompatibilityBridge = createCompatibilityBridge;
     this.routes = new Map(); this.queues = new Map(); this.generations = new Map(); this.closed = false;
-    this.networkRecoveryFailures = new Set();
+    this.networkRecoveryFailures = new Set(); this.networkTransition = 0; this.networkRecovery = null;
+    this.recheckRecoveredProxy = recheckRecoveredProxy; this.nowMs = nowMs;
+    this.recoveries = new Map(); this.onlinePolls = 0; this.automaticRecovery = null; this.recoveryPaused = false;
     this.binary = null; this.binaryPromise = null; this.resourceError = null;
   }
   async _bundledBinary() {
@@ -287,64 +293,162 @@ export class ProxyCoreManager {
     if (this.closed || route.controller.signal.aborted) throw cancelled();
     if (route.compatibilityFailed) throw fail('PROXY_CORE_START_FAILED', '代理兼容入口不可用，未切换线路。');
   }
+  _forgetRecovery(key) {
+    const recovery = this.recoveries.get(key);
+    this.recoveries.delete(key);
+    recovery?.controller.abort();
+  }
+  _trackRecovery(route) {
+    if (!this.recheckRecoveredProxy || this.closed || this.recoveryPaused || !route.recoverable || !route.recoveryWire) return;
+    if ((this.generations.get(route.key) ?? 0) !== route.generation) return;
+    if (this.recoveryPending(route.key)) return;
+    this.recoveries.set(route.key, { digest: route.digest, since: new Date().toISOString(), attempts: 0,
+      status: 'recovering', retryAt: this.nowMs() + recoveryDelay(0), controller: new AbortController() });
+  }
+  recoveryPending(key) { return this.recoveries.get(key)?.retryAt != null; }
+  recoverySnapshot(proxy) {
+    const recovery = this.recoveries.get(proxy.id);
+    if (!recovery) return null;
+    try { if (recovery.digest !== settingsDigest(managedProxySettings(proxy))) return null; }
+    catch { return null; }
+    const { status, since, attempts } = recovery;
+    return { status, since, attempts };
+  }
+  setRecoveryPaused(paused) {
+    this.recoveryPaused = paused; this.onlinePolls = 0;
+    if (paused && this.automaticRecovery) this._forgetRecovery(this.automaticRecovery.key);
+    if (!paused) for (const route of this.routes.values()) if (route.status === 'failed') this._trackRecovery(route);
+  }
+  pollRecovery(online, changed = false) {
+    if (!this.recheckRecoveredProxy || this.closed || this.recoveryPaused) return;
+    if (changed || !online) this.onlinePolls = 0;
+    if (!online) return;
+    this.onlinePolls = Math.min(recoveryPollsRequired, this.onlinePolls + 1);
+    if (this.automaticRecovery || this.onlinePolls < recoveryPollsRequired) return;
+    const now = this.nowMs();
+    const candidate = [...this.recoveries].find(([, recovery]) => recovery.retryAt != null && recovery.retryAt <= now);
+    if (!candidate) return;
+    const [key, recovery] = candidate;
+    this.automaticRecovery = { key };
+    recovery.status = 'recovering'; recovery.attempts++;
+    this._changed();
+    void this._recoverAutomatically(key, recovery);
+  }
+  async _recoverAutomatically(key, recovery) {
+    let result, failure;
+    try { result = await this.recheckRecoveredProxy(key, recovery, recovery.controller.signal); }
+    catch (error) { failure = error; }
+    this.automaticRecovery = null;
+    if (this.recoveries.get(key) !== recovery) return;
+    if (['PROXY_NOT_FOUND', 'PROXY_CORE_CANCELLED'].includes(failure?.code)) this._forgetRecovery(key);
+    else {
+      const route = this.routes.get(key);
+      if (route?.status === 'running') this.networkRecoveryFailures.delete(key);
+      const retry = route?.status === 'failed' && route.recoveryWire ||
+        route?.status === 'running' && route === recovery.restarted && failure?.code === 'NETWORK_CHANGED';
+      recovery.retryAt = retry ? this.nowMs() + recoveryDelay(recovery.attempts) : null;
+      recovery.status = result?.ok && !retry ? 'recovered' : 'failed';
+      if (!retry) recovery.restarted = null;
+    }
+    this._changed();
+  }
   _compatibilityFailure(route, token) {
     if (this.routes.get(route.key) !== route || route.compatibilityToken !== token || ['stopping', 'stopped', 'failed'].includes(route.status)) return;
     route.compatibilityFailed = true;
     if (route.status !== 'running') return;
     route.recoveryWire = route.wire ? { ...route.wire } : null;
     route.wire = null; route.status = 'failed';
+    this._trackRecovery(route);
     this._changed({ id: route.key, status: 'failed', error: 'PROXY_CORE_EXITED' });
     route.cleanupPromise = (async () => { try { await this._stopChild(route); } finally { await this._discard(route); } })();
     route.cleanupPromise.catch(() => {});
   }
-  async ensure(proxy, { signal, refreshNetwork = false } = {}) {
+  async ensure(proxy, { signal, networkRoute, recovery, skipAutomaticRecovery = false, recoverable = proxy?.id != null } = {}) {
     const settings = managedProxySettings(proxy); const key = this._key(proxy, settings);
-    const digest = createHash('sha256').update(JSON.stringify(settings)).digest('hex');
+    const digest = settingsDigest(settings);
     const generation = this.generations.get(key) ?? 0;
-    if (this.closed || signal?.aborted) throw cancelled();
+    const ownsGeneration = () => !this.closed && (this.generations.get(key) ?? 0) === generation;
+    const assertCurrent = () => {
+      if (!ownsGeneration() || signal?.aborted) throw cancelled();
+      if (skipAutomaticRecovery && this.recoveryPending(key)) throw fail('PROXY_CORE_RECOVERY_PENDING', '代理内核正在自动恢复。');
+    };
+    assertCurrent();
     return this._queue(key, async () => {
-      if (this.closed || signal?.aborted || (this.generations.get(key) ?? 0) !== generation) throw cancelled();
+      assertCurrent();
+      const expected = this.routes.get(key);
+      if (networkRoute && expected !== networkRoute) return;
+      // Automatic work may only reuse the failed listener or verify the
+      // specific core it just restarted after an interrupted measurement.
+      if (recovery && (this.recoveries.get(key) !== recovery || expected?.digest !== digest ||
+          !(expected.status === 'failed' && expected.recoveryWire || expected.status === 'running' && expected === recovery.restarted))) throw cancelled();
+      if (expected && expected.digest !== digest) this._forgetRecovery(key);
+      const hostIp = net.isIP(settings.host);
+      const usesCompatibilityBridge = settings.protocol === 'http' || settings.protocol === 'https';
       let interfaceName = null;
+      let sourceAddress, interfaceError;
       if (this.platform === 'darwin' && !isLoopbackHost(settings.host)) {
-        try { interfaceName = await this.detectInterface(); } catch { throw fail('PROXY_CORE_INTERFACE_UNAVAILABLE', '未找到可用的默认物理网络接口，请连接网络后重试。'); }
-        if (!physicalInterfacePattern.test(interfaceName ?? '')) throw fail('PROXY_CORE_INTERFACE_UNAVAILABLE', '未找到可用的默认物理网络接口，请连接网络后重试。');
+        try { interfaceName = await this.detectInterface(); } catch { /* A default physical route can disappear during recovery. */ }
+        if (!physicalInterfacePattern.test(interfaceName ?? '')) {
+          interfaceName = null;
+          interfaceError = fail('PROXY_CORE_INTERFACE_UNAVAILABLE', '未找到可用的默认物理网络接口，请连接网络后重试。');
+        } else {
+          const required = !hostIp || (usesCompatibilityBridge && hostIp !== 6);
+          try { sourceAddress = this.bootstrapAddress(interfaceName, undefined, { required }); }
+          catch (error) { interfaceError = error; }
+        }
       }
-      if (this.closed || signal?.aborted || (this.generations.get(key) ?? 0) !== generation) throw cancelled();
+      assertCurrent();
       const existing = this.routes.get(key);
-      // Wi-Fi can retain en0 while DHCP replaces its source address. The HTTP
-      // bridge pins that address, so checking only the interface kept every new
-      // connection bound to the previous network until the application quit.
-      let localAddress;
-      if (interfaceName && ['http', 'https'].includes(settings.protocol) && net.isIP(settings.host) !== 6) localAddress = this.bootstrapAddress(interfaceName);
-      if (existing?.status === 'running' && existing.digest === digest && existing.interfaceName === interfaceName && !existing.exited) {
-        if ((refreshNetwork || existing.localAddress !== localAddress) && existing.compatibilityBridge) {
+      const networkTransition = this.networkTransition;
+      const running = existing?.status === 'running' && existing.digest === digest && !existing.exited;
+      // Even when the interface name stays the same, a new source address or
+      // an offline/resume transition can leave the core's outbound sessions stale.
+      const restart = running && (networkRoute && existing.networkTransition < networkTransition ||
+        interfaceName && (existing.interfaceName !== interfaceName || existing.sourceAddress !== sourceAddress));
+      if (interfaceError && !restart) throw interfaceError;
+      const localAddress = hostIp === 6 ? undefined : sourceAddress;
+      if (running && !restart) {
+        if (networkRoute && existing.compatibilityBridge) {
           let resolvedServer;
-          if (interfaceName && !net.isIP(settings.host)) {
+          if (interfaceName && !hostIp) {
             try { resolvedServer = await this.resolveBootstrapHost(settings.host, { localAddress, signal: signal ? AbortSignal.any([signal, existing.controller.signal]) : existing.controller.signal }); }
             catch { throw fail('PROXY_CORE_BOOTSTRAP_UNAVAILABLE', '无法安全解析节点入口；未切换为系统 DNS 或直接连接。'); }
             if (net.isIP(resolvedServer) !== 4 || !isPublicIP(resolvedServer)) throw fail('PROXY_CORE_BOOTSTRAP_UNAVAILABLE', '节点解析未返回有效的公开 IPv4 地址。');
           }
           this._assertLive(existing);
-          if (this.closed || signal?.aborted || (this.generations.get(key) ?? 0) !== generation) throw cancelled();
+          assertCurrent();
           existing.compatibilityBridge.updateNetworkContext({ ...(localAddress ? { localAddress } : {}), ...(resolvedServer ? { upstreamAddress: resolvedServer } : {}) });
-          existing.localAddress = localAddress;
         }
         return { ...existing.wire };
       }
       const recoveryWire = existing?.digest === digest ? (existing.recoveryWire ? { ...existing.recoveryWire } :
         existing.status === 'running' && existing.wire ? { ...existing.wire } : null) : null;
-      if (existing) await this._stop(existing);
-      const route = { key, digest, routeIdentity: randomUUID(), coreGeneration: null, controller: new AbortController(), status: 'starting', child: null, directory: null, exited: false,
-        recoveryWire, interfaceName, nodeType: settings.protocol, settings, localAddress };
+      // A newer network observation may cancel a restart after the previous
+      // core has stopped. Keep its listener reservation for the next attempt.
+      const preserveOnAbort = recoveryWire && (networkRoute || this.recheckRecoveredProxy && recoverable);
+      if (existing) {
+        try { await this._stop(existing); }
+        catch (error) {
+          if (recoveryWire && ownsGeneration()) {
+            existing.recoveryWire = recoveryWire; existing.status = 'failed';
+            this._trackRecovery(existing);
+            this._changed({ id: key, status: 'failed', error: 'PROXY_CORE_RECOVERY_FAILED' });
+          }
+          throw error;
+        }
+      }
+      if (!ownsGeneration() || signal?.aborted && !preserveOnAbort) throw cancelled();
+      const route = { key, digest, generation, routeIdentity: randomUUID(), coreGeneration: null, controller: new AbortController(), status: 'starting', child: null, directory: null, exited: false,
+        recoveryWire, interfaceName, sourceAddress, networkTransition, nodeType: settings.protocol, settings, recoverable };
       this.routes.set(key, route);
       const onAbort = () => route.controller.abort();
       signal?.addEventListener('abort', onAbort, { once: true });
       if (signal?.aborted) onAbort();
       try {
+        if (interfaceError) throw interfaceError;
         await this.initialize(); this._assertLive(route);
         let resolvedServer;
-        if (this.platform === 'darwin' && !isLoopbackHost(settings.host) && !net.isIP(settings.host)) {
-          localAddress = this.bootstrapAddress(interfaceName);
+        if (interfaceName && !hostIp) {
           try { resolvedServer = await this.resolveBootstrapHost(settings.host, { localAddress, signal: route.controller.signal }); }
           catch { this._assertLive(route); throw fail('PROXY_CORE_BOOTSTRAP_UNAVAILABLE', '无法安全解析节点入口；未切换为系统 DNS 或直接连接。'); }
           if (net.isIP(resolvedServer) !== 4 || !isPublicIP(resolvedServer)) throw fail('PROXY_CORE_BOOTSTRAP_UNAVAILABLE', '节点解析未返回有效的公开 IPv4 地址。');
@@ -358,11 +462,7 @@ export class ProxyCoreManager {
           // time for a fresh port without depending on their diagnostic output.
           const attemptDeadline = Math.min(deadline, Date.now() + Math.max(1, (deadline - Date.now()) / (attempts - attempt)));
           if (recoveryWire) { await this.verifyRecoveryPort(recoveryWire.port); this._assertLive(route); }
-          if (['http', 'https'].includes(settings.protocol)) {
-            // The original physical source address is retained for remote Mac
-            // nodes. This is a socket source binding, not a host route change or
-            // a claim that an arbitrary system VPN cannot capture the socket.
-            if (interfaceName && !localAddress && net.isIP(settings.host) !== 6) localAddress = this.bootstrapAddress(interfaceName);
+          if (usesCompatibilityBridge) {
             const token = {};
             route.compatibilityToken = token;
             route.compatibilityBridge = await this.createCompatibilityBridge(settings, {
@@ -382,7 +482,6 @@ export class ProxyCoreManager {
                 route.compatibilityPublishTimer.unref();
               },
             });
-            route.localAddress = localAddress;
             this._assertLive(route);
           }
           route.directory = await this._privateDirectory(); this._assertLive(route);
@@ -407,7 +506,8 @@ export class ProxyCoreManager {
               if (route.status === 'running') {
                 route.recoveryWire = { ...route.wire };
                 route.wire = null;
-                route.status = 'failed'; this._changed({ id: key, status: 'failed', error: 'PROXY_CORE_EXITED' });
+                route.status = 'failed'; this._trackRecovery(route);
+                this._changed({ id: key, status: 'failed', error: 'PROXY_CORE_EXITED' });
                 route.cleanupPromise = this._discard(route);
                 route.cleanupPromise.catch(() => {});
               }
@@ -425,6 +525,8 @@ export class ProxyCoreManager {
               this._assertLive(route);
               if (route.exited) break;
               route.status = 'running'; route.recoveryWire = null;
+              if (recovery) recovery.restarted = route;
+              else if (this.recoveryPending(key)) this._forgetRecovery(key);
               this._changed({ id: key, status: 'running' }); return { ...route.wire };
             } catch { this._assertLive(route); }
             await delay(this.retryDelayMs, undefined, { signal: route.controller.signal }).catch(() => this._assertLive(route));
@@ -438,10 +540,14 @@ export class ProxyCoreManager {
         }
         throw fail('PROXY_CORE_START_FAILED', '内置代理内核未能启动。');
       } catch (error) {
-        if (recoveryWire && error.code !== 'PROXY_CORE_CANCELLED' && !this.closed && !route.controller.signal.aborted) {
+        const interrupted = error.code === 'PROXY_CORE_CANCELLED' || route.controller.signal.aborted;
+        if (recoveryWire && ownsGeneration() && (!interrupted || preserveOnAbort)) {
           await this._stopChild(route); await this._discard(route);
+          if (!ownsGeneration()) throw cancelled();
           route.recoveryWire = { ...recoveryWire }; route.status = 'failed';
+          this._trackRecovery(route);
           this._changed({ id: key, status: 'failed', error: 'PROXY_CORE_RECOVERY_FAILED' });
+          if (interrupted) throw cancelled();
           throw fail('PROXY_CORE_RECOVERY_FAILED', '原代理入口暂时无法恢复，请关闭相关浏览器和终端会话后重试。');
         }
         await this._stop(route);
@@ -452,15 +558,38 @@ export class ProxyCoreManager {
     });
   }
   /** Refresh only routes already owned by this process; no configuration writes. */
-  async recoverNetwork({ retry = false, signal } = {}) {
-    const routes = [...this.routes.values()].filter(route => ['running', 'failed'].includes(route.status) && (!retry || this.networkRecoveryFailures.has(route.key)));
+  async recoverNetwork({ retry = false, signal, networkTransition = 0 } = {}) {
+    this.networkTransition = Math.max(this.networkTransition, networkTransition);
+    // A superseding observation needs to see interrupted restarts after their
+    // cleanup, when their old listener reservation is available for recovery.
+    const previous = this.networkRecovery;
+    const operation = (async () => {
+      await previous?.catch(() => {});
+      return this._recoverNetworkRoutes(retry, signal);
+    })();
+    this.networkRecovery = operation;
+    try { return await operation; }
+    finally { if (this.networkRecovery === operation) this.networkRecovery = null; }
+  }
+  async _recoverNetworkRoutes(retry, signal) {
+    if (this.closed || signal?.aborted) return { ok: false };
+    const routes = [...this.routes.values()].filter(route => ['running', 'failed'].includes(route.status) &&
+      (!retry || this.networkRecoveryFailures.has(route.key) || route.status === 'running' && route.networkTransition < this.networkTransition));
     if (!retry) this.networkRecoveryFailures.clear();
     let ok = true;
     for (const route of routes) {
       if (this.closed || signal?.aborted) return { ok: false };
-      if (this.routes.get(route.key) !== route || !route.settings) continue;
-      try { await this.ensure({ ...route.settings, id: route.key }, { refreshNetwork: true, signal }); if (!signal?.aborted) this.networkRecoveryFailures.delete(route.key); }
-      catch { if (!signal?.aborted) this.networkRecoveryFailures.add(route.key); ok = false; }
+      if (this.routes.get(route.key) !== route || !route.settings || this.recoveryPending(route.key)) continue;
+      if (this.recheckRecoveredProxy && route.recoverable && route.status === 'failed' && route.recoveryWire) continue;
+      try {
+        await this.ensure({ ...route.settings, id: route.key }, { networkRoute: route, recoverable: route.recoverable, signal, skipAutomaticRecovery: true });
+        if (!signal?.aborted) this.networkRecoveryFailures.delete(route.key);
+      }
+      catch (error) {
+        if (error.code === 'PROXY_CORE_RECOVERY_PENDING') continue;
+        if (!signal?.aborted) this.networkRecoveryFailures.add(route.key);
+        ok = false;
+      }
     }
     return { ok };
   }
@@ -497,6 +626,11 @@ export class ProxyCoreManager {
     return { proxyId: key, nodeType: route.nodeType, routeIdentity: route.routeIdentity,
       coreGeneration: route.coreGeneration, corePid: route.child.pid, coreVersion: PROXY_CORE_VERSION };
   }
+  /** Read the authenticated listener of an already running core. */
+  runningRoute(proxyId) {
+    const managedRoute = this.routingIdentity(proxyId);
+    return managedRoute ? { managedRoute, proxy: { ...this.routes.get(proxyId).wire } } : null;
+  }
   /** Counts and fixed error categories only; destination and credentials stay private. */
   compatibilitySnapshot(proxyId) {
     const route = this.routes.get(proxyId);
@@ -511,12 +645,14 @@ export class ProxyCoreManager {
   async release(proxyOrId) {
     const key = typeof proxyOrId === 'string' ? proxyOrId : this._key(proxyOrId, normalizeManagedProxySettings(proxyOrId));
     this.networkRecoveryFailures.delete(key);
+    this._forgetRecovery(key);
     this.generations.set(key, (this.generations.get(key) ?? 0) + 1);
     this.routes.get(key)?.controller.abort();
     return this._queue(key, async () => { const route = this.routes.get(key); if (route) await this._stop(route); });
   }
   async close() {
     this.closed = true;
+    for (const key of this.recoveries.keys()) this._forgetRecovery(key);
     for (const route of this.routes.values()) route.controller.abort();
     await Promise.allSettled([...this.queues.values()]);
     const results = await Promise.allSettled([...this.routes.values()].map(route => this._stop(route)));

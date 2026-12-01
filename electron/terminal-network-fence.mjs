@@ -4,9 +4,9 @@
 // this Seatbelt profile those connections fail at connect(): only loopback,
 // which includes the environment's authenticated route, stays reachable. Loopback
 // ports of host proxy clients and local DNS are refused and the DNS-SD resolver
-// is unavailable, so external names resolve only at the bridge's remote end.
-// Seatbelt network filters accept only "*" or "localhost" as the host, so a
-// remote HTTP(S) upstream cannot be allowlisted; callers fence loopback routes.
+// is unavailable. A proxy-aware client can ask the main-process proxy to use
+// a saved host-network grant; raw tools such as ping and nc stay fenced.
+// Seatbelt network filters accept only "*" or "localhost" as the host.
 import { execFile } from 'node:child_process';
 import { lstat } from 'node:fs/promises';
 import { promisify } from 'node:util';
@@ -162,11 +162,12 @@ export class TerminalNetworkFence {
     this.platform = platform; this.execute = execute; this.inspect = inspect; this.environment = environment;
   }
   /** Wraps a shell launch; refuses rather than starting an unfenced shell. */
-  async wrap(shell, { routePort, restrictDeviceIdentifiers = false, sshProtection = null } = {}) {
+  async wrap(shell, { routePort, upstreamPort = null, restrictDeviceIdentifiers = false, sshProtection = null } = {}) {
     if (typeof restrictDeviceIdentifiers !== 'boolean') throw deviceRestrictionFailure();
     if (this.platform !== 'darwin') throw fail('此系统没有终端网络围栏，未启动终端。');
     const allowed = validPort(routePort);
-    if (!allowed || !shell?.executable || !Array.isArray(shell.args)) throw fail('终端网络通道无效，未启动终端。');
+    const upstream = validPort(upstreamPort);
+    if (!allowed || (upstreamPort != null && !upstream) || !shell?.executable || !Array.isArray(shell.args)) throw fail('终端网络通道无效，未启动终端。');
     let info;
     try { info = await this.inspect(TERMINAL_FENCE_EXECUTABLE); } catch { throw fail('系统网络围栏组件不可用，未启动终端。'); }
     if (!info.isFile() || info.isSymbolicLink() || info.uid !== 0 || (info.mode & 0o022)) throw fail('系统网络围栏组件不可信，未启动终端。');
@@ -174,7 +175,7 @@ export class TerminalNetworkFence {
     try { ({ stdout: text } = await this.execute('/usr/sbin/scutil', ['--proxy'], { timeout: 5000, maxBuffer: 65536, env: { PATH: '/usr/bin:/bin:/usr/sbin:/sbin' } })); }
     catch { throw fail('无法读取系统代理设置，未启动终端。'); }
     const denied = new Set([...KNOWN_LOCAL_PROXY_PORTS, ...systemProxyPorts(text), ...environmentProxyPorts(this.environment)]);
-    if (denied.has(allowed)) throw fail('终端网络通道与本机代理端口冲突，未启动终端。');
+    if (denied.has(allowed) || denied.has(upstream)) throw fail('终端网络通道与本机代理端口冲突，未启动终端。');
     const profile = terminalFenceProfile({ deniedLoopbackPorts: [...denied], restrictDeviceIdentifiers, sshProtection });
     if (restrictDeviceIdentifiers || sshProtection != null) {
       // Validate this OS's interpreter before returning launch authority. This

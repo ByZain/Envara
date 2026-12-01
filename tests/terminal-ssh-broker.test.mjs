@@ -1,13 +1,17 @@
 import assert from 'node:assert/strict';
-import { EventEmitter } from 'node:events';
+import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { EventEmitter, once } from 'node:events';
 import { mkdtemp, mkdir, writeFile, readFile, readdir, realpath, rm, lstat } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import net from 'node:net';
-import { PassThrough, Writable } from 'node:stream';
+import { PassThrough, Readable, Writable } from 'node:stream';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createPasswordSshBroker } from '../electron/terminal-ssh-broker.mjs';
 import { runSshAskpass } from '../electron/terminal-ssh-askpass.mjs';
+import { runPasswordSshClient } from '../electron/terminal-ssh-client.mjs';
 
 const connection = { id: 'ssh_fixture', alias: 'envara-abcdef123456', name: 'Owned fixture', host: 'ssh-fixture.invalid', port: 2222, user: 'fixture' };
 const secret = 'synthetic-password-for-owned-tests';
@@ -20,7 +24,7 @@ async function waitFor(predicate, message = 'condition', timeout = 1500) {
 }
 async function fixture(t, overrides = {}) {
   const { withDirectTransport = false, ...brokerOverrides } = overrides;
-  const root = await mkdtemp(path.join(await realpath('/tmp'), 'evsb-'));
+  const root = await mkdtemp(path.join(await realpath(os.tmpdir()), 'evsb-'));
   const directory = path.join(root, 'lease'), publicDirectory = path.join(directory, 'public');
   await mkdir(publicDirectory, { recursive: true, mode: 0o700 });
   const configPath = path.join(publicDirectory, 'config'), targetsPath = path.join(publicDirectory, 'targets.json');
@@ -128,6 +132,32 @@ test('an empty broker can add a password with its own memory copy after startup'
   assert.deepEqual(await askpass(f), { code: 0, text: `${secret}\n` });
   remove(); await waitFor(() => f.children[0].finished);
   assert.equal(client.frames[0]?.type, 'ready');
+});
+
+test('removing a route abandons only its password runs and keeps explicit targets from changing routes', async t => {
+  const first = { ...connection, authType: 'password', expiresAt: null,
+    route: { kind: 'environment', profileId: 'fixture_environment' } };
+  const second = { ...first, id: 'ssh_other', alias: 'envara-123456abcdef', route: { kind: 'host' } };
+  const f = await fixture(t, { expiresAt: null, manifest: session([first, second]),
+    passwords: new Map([[first.alias, Buffer.from(secret)], [second.alias, Buffer.from(secret)]]) });
+  const lost = await connect(f, [first.alias]);
+  const kept = await connect(f, [second.alias]);
+  await waitFor(() => lost.frames[0]?.type === 'ready' && kept.frames[0]?.type === 'ready');
+  await f.broker.removeConnection(first.alias);
+  await waitFor(() => lost.frames[1]?.code === 'SSH_ROUTE_LOST');
+  assert.equal(f.children[0].finished, true);
+  assert.equal(f.children[1].finished, undefined);
+  assert.deepEqual(await askpass(f, 1), { code: 0, text: `${secret}\n` });
+  const refused = await connect(f, [first.alias]);
+  const ambiguous = await connect(f, ['-p', String(first.port), `${first.user}@${first.host}`]);
+  await waitFor(() => refused.frames[0]?.type === 'error' && ambiguous.frames[0]?.type === 'error');
+  assert.equal(refused.frames[0].code, 'SSH_ROUTE_LOST');
+  assert.equal(ambiguous.frames[0].code, 'SSH_TARGET_AMBIGUOUS');
+  assert.equal(f.children.length, 2);
+  f.broker.addConnection(first, Buffer.from(secret));
+  const restored = await connect(f, [first.alias]);
+  await waitFor(() => restored.frames[0]?.type === 'ready');
+  assert.equal(f.children.length, 3);
 });
 
 test('a new password grant and its rollback leave existing aliases and SSH children intact', async t => {
@@ -394,14 +424,84 @@ test('PTY input is serialized across partial native writes and EAGAIN without us
   c.channel.destroy(); await waitFor(() => f.children[0].finished);
 });
 
-test('a stalled native PTY cannot accumulate unbounded main-process input and overflow cancels its run', async t => {
-  let attempts = 0;
-  const f = await fixture(t, { writePty: async () => { attempts++; throw Object.assign(new Error(), { code: 'EAGAIN' }); } });
-  const c = await connect(f, ['-t', connection.alias]); await waitFor(() => c.frames[0]?.type === 'ready');
-  const frame = { type: 'stdin', data: Buffer.alloc(48 * 1024, 65).toString('base64') };
-  for (let index = 0; index < 32; index++) c.send(frame);
-  await waitFor(() => f.children[0].finished, 'bounded input cleanup');
-  assert.equal(f.children[0].writes.length, 0); assert.ok(attempts < 20);
+test('streams 10 MiB through a slow native stdin and back through a slow output without dropping either direction', { timeout: 15000 }, async t => {
+  let child, childClosed;
+  const f = await fixture(t, {
+    spawn: () => {
+      child = spawn(process.execPath, ['--input-type=module', '-e', `
+        import { setTimeout as delay } from 'node:timers/promises';
+        await delay(150);
+        for await (const chunk of process.stdin) {
+          await delay(3);
+          await new Promise((resolve, reject) => process.stdout.write(chunk, error => error ? reject(error) : resolve()));
+        }
+        process.exitCode = 3;
+      `], { stdio: ['pipe', 'pipe', 'pipe'], env: {} });
+      childClosed = once(child, 'close');
+      return child;
+    },
+    processControl: {
+      capture: async pid => ({ pid }),
+      close: async ({ identity }) => {
+        assert.equal(identity.pid, child.pid);
+        if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM');
+        await childClosed;
+        return { ok: true };
+      },
+    },
+  });
+  const bytes = randomBytes(10 * 1024 * 1024), received = [], diagnostics = capture();
+  let writes = 0;
+  const output = new Writable({ highWaterMark: 2 * 1024 * 1024, write(chunk, _encoding, done) {
+    received.push(Buffer.from(chunk));
+    setTimeout(done, ++writes === 1 ? 200 : 5);
+  } });
+  const input = Readable.from((function* () {
+    for (let offset = 0; offset < bytes.length; offset += 64 * 1024) yield bytes.subarray(offset, offset + 64 * 1024);
+  })());
+  const code = await runPasswordSshClient({ socket: f.broker.socket, argv: [connection.alias, 'cat'],
+    input, output, errorOutput: diagnostics.stream, signals: new EventEmitter() });
+  assert.equal(diagnostics.text(), '');
+  assert.equal(code, 3);
+  assert.deepEqual(await childClosed, [3, null]);
+  assert.deepEqual(Buffer.concat(received), bytes);
+});
+
+test('keeps the native exit status and output when SSH closes its stdin early', { timeout: 5000 }, async t => {
+  const f = await fixture(t), diagnostics = capture(), output = capture();
+  const input = new PassThrough();
+  const result = runPasswordSshClient({ socket: f.broker.socket, argv: [connection.alias, 'exit 3'],
+    input, output: output.stream, errorOutput: diagnostics.stream, signals: new EventEmitter() });
+  await waitFor(() => f.children.length > 0);
+  const child = f.children[0];
+  child.stdin.write = (_data, done) => {
+    done(Object.assign(new Error('fixture closed its input'), { code: 'EPIPE' }));
+    setImmediate(() => { child.stdout.write('remote output'); child.finish(3); });
+    return false;
+  };
+  input.end(Buffer.alloc(64 * 1024, 65));
+  assert.equal(await result, 3);
+  assert.equal(output.text(), 'remote output');
+  assert.equal(diagnostics.text(), '');
+});
+
+test('applies input backpressure to a large PTY paste and preserves bytes across partial writes', { timeout: 10000 }, async t => {
+  let f;
+  f = await fixture(t, { writePty: async (_fd, buffer, offset) => {
+    await delay(2);
+    const count = Math.min(24 * 1024, buffer.length - offset), child = f.children[0];
+    child.writes.push(Buffer.from(buffer.subarray(offset, offset + count)));
+    if (buffer.length === 1 && buffer[0] === 4) setImmediate(() => child.finish(7));
+    return count;
+  } });
+  const bytes = randomBytes(2 * 1024 * 1024), diagnostics = capture();
+  const input = Readable.from((function* () {
+    for (let offset = 0; offset < bytes.length; offset += 32 * 1024) yield bytes.subarray(offset, offset + 32 * 1024);
+  })());
+  assert.equal(await runPasswordSshClient({ socket: f.broker.socket, argv: ['-t', connection.alias, 'cat'],
+    tty: true, input, output: capture().stream, errorOutput: diagnostics.stream, signals: new EventEmitter() }), 7);
+  assert.equal(diagnostics.text(), '');
+  assert.deepEqual(Buffer.concat(f.children[0].writes), Buffer.concat([bytes, Buffer.from([4])]));
 });
 
 test('cancel and terminating signals bypass stalled PTY input and validate their complete frame', async t => {
@@ -452,10 +552,22 @@ test('wall clock rollback cannot extend the monotonic password lifetime', async 
   assert.equal(Buffer.concat(f.children[0].writes).toString(), 'still-open');
 });
 
-test('many tiny queued frames cannot amplify a stalled native input into unbounded promise allocation', async t => {
-  const f = await fixture(t, { writePty: async () => { throw Object.assign(new Error(), { code: 'EAGAIN' }); } });
+test('backs up a flood of tiny frames while input is stalled and still rejects an oversized frame', async t => {
+  let release, written = 0;
+  const stalled = new Promise(resolve => { release = resolve; });
+  const f = await fixture(t, { writePty: async () => { await stalled; written++; return 1; } });
   const c = await connect(f, ['-t', connection.alias]); await waitFor(() => c.frames[0]?.type === 'ready');
-  c.send({ type: 'stdin', data: 'QQ==' });
-  c.channel.write(`${JSON.stringify({ type: 'stdin', data: '' })}\n`.repeat(200));
-  await waitFor(() => f.children[0].finished, 'bounded frame cleanup');
+  const frame = JSON.stringify({ type: 'stdin', data: 'QQ==' }) + '\n';
+  const burst = frame.repeat(65536);
+  let sent = false;
+  assert.equal(c.channel.write(burst, () => { sent = true; }), false);
+  await delay(30);
+  try {
+    assert.equal(sent, false);
+    assert.equal(written, 0);
+    assert.equal(f.children[0].finished, undefined);
+  } finally { release(); }
+  await waitFor(() => written === 65536, 'all queued frames to drain', 5000);
+  c.channel.write('x'.repeat(128 * 1024 + 1));
+  await waitFor(() => f.children[0].finished, 'oversized frame cleanup');
 });

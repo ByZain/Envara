@@ -8,6 +8,7 @@
 #include "pf-hook-abi.h"
 #include <CommonCrypto/CommonDigest.h>
 #include <sys/socket.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <sys/proc_info.h>
@@ -813,21 +814,27 @@ static int spawn_front(const struct envara_app_listener *listener, int *input, i
 }
 /* Implemented below with the native factory; the unchanged generic transport
  * path remains separate and retains its original fixture protocol. */
-static int run(const struct envara_app_native_preflight *plan);
+static int run(const struct envara_app_native_preflight *plan, struct envara_app_registry *registry);
 int envara_app_transport_command(int argc, char *const argv[]) {
     if (argc != 4 || !argv || (strcmp(argv[1], "app-tunnel-bootstrap") && strcmp(argv[1], "app-tunnel-run") && strcmp(argv[1],"app-listener-create")) ||
         !uuid(argv[2]) || !uuid(argv[3]) || fixed_entry()) return refuse(EACCES);
+    const int direct_bootstrap = !strcmp(argv[1], "app-tunnel-bootstrap");
     struct envara_app_native_preflight plan;
-    if (envara_app_native_preflight(argv[2], argv[3], &plan)) {
+    int preflight = direct_bootstrap ? envara_app_native_preflight(argv[2], argv[3], &plan) :
+        envara_app_native_transport_preflight(argv[2], argv[3], &plan);
+    if (preflight) {
         int error = errno; refused_event(argv[2], argv[3], "preflight", error);
         /* Only this direct root bootstrap can certify that no later resource
          * constructor was entered. Run/listener refusals remain uncertain. */
-        if (!strcmp(argv[1], "app-tunnel-bootstrap")) (void)preflight_abort_emit(argv[2], argv[3]);
+        if (direct_bootstrap) (void)preflight_abort_emit(argv[2], argv[3]);
         return refuse(error);
     }
     if (!strcmp(argv[1],"app-listener-create"))return listener_creator(&plan);
-    if (!strcmp(argv[1], "app-tunnel-bootstrap")) return bootstrap(&plan);
-    return run(&plan);
+    if (direct_bootstrap) return bootstrap(&plan);
+    struct envara_app_registry registry = {.fd = -1};
+    int result = run(&plan, &registry), error = errno;
+    envara_app_registry_close(&registry);
+    return result ? refuse(error) : 0;
 }
 
 static int admission(envara_app_native_factory *factory, int front_input) {
@@ -937,7 +944,7 @@ static int preparation_handoff_stop(const struct envara_app_native_preflight *pl
         cleanup_stopping_event(plan,0,1) == 0) return 1;
     (void)envara_app_preparation_pending_event(preparation,"S",denied,closed,1); return 0;
 }
-static int run(const struct envara_app_native_preflight *plan) {
+static int run(const struct envara_app_native_preflight *plan, struct envara_app_registry *registry) {
     envara_app_native_failure_begin();
     struct envara_gui_session graphics;
     if (envara_gui_session_read(&graphics) || graphics.console_uid != plan->console_uid ||
@@ -993,6 +1000,16 @@ static int run(const struct envara_app_native_preflight *plan) {
     stage = "factory-open";
     if(abort_pin_open(plan,&abort_pin)){early_reason="NATIVE_CONTEXT_LOAD_REFUSED";goto early;}
     if(abort_capture(plan,&session,&listener,&front,&abort_pin,&abort)){early_reason="NATIVE_ORIGINAL_SOCKET_REFUSED";goto early;}
+    /* The only production supervisor provider opens under shared registry
+     * custody. Hold through run exit so an exclusive writer cannot overlap
+     * staging or execution. Launch children close this CLOEXEC descriptor
+     * with their inherited-descriptor sweep. A contention refusal before
+     * factory open follows the existing exact prestage abort path below. */
+    if (envara_app_registry_open(registry, NULL, 0, 0) || flock(registry->fd, LOCK_SH | LOCK_NB)) {
+        early_reason = "NATIVE_CONTEXT_LOAD_REFUSED";
+        abort.factory_failed = 1;
+        goto early;
+    }
     if (envara_app_native_factory_open(&owned, &factory)) { early_reason=envara_app_native_failure_reason();abort.factory_failed = 1; goto early; }
     abort_pin_close(&abort_pin);
     EnvaraPFProductionResult filter;

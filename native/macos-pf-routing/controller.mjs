@@ -2221,6 +2221,7 @@ export class MacOSPFController {
       // Capability to ask this original keeper for cleanup, never cleanup
       // evidence and never permission to launch. A poisoned channel is false.
       cleanupRetryable: cleanupUncertain && this.executor.applicationCleanupAvailable?.(run.runId) === true,
+      ...(run.generationReclamation ? { generationReclamation: { ...run.generationReclamation } } : {}),
       failure: projectAppFailure(run.initialFailure),
       initialFailure: projectAppFailure(run.initialFailure),
       cleanupFailure: projectAppFailure(run.cleanupFailure),
@@ -2306,17 +2307,8 @@ export class MacOSPFController {
     if (current?.registrationId !== registrationId) throw failure('APPLICATION_APP_IDENTITY_REFUSED');
     if (current.state === 'current' && uuid(current.versionId)) return current.versionId;
     if (current.state === 'absent') return register(null);
-    if (current.state === 'stale' && uuid(current.versionId)) {
-      try { return await register(current.versionId); }
-      catch (error) {
-        // ENOSPC: the registration holds its maximum number of versions.
-        if (error?.nativeFailure?.error !== 28) throw error;
-      }
-    } else if (!['retired', 'incomplete'].includes(current.state)) throw failure('APPLICATION_APP_IDENTITY_REFUSED');
-    /* Retired, left by an interrupted copy, or full: removed and registered
-     * again under the same id. The removal refuses while a copy is running. */
-    await this.applicationCommands.deleteRegistration({ registrationId });
-    return register(null);
+    if (current.state === 'stale' && uuid(current.versionId)) return register(current.versionId);
+    throw failure('APPLICATION_APP_IDENTITY_REFUSED');
   }
   prepareNotionApplication(input = {}) {
     return this.serialized(async () => {
@@ -2548,6 +2540,17 @@ export class MacOSPFController {
     run.foreignStateDrift = after && run.baseline ? { pf: after.pfDigest !== run.baseline.pfDigest, routes: after.routeDigest !== run.baseline.routeDigest,
       dns: after.dnsDigest !== run.baseline.dnsDigest, aggregate: after.digest !== run.baseline.digest } : { pf: true, routes: true, dns: true, aggregate: true };
     await this.persistApplicationCleanupRun(run);
+    // The native command binds to the run's sealed lease and held lock. A
+    // storage refusal is diagnostic and must not prevent releasing either.
+    if (completed.transportReleased && completed.transportExited && !completed.leaseRetired && !run.generationReclamation) {
+      try {
+        run.generationReclamation = await this.applicationCommands.reclaimGenerations({
+          registrationId: run.registrationId, versionId: run.versionId, runId: run.runId,
+        });
+      } catch {
+        run.generationReclamation = { bytesReclaimed: null, generationsReclaimed: null, generationsRetained: null, reason: 'reclamation-unconfirmed' };
+      }
+    }
     if (!completed.leaseRetired) { await this.executor.retireApplicationLease(run.runId); completed.leaseRetired = true; }
   }
   async persistApplicationCleanupRun(run) {

@@ -161,6 +161,7 @@ export async function createProxyCompatibilityBridge(input, options = {}) {
     { upstreamAddress: upstream, localAddress: local, ...(options.ca ? { ca: options.ca } : {}) }));
   let resolver = checkedResolver(options.resolver ?? newResolver(upstreamAddress, localAddress));
   const sockets = new Set(); const incoming = new Set(); const operations = new Set();
+  const boundClients = new Map();
   let closing = false; let closePromise; let recovered = 0; let failed = 0; let lastErrorCode = null; let lastUpstreamStatus = null;
   const diagnostic = (stage, status, recovery, code) => {
     lastErrorCode = publicCode(code); lastUpstreamStatus = status;
@@ -169,6 +170,10 @@ export async function createProxyCompatibilityBridge(input, options = {}) {
   const recordFailure = (stage, status = null, code = statusError(status)) => { failed++; diagnostic(stage, status, false, code); };
   const track = socket => {
     sockets.add(socket); socket.on('error', () => {}); socket.once('close', () => sockets.delete(socket)); return socket;
+  };
+  const trackBinding = (upstream, client) => {
+    boundClients.set(upstream, client);
+    upstream.once('close', () => boundClients.delete(upstream));
   };
   function authorized(request) {
     if (request.rawHeaders.length > 200 || duplicateSensitive(request)) return false;
@@ -200,6 +205,7 @@ export async function createProxyCompatibilityBridge(input, options = {}) {
       const bad = () => done(true);
       socket.once('error', bad); socket.once('close', bad);
       socket.once('connect', () => {
+        socket.setKeepAlive(true, 15000);
         if (protocol !== 'https') return done();
         tlsPhase = true;
         const plain = socket; plain.off('error', bad); plain.off('close', bad);
@@ -266,6 +272,7 @@ export async function createProxyCompatibilityBridge(input, options = {}) {
     try {
       const socket = await openSocket(state);
       if (state.controller.signal.aborted || response.destroyed) return;
+      trackBinding(socket, request.socket);
       const headers = strippedHeaders(request.headers); headers.host = destination.host;
       delete headers.expect;
       if (upstreamAuth) headers['proxy-authorization'] = upstreamAuth;
@@ -372,6 +379,7 @@ export async function createProxyCompatibilityBridge(input, options = {}) {
       for (const chunk of early) if (chunk.length) result.socket.write(chunk);
       early.length = 0;
       if (result.head.length) socket.write(result.head);
+      trackBinding(result.socket, socket);
       result.socket.once('close', () => socket.destroy()); socket.once('close', () => result.socket.destroy());
       socket.pipe(result.socket); result.socket.pipe(socket);
       socket.resume(); result.socket.resume();
@@ -407,9 +415,8 @@ export async function createProxyCompatibilityBridge(input, options = {}) {
     }
     return closePromise;
   };
-  // A laptop can keep the same Wi-Fi interface while its IPv4 address changes.
-  // Rebind future requests without replacing the authenticated listener or
-  // disrupting tunnels that have already established their upstream socket.
+  // Refresh the resolver without replacing the authenticated listener.
+  // An address change also closes connections using the previous binding.
   const updateNetworkContext = (context = {}) => {
     if (closing) throw failure();
     const nextUpstream = Object.hasOwn(context, 'upstreamAddress') ? context.upstreamAddress : upstreamAddress;
@@ -421,8 +428,15 @@ export async function createProxyCompatibilityBridge(input, options = {}) {
     // leave the prior binding and its operations untouched.
     const replacement = newResolver(nextUpstream, nextLocal);
     if (replacement === resolver) throw new TypeError('A fresh proxy compatibility resolver is required');
+    const bindingChanged = (nextUpstream ?? null) !== (upstreamAddress ?? null) || (nextLocal ?? null) !== (localAddress ?? null);
     const previous = resolver;
     upstreamAddress = nextUpstream; localAddress = nextLocal; resolver = replacement;
+    if (bindingChanged) {
+      for (const [upstream, client] of boundClients) {
+        upstream.destroy();
+        client.destroy();
+      }
+    }
     for (const state of operations) state.finish();
     try { previous.close(); } catch { /* Pending operations are already aborted. */ }
   };

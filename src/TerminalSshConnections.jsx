@@ -57,6 +57,55 @@ const sshErrors = {
   ENVIRONMENT_TRANSFER_BUSY: '环境正在导入、导出或修改，请等待完成后重试。',
 };
 
+const diagnosticMessages = {
+  timeout: '原因：连接超时，目标主机没有响应。请确认主机在线、端口正确，且这条线路能访问它。',
+  refused: '原因：目标主机拒绝连接，端口未开放或 SSH 服务未运行。',
+  'host-unreachable': '原因：无法到达目标主机，主机可能离线或网络不通。',
+  'network-unreachable': '原因：本机没有通往此地址的网络。请确认对应的网络（如 VPN、ZeroTier）已连接。',
+  'permission-denied': '原因：macOS 拒绝了 Envara 的网络访问。请在 系统设置 → 隐私与安全性 → 本地网络 中允许 Envara。',
+  'dns-failed': '原因：无法解析主机名，请检查拼写或改用 IP 地址。',
+  reset: '原因：连接被对方重置。',
+  closed: '原因：连接建立后被对方关闭，可能受防火墙或访问限制影响。',
+  'proxy-rejected': '原因：环境代理拒绝连接此主机。',
+  'proxy-rejected-status': '原因：环境代理拒绝连接此主机（HTTP {status}）。',
+  'proxy-unavailable': '原因：无法连接环境代理，请检查该环境的网络。',
+  'not-ssh': '原因：此端口没有返回 SSH 握手，可能不是 SSH 服务。',
+  'host-key-algorithm': '原因：服务器只提供 Envara 不接受的主机密钥类型。',
+  'host-key-algorithm-offered': '原因：服务器只提供 Envara 不接受的主机密钥类型：{offered}。',
+  'kex-algorithm': '原因：服务器使用的加密算法过旧，Envara 不支持。',
+  'kex-algorithm-offered': '原因：服务器使用的加密算法过旧，Envara 不支持：{offered}。',
+  'no-host-key': '原因：服务器没有返回可用的主机密钥。',
+  'setup-failed': '原因：Envara 本地准备指纹读取失败，请重试；仍失败请重启 Envara。',
+};
+
+// Private, CGNAT (used by ZeroTier/Tailscale), link-local and .local targets.
+// macOS answers EHOSTUNREACH for these when Local Network access is denied.
+function localNetworkTarget(host) {
+  const value = String(host ?? '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.\d{1,3}\.\d{1,3}$/.exec(value);
+  if (v4) {
+    const [a, b] = [Number(v4[1]), Number(v4[2])];
+    return a === 10 || a === 172 && b >= 16 && b <= 31 || a === 192 && b === 168 || a === 169 && b === 254 || a === 100 && b >= 64 && b <= 127;
+  }
+  return /^f[cd][0-9a-f]{2}:/.test(value) || /^fe[89ab][0-9a-f]:/.test(value) || value.endsWith('.local');
+}
+
+function diagnosticDetail(value, host) {
+  if (!value || typeof value !== 'object') return null;
+  if (['host-unreachable', 'permission-denied'].includes(value.reason) && localNetworkTarget(host)) {
+    const errno = typeof value.errno === 'string' && /^E[A-Z0-9]{2,20}$/.test(value.errno) ? value.errno : '';
+    return { text: '原因：macOS 可能未允许 Envara 访问本地网络。请在 系统设置 → 隐私与安全性 → 本地网络 中关闭再打开 Envara，然后完全退出并重新打开 Envara。', vars: {}, errno };
+  }
+  const offered = Array.isArray(value.offered) && value.offered.length ? value.offered.join(', ') : '';
+  const status = Number.isInteger(value.httpStatus) ? value.httpStatus : null;
+  const key = value.reason === 'proxy-rejected' && status ? 'proxy-rejected-status'
+    : ['host-key-algorithm', 'kex-algorithm'].includes(value.reason) && offered ? `${value.reason}-offered` : value.reason;
+  const text = diagnosticMessages[key];
+  const errno = typeof value.errno === 'string' && /^E[A-Z0-9]{2,20}$/.test(value.errno) ? value.errno : '';
+  if (!text && !errno) return null;
+  return { text: text || '', vars: { offered, status }, errno };
+}
+
 function liveUpdateNotice(value) {
   const text = liveUpdateMessages[value?.status];
   if (!text) return null;
@@ -114,7 +163,8 @@ export function TerminalSshConnections({ profileId, profileName, hasActiveSessio
   const [hasPassword, setHasPassword] = useState(false);
   const [hasUnlockPassword, setHasUnlockPassword] = useState(false);
   const [pending, setPending] = useState('');
-  const [error, setError] = useState('');
+  const [error, setErrorState] = useState(null);
+  const setError = (text, detail = null) => setErrorState(text ? { text, detail } : null);
   const [notice, setNotice] = useState(null);
   const mounted = useRef(false), inFlight = useRef(false), loadVersion = useRef(0);
   const passwordInput = useRef(null), unlockInput = useRef(null);
@@ -169,7 +219,7 @@ export function TerminalSshConnections({ profileId, profileName, hasActiveSessio
     const isCurrent = () => mounted.current && operationScope === scope.current && operationVersion === routeVersion.current;
     inFlight.current = true; setPending(action); setError(''); setNotice(null);
     try { await operation(isCurrent); }
-    catch (failure) { if (isCurrent()) { clearPasswords(); setError(sshErrors[failure.code] || fallback); } }
+    catch (failure) { if (isCurrent()) { clearPasswords(); setError(sshErrors[failure.code] || fallback, diagnosticDetail(failure.sshDiagnostic, draft.host)); } }
     finally { if (operationScope === scope.current) { inFlight.current = false; if (mounted.current) setPending(''); } }
   };
   const updateTarget = (field, value) => {
@@ -297,7 +347,7 @@ export function TerminalSshConnections({ profileId, profileName, hasActiveSessio
     {desktopAvailable && state.status === 'ready' && !state.supported && <p className="ssh-workspace-notice" role="status">{t('SSH 连接目前仅支持 macOS。')}</p>}
     {hasActiveSessions && ready && <p className="ssh-workspace-notice" role="status">{t(liveSessionMessage)}</p>}
     {notice && !error && <p className={`ssh-workspace-notice ${notice.tone === 'success' ? 'is-success' : ''}`} role="status">{t(notice.text, notice.vars)}</p>}
-    {error && <div className="terminal-new-session-error ssh-workspace-error" role="status">{t(error)}{state.status === 'error' && <button className="ssh-workspace-button" disabled={!!pending} onClick={() => void load()}>{t('重试')}</button>}</div>}
+    {error && <div className="terminal-new-session-error ssh-workspace-error" role="status"><span className="ssh-workspace-error-text"><span>{t(error.text)}</span>{error.detail && <span className="ssh-workspace-error-detail">{error.detail.text && t(error.detail.text, error.detail.vars)}{error.detail.errno && <code>{error.detail.errno}</code>}</span>}</span>{state.status === 'error' && <button className="ssh-workspace-button" disabled={!!pending} onClick={() => void load()}>{t('重试')}</button>}</div>}
     <div className="ssh-workspace-columns">
       <div className="ssh-workspace-hosts">
         <div className="ssh-workspace-list-heading"><span>{t('全部')}</span><span>{connections.length}</span></div>
@@ -317,7 +367,7 @@ export function TerminalSshConnections({ profileId, profileName, hasActiveSessio
         <div className="terminal-ssh-target"><label><span>{t('主机')}</span><input autoCapitalize="none" spellCheck={false} maxLength={253} value={draft.host} disabled={!!pending} onChange={event => updateTarget('host', event.target.value)} /></label><label><span>{t('端口')}</span><input type="number" min="1" max="65535" step="1" value={draft.port} disabled={!!pending} onChange={event => updateTarget('port', event.target.value)} /></label></div>
         <label><span>{t('用户名')}</span><input autoCapitalize="none" spellCheck={false} maxLength={64} value={draft.user} disabled={!!pending} onChange={event => updateTarget('user', event.target.value)} /></label>
         <label><span>{t('连接线路')}</span><select aria-label={t('连接线路')} value={routeKey(route)} disabled={!ready || (!!pending && pending !== 'pick')} onChange={event => changeRoute(event.target.value)}>{!route && <option value="" disabled>{t('请选择可用的 SSH 连接线路。')}</option>}{routeOptions.map(option => <option key={routeKey(option.route)} value={routeKey(option.route)} disabled={!option.available}>{optionLabel(option)}{!option.available && ` · ${t('线路不可用')}`}</option>)}</select></label>
-        {route?.kind === 'host' && <p className="terminal-ssh-note">{t(hasActiveSessions ? '保存后，运行中的会话可经本机网络直连此主机，远端会看到本机出口 IP。' : '本机网络会向远端显示该出口 IP。')}</p>}
+        {route?.kind === 'host' && <p className="terminal-ssh-note">{t(hasActiveSessions ? '保存后，运行中的会话可经本机网络直连此主机，远端会看到本机出口 IP。' : '本机网络会向远端显示该出口 IP。')} {t('终端里读取代理设置的程序（如 curl、git，包括 Claude）也可经本机网络访问此主机的所有端口；ping、nc 等直连工具仍被拦截。')}</p>}
         <label><span>{t('登录方式')}</span><select aria-label={t('登录方式')} value={authType} disabled={!!pending} onChange={event => changeAuthType(event.target.value)}><option value="password">{t('密码登录')}</option><option value="publickey">{t('私钥登录')}</option></select></label>
         {authType === 'password' ? <>
           <label><span>{t('密码')}</span><input ref={passwordInput} type="password" autoComplete="off" maxLength={1024} disabled={!!pending} onChange={event => setHasPassword(!!event.currentTarget.value)} /></label>

@@ -1,8 +1,10 @@
 import crypto from 'node:crypto';
 import http from 'node:http';
 import net from 'node:net';
+import tls from 'node:tls';
 import { domainToASCII } from 'node:url';
 import { SocksClient } from 'socks';
+import { endpointHostKey } from './terminal-ssh-proxy.mjs';
 
 const HOP_HEADERS = new Set([
   'connection', 'proxy-connection', 'keep-alive', 'proxy-authenticate',
@@ -32,8 +34,9 @@ function normalizedHost(value) {
   return host;
 }
 
-function normalizedProxy(proxy) {
-  if (!proxy || typeof proxy !== 'object' || (proxy.type !== undefined && proxy.type !== 'socks5')) {
+function normalizedSocksProxy(proxy) {
+  if (!proxy || typeof proxy !== 'object' || (proxy.type !== undefined && proxy.type !== 'socks5')
+    || (proxy.protocol !== undefined && proxy.protocol !== 'socks5')) {
     throw new TypeError('Terminal bridge requires a SOCKS5 proxy');
   }
   const host = normalizedHost(proxy.host);
@@ -46,6 +49,30 @@ function normalizedProxy(proxy) {
   return { host, port, type: 5, userId: username, password };
 }
 
+function normalizedUpstream(proxy) {
+  const protocol = proxy?.protocol ?? proxy?.type;
+  if (protocol !== 'http' && protocol !== 'https') return normalizedSocksProxy(proxy);
+  const host = normalizedHost(proxy.host);
+  const port = boundedInteger(proxy.port, undefined, 1, 65535, 'upstream port');
+  const username = proxy.username ?? '';
+  const password = proxy.password ?? '';
+  if (typeof username !== 'string' || typeof password !== 'string'
+    || username.length > 2048 || password.length > 2048) throw new TypeError('Invalid terminal proxy credentials');
+  const authorization = username || password ? `Basic ${Buffer.from(`${username}:${password}`).toString('base64')}` : null;
+  return { host, port, type: protocol, authorization };
+}
+
+function credentials() {
+  const username = crypto.randomBytes(16).toString('hex');
+  const password = crypto.randomBytes(32).toString('hex');
+  const auth = Buffer.from(`Basic ${Buffer.from(`${username}:${password}`).toString('base64')}`);
+  return { auth, url: (port) => `http://${username}:${password}@127.0.0.1:${port}` };
+}
+
+function unbracket(host) {
+  return host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
+}
+
 function destinationFromHttp(value) {
   if (typeof value !== 'string' || !/^http:\/\/[^/]/i.test(value) || /[\s\x00-\x1f\x7f\\#]/.test(value)) {
     throw new TypeError('An absolute HTTP URL is required');
@@ -56,10 +83,13 @@ function destinationFromHttp(value) {
   if (url.protocol !== 'http:' || url.username || url.password || url.hash) throw new TypeError('Invalid HTTP destination');
   const host = normalizedHost(url.hostname);
   const port = boundedInteger(url.port ? Number(url.port) : 80, undefined, 1, 65535, 'destination port');
+  // Match grants against the authority as written. URL parsing can turn a
+  // nonliteral IPv4 form or an encoded hostname into an authorized address.
+  const rawHost = /^(\[[a-f\d:.]+\]|[^:\[\]]+)(?::\d+)?$/i.exec(authority)?.[1];
   // WHATWG URL parsing validates the authority but normalizes dot segments.
   // Preserve the caller's path and query, including signed or encoded paths.
   const path = rawTarget ? (rawTarget.startsWith('?') ? `/${rawTarget}` : rawTarget) : '/';
-  return { host, port, hostHeader: url.host, path };
+  return { host, rawHost: rawHost && unbracket(rawHost), port, authority, hostHeader: url.host, path };
 }
 
 function destinationFromConnect(value) {
@@ -68,7 +98,7 @@ function destinationFromConnect(value) {
   if (!match) throw new TypeError('CONNECT requires a host and port');
   const host = normalizedHost(match[1]);
   const port = boundedInteger(Number(match[2]), undefined, 1, 65535, 'destination port');
-  return { host, port };
+  return { host, rawHost: unbracket(match[1]), port, authority: value };
 }
 
 function strippedHeaders(headers) {
@@ -118,18 +148,26 @@ function socketErrorResponse(socket, status, message) {
  * This does not intercept TLS or constrain programs that ignore proxy settings.
  */
 export async function createTerminalProxyBridge(proxy, options = {}) {
-  const upstreamProxy = normalizedProxy(proxy);
+  return startProxyBridge(normalizedSocksProxy(proxy), options, false);
+}
+
+export async function createTerminalHostGrantBridge(proxy, options = {}) {
+  return startProxyBridge(normalizedUpstream(proxy), options, true);
+}
+
+async function startProxyBridge(upstreamProxy, options, allowHostGrants) {
   const maxConnections = boundedInteger(options.maxConnections, 32, 1, 512, 'connection limit');
   const maxRequests = boundedInteger(options.maxRequests, 32, 1, 512, 'request limit');
   const maxHeaderBytes = boundedInteger(options.maxHeaderBytes, 16 * 1024, 1024, 64 * 1024, 'header limit');
   const connectTimeoutMs = boundedInteger(options.connectTimeoutMs, 10_000, 10, 120_000, 'connection timeout');
   const requestTimeoutMs = boundedInteger(options.requestTimeoutMs, 120_000, 10, 3_600_000, 'request timeout');
   const idleTimeoutMs = boundedInteger(options.idleTimeoutMs, 120_000, 10, 3_600_000, 'idle timeout');
-  const username = crypto.randomBytes(16).toString('hex');
-  const password = crypto.randomBytes(32).toString('hex');
-  const auth = Buffer.from(`Basic ${Buffer.from(`${username}:${password}`).toString('base64')}`);
+  const sessionCredentials = credentials();
+  const upstreamOnlyCredentials = allowHostGrants && upstreamProxy.type === 5 ? credentials() : null;
   const sockets = new Set();
   const incomingSockets = new Set();
+  const directStreams = new Map();
+  let grantedHosts = new Set();
   let activeRequests = 0;
   let closing = false;
   let closePromise;
@@ -141,15 +179,51 @@ export async function createTerminalProxyBridge(proxy, options = {}) {
     return socket;
   }
 
-  function authorized(request) {
-    if (request.rawHeaders.length > 200 || hasDuplicateSensitiveHeaders(request)) return false;
+  function authenticate(request) {
+    if (request.rawHeaders.length > 200 || hasDuplicateSensitiveHeaders(request)) return null;
     const supplied = Buffer.from(request.headers['proxy-authorization'] ?? '');
-    return supplied.length === auth.length && crypto.timingSafeEqual(supplied, auth);
+    if (supplied.length !== sessionCredentials.auth.length) return null;
+    if (crypto.timingSafeEqual(supplied, sessionCredentials.auth)) return 'session';
+    if (upstreamOnlyCredentials && crypto.timingSafeEqual(supplied, upstreamOnlyCredentials.auth)) return 'upstream';
+    return null;
   }
 
-  function connectUpstream(destination, ownSocket) {
+  function grantFor(authentication, destination) {
+    if (authentication !== 'session' || !destination.rawHost) return null;
+    const key = endpointHostKey(destination.rawHost);
+    return grantedHosts.has(key) ? key : null;
+  }
+
+  function setGrantedHosts(hosts) {
+    if (closing) return;
+    grantedHosts = new Set(hosts.map(endpointHostKey));
+    for (const [key, streams] of directStreams) {
+      if (grantedHosts.has(key)) continue;
+      directStreams.delete(key);
+      for (const revoke of streams) revoke();
+    }
+  }
+
+  function trackDirect(grant, revoke) {
+    if (!grant) return null;
+    let streams = directStreams.get(grant);
+    if (!streams) directStreams.set(grant, streams = new Set());
+    streams.add(revoke);
+    return () => {
+      streams.delete(revoke);
+      if (!streams.size && directStreams.get(grant) === streams) directStreams.delete(grant);
+    };
+  }
+
+  function connectTransport(destination, grant, ownSocket) {
     return new Promise((resolve, reject) => {
-      const socket = trackSocket(new net.Socket());
+      // Dial a mapped IPv6 grant through IPv4 so it uses the same endpoint
+      // even on systems that reject connections to mapped IPv6 literals.
+      const host = grant ? grant.slice(grant.indexOf(':') + 1) : upstreamProxy.host;
+      const port = grant ? destination.port : upstreamProxy.port;
+      const secure = !grant && upstreamProxy.type === 'https';
+      const socket = trackSocket(secure ? tls.connect({ host, port, rejectUnauthorized: true,
+        ...(net.isIP(host) ? {} : { servername: host }) }) : new net.Socket());
       ownSocket(socket);
       let settled = false;
       const timer = setTimeout(() => socket.destroy(new Error('Terminal proxy upstream timeout')), connectTimeoutMs);
@@ -168,10 +242,12 @@ export async function createTerminalProxyBridge(proxy, options = {}) {
       }
       socket.once('error', () => complete(true));
       socket.once('close', () => complete(true));
-      socket.once('connect', () => {
+      socket.once(secure ? 'secureConnect' : 'connect', () => {
         if (closing) return complete(true);
+        if (grant || upstreamProxy.type !== 5) return complete();
         try {
-          const client = new SocksClient({ proxy: upstreamProxy, command: 'connect', destination, timeout: connectTimeoutMs });
+          const client = new SocksClient({ proxy: upstreamProxy, command: 'connect',
+            destination: { host: destination.host, port: destination.port }, timeout: connectTimeoutMs });
           client.once('error', () => complete(true));
           client.once('established', () => complete());
           // The socket is already connected, and remains tracked during the
@@ -182,7 +258,42 @@ export async function createTerminalProxyBridge(proxy, options = {}) {
         }
       });
       if (closing) complete(true);
-      else socket.connect(upstreamProxy.port, upstreamProxy.host);
+      else if (!secure) socket.connect(port, host);
+    });
+  }
+
+  function upstreamAgent(socket) {
+    const agent = new http.Agent({ keepAlive: false, maxSockets: 1 });
+    agent.createConnection = () => socket;
+    return agent;
+  }
+
+  function connectHttpTunnel(socket, authority) {
+    return new Promise((resolve, reject) => {
+      const agent = upstreamAgent(socket);
+      const headers = { host: authority };
+      if (upstreamProxy.authorization) headers['proxy-authorization'] = upstreamProxy.authorization;
+      const request = http.request({ host: upstreamProxy.host, port: upstreamProxy.port, path: authority,
+        method: 'CONNECT', headers, agent, maxHeaderSize: maxHeaderBytes });
+      const timer = setTimeout(() => request.destroy(new Error('Upstream proxy connection timed out')), connectTimeoutMs);
+      timer.unref();
+      request.once('connect', (response, transport, head) => {
+        clearTimeout(timer);
+        agent.destroy();
+        if (response.statusCode !== 200 || transport.destroyed) {
+          transport.destroy();
+          reject(new Error('Upstream proxy connection failed'));
+          return;
+        }
+        if (head.length) transport.unshift(head);
+        resolve(transport);
+      });
+      request.once('error', (error) => {
+        clearTimeout(timer);
+        agent.destroy();
+        reject(error);
+      });
+      request.end();
     });
   }
 
@@ -190,20 +301,28 @@ export async function createTerminalProxyBridge(proxy, options = {}) {
     request.pause();
     request.once('error', () => response.destroy());
     if (response.destroyed || response.writableEnded) return;
-    if (!authorized(request)) return errorResponse(response, 407, 'Proxy authentication required');
+    const authentication = authenticate(request);
+    if (!authentication) return errorResponse(response, 407, 'Proxy authentication required');
     let destination;
     try { destination = destinationFromHttp(request.url); } catch { return errorResponse(response, 400, 'Invalid HTTP destination'); }
     if (closing || activeRequests >= maxRequests) return errorResponse(response, 503, 'Terminal proxy is busy');
+    const grant = grantFor(authentication, destination);
+    const forwardToHttpProxy = !grant && upstreamProxy.type !== 5;
     activeRequests += 1;
     let finished = false;
     let upstreamSocket;
     let outgoing;
     let agent;
+    const releaseDirect = trackDirect(grant, () => {
+      response.destroy();
+      finish();
+    });
     const timeout = setTimeout(() => errorResponse(response, 504, 'Terminal proxy request timed out'), requestTimeoutMs);
     timeout.unref();
     function finish() {
       if (finished) return;
       finished = true;
+      releaseDirect?.();
       clearTimeout(timeout);
       activeRequests -= 1;
       outgoing?.destroy();
@@ -215,15 +334,19 @@ export async function createTerminalProxyBridge(proxy, options = {}) {
     request.once('aborted', () => { response.destroy(); finish(); });
     if (expectContinue) response.writeContinue();
     try {
-      upstreamSocket = await connectUpstream({ host: destination.host, port: destination.port }, (socket) => { upstreamSocket = socket; });
+      upstreamSocket = await connectTransport(destination, grant, (socket) => { upstreamSocket = socket; });
       if (finished || closing || response.destroyed) return upstreamSocket.destroy();
       const headers = strippedHeaders(request.headers);
-      headers.host = destination.hostHeader;
+      if (grant) headers.host = destination.authority;
+      else if (forwardToHttpProxy) headers.host ??= destination.authority;
+      else headers.host = destination.hostHeader;
+      if (forwardToHttpProxy && upstreamProxy.authorization) headers['proxy-authorization'] = upstreamProxy.authorization;
       delete headers.expect;
-      agent = new http.Agent({ keepAlive: false, maxSockets: 1 });
-      agent.createConnection = () => upstreamSocket;
+      agent = upstreamAgent(upstreamSocket);
       outgoing = http.request({
-        host: destination.host, port: destination.port, path: destination.path,
+        host: forwardToHttpProxy ? upstreamProxy.host : destination.host,
+        port: forwardToHttpProxy ? upstreamProxy.port : destination.port,
+        path: forwardToHttpProxy ? request.url : destination.path,
         method: request.method, headers, agent, maxHeaderSize: maxHeaderBytes,
       });
       outgoing.once('error', () => errorResponse(response, 502, 'Upstream proxy request failed'));
@@ -265,25 +388,31 @@ export async function createTerminalProxyBridge(proxy, options = {}) {
   });
   server.on('upgrade', (_request, socket) => socketErrorResponse(socket, 501, 'HTTP upgrade is unsupported'));
   server.on('connect', (request, socket, head) => {
-    if (!authorized(request)) return socketErrorResponse(socket, 407, 'Proxy authentication required');
+    const authentication = authenticate(request);
+    if (!authentication) return socketErrorResponse(socket, 407, 'Proxy authentication required');
     let destination;
     try { destination = destinationFromConnect(request.url); } catch { return socketErrorResponse(socket, 400, 'Invalid CONNECT destination'); }
     if (closing || activeRequests >= maxRequests) return socketErrorResponse(socket, 503, 'Terminal proxy is busy');
+    const grant = grantFor(authentication, destination);
     activeRequests += 1;
     let finished = false;
     let established = false;
     let upstreamSocket;
+    const releaseDirect = trackDirect(grant, finish);
     function finish() {
       if (finished) return;
       finished = true;
+      releaseDirect?.();
       activeRequests -= 1;
       upstreamSocket?.destroy();
       socket.destroy();
     }
     socket.once('close', finish);
     socket.once('end', () => { if (!established) finish(); });
-    void connectUpstream(destination, (upstream) => { upstreamSocket = upstream; }).then((upstream) => {
-      upstreamSocket = upstream;
+    async function connect() {
+      const upstream = await connectTransport(destination, grant, (transport) => { upstreamSocket = transport; });
+      if (finished || closing || socket.destroyed) return upstream.destroy();
+      if (!grant && upstreamProxy.type !== 5) await connectHttpTunnel(upstream, destination.authority);
       if (finished || closing || socket.destroyed) return upstream.destroy();
       established = true;
       upstream.once('error', finish);
@@ -295,7 +424,8 @@ export async function createTerminalProxyBridge(proxy, options = {}) {
       if (head.length) upstream.write(head);
       socket.pipe(upstream);
       upstream.pipe(socket);
-    }, () => socketErrorResponse(socket, 502, 'Upstream proxy connection failed'));
+    }
+    void connect().catch(() => socketErrorResponse(socket, 502, 'Upstream proxy connection failed'));
   });
 
   await new Promise((resolve, reject) => {
@@ -307,8 +437,10 @@ export async function createTerminalProxyBridge(proxy, options = {}) {
   });
   const port = server.address().port;
   return Object.freeze({
-    url: `http://${username}:${password}@127.0.0.1:${port}`,
+    url: sessionCredentials.url(port),
     host: '127.0.0.1', port,
+    ...(allowHostGrants ? { setGrantedHosts } : {}),
+    ...(upstreamOnlyCredentials ? { upstreamOnlyUrl: upstreamOnlyCredentials.url(port) } : {}),
     close() {
       if (!closePromise) {
         closing = true;

@@ -10,12 +10,17 @@ import { readFileSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { anyTlsSettings, anyTlsCoreConfig, managedProxySettings, proxyCoreConfig, ProxyCoreManager, probeCoreListener, PROXY_CORE_VERSION, PROXY_CORE_BOOTSTRAP_DNS,
   physicalInterfaceFromRoute, detectMacPhysicalInterface, bootstrapLocalAddress } from '../electron/proxy-core-manager.mjs';
+import { createNetworkRecoveryMonitor } from '../electron/network-recovery.mjs';
 
 const node = (extra = {}) => ({ id: 'fixture-node', protocol: 'anytls', host: 'node.example.test', port: 443,
   password: 'only-the-owned-config-may-contain-this-secret', serverName: 'tls.example.test',
   skipCertVerify: false, clientFingerprint: 'chrome', ...extra });
 const code = expected => error => error.code === expected;
 const deferred = () => { let resolve; const promise = new Promise(r => { resolve = r; }); return { promise, resolve }; };
+const assertSameListener = (actual, original) => {
+  assert.equal(actual.port, original.port);
+  assert.equal(actual.username === original.username && actual.password === original.password, true, 'reused listener credentials');
+};
 
 async function fixture(t, overrides = {}) {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'envara-proxy-core-test-'));
@@ -336,13 +341,18 @@ test('crash recovery restores the exact same private listener and emits only saf
   const events = [];
   const { manager, calls } = await fixture(t, { onChange: event => { if (event) events.push(event); } });
   const original = await manager.ensure(node());
+  const running = manager.runningRoute(node().id);
+  assert.deepEqual(running.proxy, original);
   const crashed = manager.routes.get(node().id);
   calls[0].child.exitCode = 1; calls[0].child.emit('exit', 1);
+  assert.equal(manager.runningRoute(node().id), null);
   assert.deepEqual(crashed.recoveryWire, original); assert.equal(crashed.wire, null);
   await crashed.cleanupPromise;
   assert.deepEqual(await dirs(manager), []);
   const restored = await manager.ensure(node());
   assert.deepEqual(restored, original); assert.equal(calls.length, 2);
+  assert.notEqual(manager.runningRoute(node().id).managedRoute.routeIdentity, running.managedRoute.routeIdentity,
+    'Listener reuse does not preserve the core identity after a restart.');
   assert.equal(calls[1].config['mixed-port'], original.port);
   assert.deepEqual(calls[1].config.authentication, [`${original.username}:${original.password}`]);
   assert.equal(crashed.recoveryWire, null); assert.equal(manager.routes.get(node().id).recoveryWire, null);
@@ -373,6 +383,75 @@ test('an occupied old listener rejects recovery without switching ports and keep
   const pending = manager.routes.get(node().id);
   await manager.close(); assert.equal(pending.recoveryWire, null); assert.equal(pending.wire, null);
   assert.equal(manager.routes.size, 0);
+});
+
+test('automatic route attempts are serialized and back off at most 60 seconds when recovery still fails', async t => {
+  const attempts = [], first = deferred();
+  const a = node({ id: 'first', host: '127.0.0.1' }), b = node({ id: 'second', host: '127.0.0.1' });
+  let now = 0, operation, firstPort;
+  const { manager, calls } = await fixture(t, {
+    nowMs: () => now,
+    verifyRecoveryPort: async port => {
+      if (port === firstPort) throw new Error('fixture port busy');
+    },
+    recheckRecoveredProxy(id, recovery, signal) {
+      attempts.push({ id, now });
+      operation = (async () => {
+        if (attempts.length === 1) await first.promise;
+        await manager.ensure(id === a.id ? a : b, { recovery, signal });
+        return { ok: true };
+      })();
+      return operation;
+    },
+  });
+  firstPort = (await manager.ensure(a)).port;
+  await manager.ensure(b);
+  calls[0].child.emit('exit', 1); calls[1].child.emit('exit', 1);
+  manager.pollRecovery(false);
+  const poll = value => { now = value; manager.pollRecovery(true); };
+  poll(2000); poll(4000); poll(6000);
+  assert.deepEqual(attempts, [{ id: a.id, now: 4000 }], 'second route waits for the active attempt');
+  first.resolve();
+  await assert.rejects(operation, code('PROXY_CORE_RECOVERY_FAILED'));
+  const failed = manager.recoverySnapshot(a);
+  assert.equal(failed.status, 'failed');
+  assert.equal(failed.attempts, 1);
+  poll(8000); await operation;
+  assert.deepEqual(attempts.at(-1), { id: b.id, now: 8000 });
+  assert.equal(manager.recoverySnapshot(b).status, 'recovered');
+
+  for (const time of [10000, 18000, 34000, 66000, 126000, 186000]) {
+    const count = attempts.length;
+    poll(time - 1); assert.equal(attempts.length, count);
+    poll(time); await assert.rejects(operation, code('PROXY_CORE_RECOVERY_FAILED'));
+    assert.deepEqual(attempts.at(-1), { id: a.id, now: time });
+  }
+  assert.equal(calls.length, 3, 'a busy listener never spawns a core on another port');
+  assert.equal(manager.routes.get(a.id).recoveryWire.port, firstPort);
+});
+
+test('release or quit while an automatic restart is in progress cancels startup on the old wire', async t => {
+  for (const action of ['release', 'quit']) await t.test(action, async t => {
+    let now = 0, operation;
+    const starting = deferred(), finish = deferred();
+    const proxy = node({ host: '127.0.0.1' });
+    const { manager, calls } = await fixture(t, {
+      nowMs: () => now,
+      verifyRecoveryPort: async () => { starting.resolve(); await finish.promise; },
+      recheckRecoveredProxy: (_id, recovery, signal) => (operation = manager.ensure(proxy, { recovery, signal })),
+    });
+    await manager.ensure(proxy);
+    calls[0].child.emit('exit', 1);
+    const poll = value => { now = value; manager.pollRecovery(true); };
+    poll(2000); poll(4000); await starting.promise;
+    const rejected = assert.rejects(operation, code('PROXY_CORE_CANCELLED'));
+    const close = action === 'quit' ? manager.close() : manager.release(proxy.id);
+    finish.resolve(); await rejected; await close;
+    poll(6000); poll(8000);
+    assert.equal(calls.length, 1);
+    assert.equal(manager.recoverySnapshot(proxy), null);
+    assert.equal(manager.runningRoute(proxy.id), null);
+  });
 });
 
 test('port collisions retry with fresh credentials but startup timeouts remove every attempted route', async t => {
@@ -478,15 +557,17 @@ test('failed, unsafe or cancelled bootstrap answers reject before a core config 
   await assert.rejects(cancelled.manager.ensure(node(), { signal: controller.signal }), code('PROXY_CORE_CANCELLED')); assert.equal(cancelled.calls.length, 0);
 });
 
-test('bootstrap binds only the validated physical IPv4 source and never expands IP or loopback fixtures', async t => {
+test('bootstrap DNS binds only to a validated physical IPv4 source and skips IP literals and loopback', async t => {
   const interfaces = { en0: [{ family: 'IPv6', address: '2001:db8::1', internal: false }, { family: 'IPv4', address: '192.0.2.10', internal: false }],
     lo0: [{ family: 'IPv4', address: '127.0.0.1', internal: true }] };
   assert.equal(bootstrapLocalAddress('en0', interfaces), '192.0.2.10');
   for (const name of ['lo0', 'utun6', 'en9', 'en0#evil']) assert.throws(() => bootstrapLocalAddress(name, interfaces), code('PROXY_CORE_INTERFACE_UNAVAILABLE'));
   assert.throws(() => bootstrapLocalAddress('en0', { en0: interfaces.en0.slice(0, 1) }), code('PROXY_CORE_INTERFACE_UNAVAILABLE'));
-  for (const host of ['127.0.0.1', 'localhost', '::1', '93.184.215.14']) {
-    const { manager, calls } = await fixture(t, { platform: 'darwin', resolveBootstrapHost: async () => { throw new Error('unexpected-bootstrap'); }, bootstrapAddress: () => { throw new Error('unexpected-address'); } });
-    await manager.ensure(node({ host })); assert.equal(calls[0].config.proxies[0].server, host);
+  const ipv6Only = { en0: interfaces.en0.slice(0, 1) };
+  const { manager, calls } = await fixture(t, { platform: 'darwin', resolveBootstrapHost: async () => { throw new Error('unexpected-bootstrap'); },
+    bootstrapAddress: (name, _interfaces, options) => bootstrapLocalAddress(name, ipv6Only, options) });
+  for (const host of ['127.0.0.1', 'localhost', '::1', '93.184.215.14', '2001:db8::2']) {
+    await manager.ensure(node({ id: host, host })); assert.equal(calls.at(-1).config.proxies[0].server, host);
   }
   assert.throws(() => anyTlsCoreConfig(anyTlsSettings(node()), { port: 40000, username: 'owned', password: 'local' }, { resolvedServer: '198.18.0.1' }), code('PROXY_CORE_BOOTSTRAP_UNAVAILABLE'));
 });
@@ -531,10 +612,106 @@ test('listener readiness proves randomized credentials without sending an outbou
   assert.equal(received[1][0], 1); assert.equal(received[3][0], 1);
 });
 
-test('same Wi-Fi interface with a new DHCP address refreshes HTTP binding without replacing the running route', async t => {
+test('observed reconnection and resume restart running cores on their original authenticated listeners', async t => {
+  const events = [], verifiedPorts = [];
+  const { manager, calls } = await fixture(t, { platform: 'darwin',
+    onChange: event => { if (event) events.push(event); },
+    verifyRecoveryPort: async port => { verifiedPorts.push(port); } });
+  const proxies = [node(), node({ id: 'socks', protocol: 'socks5', username: 'fixture' })];
+  const wires = [];
+  for (const proxy of proxies) wires.push(await manager.ensure(proxy));
+  let online = true, vpn = false, operation;
+  const powerMonitor = new EventEmitter();
+  const monitor = createNetworkRecoveryMonitor({ powerMonitor, isOnline: () => online, retryDelaysMs: [],
+    timers: { setInterval() {}, clearInterval() {} },
+    interfaces: () => ({ en0: [{ family: 'IPv4', address: '192.0.2.10' }],
+      ...(vpn ? { utun4: [{ family: 'IPv4', address: '198.51.100.10' }] } : {}) }),
+    recover: options => (operation = manager.recoverNetwork(options)),
+    onPoll: (...args) => manager.pollRecovery(...args),
+  });
+  t.after(() => monitor.close());
+
+  vpn = true; monitor.check(); await operation;
+  online = false; monitor.check(); await operation;
+  assert.equal(calls.length, 2, 'VPN-only signature changes and offline observation keep the cores');
+  const assertRestart = async trigger => {
+    const previousChildren = calls.slice(-proxies.length);
+    const expectedSpawns = calls.length + proxies.length;
+    events.length = 0;
+    trigger();
+    assert.deepEqual(await operation, { ok: true });
+    assert.equal(calls.length, expectedSpawns);
+    assert.deepEqual(events, proxies.flatMap(({ id }) => [{ id, status: 'stopped' }, { id, status: 'running' }]));
+    for (const [index, proxy] of proxies.entries()) {
+      assertSameListener(manager.runningRoute(proxy.id).proxy, wires[index]);
+      assert.deepEqual(previousChildren[index].child.kills, ['SIGTERM']);
+    }
+  };
+  online = true;
+  await assertRestart(() => monitor.check());
+  await assertRestart(() => powerMonitor.emit('resume'));
+  const ports = wires.map(wire => wire.port);
+  assert.deepEqual(verifiedPorts, [...ports, ...ports]);
+
+  monitor.retryNow(); await operation;
+  await manager.recoverNetwork({ retry: true, networkTransition: 2 });
+  assert.equal(calls.length, 6, 'manual checks and retries with no pending transition keep the cores');
+});
+
+test('a changed physical source or interface restarts a literal AnyTLS node and SOCKS5 on the same listener', async t => {
+  let interfaceName = 'en0', address = '192.0.2.10';
+  const { manager, calls } = await fixture(t, { platform: 'darwin',
+    detectInterface: async () => interfaceName, bootstrapAddress: () => address,
+    verifyRecoveryPort: async () => {},
+    resolveBootstrapHost: async () => { throw new Error('IP literal must not resolve'); } });
+  const proxies = [node({ host: '93.184.215.14' }), node({ id: 'socks', protocol: 'socks5', host: '93.184.215.15', username: 'fixture' })];
+  const wires = [];
+  for (const proxy of proxies) wires.push(await manager.ensure(proxy));
+
+  address = '198.51.100.20';
+  assert.deepEqual(await manager.recoverNetwork(), { ok: true });
+  assert.equal(calls.length, 4);
+  interfaceName = 'en1';
+  assert.deepEqual(await manager.recoverNetwork(), { ok: true });
+  assert.equal(calls.length, 6);
+  for (const [index, proxy] of proxies.entries()) {
+    assertSameListener(manager.runningRoute(proxy.id).proxy, wires[index]);
+    assert.equal(calls[4 + index].config.proxies[0]['interface-name'], 'en1');
+  }
+});
+
+test('a superseding observation finishes the same transition without restarting healthy replacements', async t => {
+  const entered = deferred(), released = deferred();
+  let pausePort;
+  const { manager, calls } = await fixture(t, { verifyRecoveryPort: async port => {
+    if (port !== pausePort) return;
+    pausePort = null; entered.resolve(); await released.promise;
+  } });
+  const proxies = ['first', 'second', 'third'].map(id => node({ id, host: '127.0.0.1' }));
+  const wires = [];
+  for (const proxy of proxies) wires.push(await manager.ensure(proxy, { recoverable: false }));
+  pausePort = wires[1].port;
+  const controller = new AbortController();
+  const interrupted = manager.recoverNetwork({ networkTransition: 1, signal: controller.signal });
+  await entered.promise;
+  controller.abort();
+  const superseding = manager.recoverNetwork({ networkTransition: 1 });
+  released.resolve();
+
+  assert.deepEqual(await interrupted, { ok: false });
+  assert.deepEqual(await superseding, { ok: true });
+  assert.equal(calls.length, 6, 'each core starts exactly one successful replacement');
+  for (const [index, proxy] of proxies.entries()) {
+    assertSameListener(manager.runningRoute(proxy.id).proxy, wires[index]);
+    assert.equal(manager.routes.get(proxy.id).recoverable, false);
+  }
+});
+
+test('same Wi-Fi interface with a new DHCP address replaces the core and HTTP bridge on the old core listener', async t => {
   let address = '192.0.2.10', online = true, resolutions = 0;
   const { manager, calls, bridges } = await fixture(t, { platform: 'darwin', bootstrapAddress: () => address,
     detectInterface: async () => { if (!online) throw new Error('fixture offline'); return 'en0'; },
+    verifyRecoveryPort: async () => {},
     resolveBootstrapHost: async () => { resolutions++; return resolutions === 1 ? '93.184.215.14' : '93.184.215.15'; } });
   const proxy = { id: 'moving-http', protocol: 'https', host: 'node.example.test', port: 443 };
   const wire = await manager.ensure(proxy), identity = manager.routingIdentity(proxy.id);
@@ -544,29 +721,34 @@ test('same Wi-Fi interface with a new DHCP address refreshes HTTP binding withou
   assert.equal(calls.length, 1); assert.equal(bridges[0].closes, 0);
   online = true; address = '198.51.100.20';
   assert.deepEqual(await manager.recoverNetwork(), { ok: true });
-  assert.deepEqual(bridges[0].updates, [{ localAddress: address, upstreamAddress: '93.184.215.15' }]);
-  assert.deepEqual(await manager.ensure(proxy), wire);
-  assert.deepEqual(manager.routingIdentity(proxy.id), identity);
-  assert.equal(calls.length, 1); assert.equal(bridges[0].closes, 0); assert.equal(calls[0].child.kills.length, 0);
+  assert.equal(bridges[1].options.localAddress, address);
+  assert.equal(bridges[1].options.upstreamAddress, '93.184.215.15');
+  assertSameListener(await manager.ensure(proxy), wire);
+  assert.notEqual(manager.routingIdentity(proxy.id).coreGeneration, identity.coreGeneration);
+  assert.equal(calls.length, 2); assert.equal(bridges[0].closes, 1); assert.deepEqual(calls[0].child.kills, ['SIGTERM']);
   assert.equal(resolutions, 2, 'unchanged source address does not resolve or rebuild again');
 });
 
-test('failed source refresh remains retryable on the same listener and does not discard existing route', async t => {
+test('failed replacement bootstrap retains the old listener for retry without keeping the stale core', async t => {
   let address = '192.0.2.10', resolveWorks = true;
   const { manager, calls, bridges } = await fixture(t, { platform: 'darwin', bootstrapAddress: () => address,
+    verifyRecoveryPort: async () => {},
     resolveBootstrapHost: async () => { if (!resolveWorks) throw new Error('fixture DNS offline'); return '93.184.215.14'; } });
   const proxy = { id: 'moving-http-dns', protocol: 'http', host: 'node.example.test', port: 8080 };
   const wire = await manager.ensure(proxy);
   address = '198.51.100.20'; resolveWorks = false;
   assert.deepEqual(await manager.recoverNetwork(), { ok: false });
-  assert.equal(bridges[0].updates.length, 0); assert.equal(bridges[0].closes, 0);
+  assert.equal(bridges[0].closes, 1); assert.equal(manager.runningRoute(proxy.id), null);
+  const failed = manager.routes.get(proxy.id);
+  assert.equal(failed.status, 'failed');
+  assertSameListener(failed.recoveryWire, wire);
   resolveWorks = true;
-  assert.deepEqual(await manager.recoverNetwork(), { ok: true });
-  assert.deepEqual(await manager.ensure(proxy), wire); assert.equal(calls.length, 1);
-  assert.equal(bridges[0].updates.length, 1);
+  assert.deepEqual(await manager.recoverNetwork({ retry: true }), { ok: true });
+  assertSameListener(manager.runningRoute(proxy.id).proxy, wire);
+  assert.equal(calls.length, 2); assert.equal(bridges[1].options.localAddress, address);
 });
 
-test('rejoining the same address refreshes pinned node DNS once and retries leave healthy bridges intact', async t => {
+test('a refresh with the same physical binding updates pinned node DNS and retries leave healthy bridges intact', async t => {
   let address = '192.0.2.10', failure = false, answer = '93.184.215.14';
   const { manager, calls, bridges } = await fixture(t, { platform: 'darwin', bootstrapAddress: () => address,
     resolveBootstrapHost: async host => { if (failure && host === 'failed.example.test') throw new Error('fixture unreachable'); return answer; } });

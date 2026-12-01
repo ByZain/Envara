@@ -27,6 +27,7 @@
 #include <grp.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
 #include <spawn.h>
 #include <time.h>
 #include <errno.h>
@@ -213,6 +214,137 @@ static int root_process(const struct envara_identity *expected,const char *path,
     if(expected->pid<2||envara_identity_read(expected->pid,&now)||now.birth_seconds!=expected->birth_seconds||now.birth_microseconds!=expected->birth_microseconds||
         !envara_identity_matches(&now,0,0)||(parent&&now.parent_pid!=parent)||proc_pidpath(now.pid,actual,sizeof(actual))<=0||strcmp(path,actual)||!envara_root_owned_executable(path)||envara_gui_acl_free(path))return 0;return 1;
 }
+static NSDictionary *dictionary(id value) {
+    return [value isKindOfClass:[NSDictionary class]] ? value : nil;
+}
+static int reclaim_stop_matches(NSDictionary *record, NSDictionary *lease, const char *lease_hash) {
+    NSDictionary *application = dictionary(record[@"application"]);
+    NSDictionary *steps = dictionary(application[@"cleanupStepCompletions"]);
+    NSDictionary *termination = dictionary(application[@"channelTermination"]);
+    NSDictionary *hook = dictionary(record[@"rootHook"]);
+    NSDictionary *reference = dictionary(record[@"ownedPFReference"]);
+    NSDictionary *transport = dictionary(application[@"transport"]);
+    uint64_t supervisor, controller, exit_code;
+    if (![record[@"schema"] isEqual:@"envara.macos-pf-owned-registry/v1"] ||
+        ![record[@"runId"] isEqual:lease[@"runId"]] ||
+        !number(record[@"supervisorPid"], &supervisor) || !number(lease[@"controllerPid"], &controller) || supervisor != controller ||
+        ![record[@"phase"] isEqual:@"stopping"] ||
+        !boolean(hook[@"verified"], 1) || !boolean(hook[@"removed"], 1) || !boolean(hook[@"receiptRetired"], 1) ||
+        ![hook[@"lease"] isEqual:lease[@"rootHookLease"]] || !boolean(reference[@"released"], 1) ||
+        !boolean(application[@"ownedResourcesReclaimed"], 1) ||
+        ![application[@"leaseSHA256"] isEqual:[NSString stringWithUTF8String:lease_hash]]) return 0;
+    for (NSString *key in @[@"environmentId", @"registrationId", @"versionId"])
+        if (![application[key] isEqual:lease[key]]) return 0;
+    for (NSString *key in @[@"stoppingConfirmed", @"transportReleased", @"transportExited", @"referenceReleased", @"hookRetired", @"groupsRemoved"])
+        if (!boolean(steps[key], 1)) return 0;
+    return boolean(steps[@"leaseRetired"], 0) && boolean(termination[@"exited"], 1) &&
+        number(termination[@"exitCode"], &exit_code) && exit_code == 0 && termination[@"exitSignal"] == NSNull.null &&
+        boolean(termination[@"transportAckVerified"], 1) && boolean(termination[@"channelPoisoned"], 0) &&
+        [transport[@"schema"] isEqual:@ENVARA_APP_TRANSPORT_PROTOCOL] && [transport[@"runId"] isEqual:lease[@"runId"]] &&
+        [transport[@"environmentId"] isEqual:lease[@"environmentId"]];
+}
+static int stopped_transport_absent(NSDictionary *transport) {
+    for (NSString *key in @[@"keeperPID", @"corePID", @"frontPID"]) {
+        uint64_t pid;
+        if (!number(transport[key], &pid) || pid < 2 || pid > INT32_MAX ||
+            kill((pid_t)pid, 0) != -1 || errno != ESRCH) return 0;
+    }
+    return 1;
+}
+static int same_named_record(int parent, const char *name, int fd, const struct stat *expected) {
+    struct stat held, named;
+    return !fstat(fd, &held) && !fstatat(parent, name, &named, AT_SYMLINK_NOFOLLOW) &&
+        same_stat(&held, expected) && same_stat(&held, &named);
+}
+/* Reuse the sealed lease and existing exclusive run registry. The root
+ * controller records its verified native release and transport exit before
+ * removing the owned realm. The exact controller, its private records and
+ * native process/journal absence must still agree while that run owns custody.
+ * This operation never opens PF, allocates a group or creates runtime files. */
+static int reclaim_authorized(const char *registration, const char *version, const char *run) {
+    struct envara_identity own, controller = {0};
+    if (getuid() || geteuid() || envara_identity_read(getpid(), &own) || !root_process(&own, ENVARA_GUI_NATIVE_PATH, 0))
+        return 0;
+    int authorized = 0, runtime = -1, run_fd = -1, lock_fd = -1, lease_fd = -1, record_fd = -1;
+    struct stat runtime_identity, lock_identity, run_identity, lease_identity, record_identity, journal;
+    char *lease_bytes = NULL, *lock_bytes = NULL, *record_bytes = NULL;
+    size_t lease_size, lock_size, record_size;
+    runtime = safe_directory(RUNTIME, 0700);
+    if (runtime < 0 || fstat(runtime, &runtime_identity)) goto done;
+    run_fd = openat(runtime, run, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (run_fd < 0 || secure_object(run_fd, 1, 0700) || fstat(run_fd, &run_identity) ||
+        read_private(runtime, "registry.lock", LEASE_LIMIT, 0600, &lock_fd, &lock_identity, &lock_bytes, &lock_size) ||
+        read_private(run_fd, "app-bound-lease.json", LEASE_LIMIT, 0600, &lease_fd, &lease_identity, &lease_bytes, &lease_size) ||
+        read_private(runtime, "registry.json", RECORD_LIMIT, 0600, &record_fd, &record_identity, &record_bytes, &record_size)) goto done;
+    NSDictionary *lease = decode(lease_bytes, lease_size);
+    NSDictionary *lock = decode(lock_bytes, lock_size);
+    NSDictionary *record = decode(record_bytes, record_size);
+    uint64_t pid, lock_pid, gid, lease_boot, now, boot;
+    if (!lease_shape(lease) || !equal_uuid(lease[@"runId"], run) || !equal_uuid(lease[@"registrationId"], registration) ||
+        !equal_uuid(lease[@"versionId"], version) || !equal_uuid(lock[@"runId"], run) ||
+        !number(lease[@"controllerPid"], &pid) || pid != (uint64_t)own.parent_pid || !number(lock[@"pid"], &lock_pid) ||
+        lock_pid != pid || !number(lease[@"gid"], &gid) || !number(lease[@"bootTimeSeconds"], &lease_boot) ||
+        clock_values(&now, &boot) || boot != lease_boot) goto done;
+    controller.pid = (pid_t)pid;
+    char lease_hash[65];
+    sha(lease_bytes, lease_size, lease_hash);
+    if (!birth_parse(lease[@"controllerBirth"], &controller) || !root_process(&controller, INSTALL "/node", 0) ||
+        !reclaim_stop_matches(record, lease, lease_hash)) goto done;
+    errno = 0;
+    if (getgrgid((gid_t)gid) || errno ||
+        fstatat(run_fd, "app-filter-events", &journal, AT_SYMLINK_NOFOLLOW) != -1 || errno != ENOENT ||
+        !stopped_transport_absent(record[@"application"][@"transport"]) ||
+        envara_app_scope_gid_absent((gid_t)gid) != 1) goto done;
+    int current = safe_directory(RUNTIME, 0700);
+    struct stat named_runtime;
+    authorized = current >= 0 && !fstat(current, &named_runtime) && same_stat(&runtime_identity, &named_runtime) &&
+        same_named_record(runtime, run, run_fd, &run_identity) &&
+        same_named_record(runtime, "registry.lock", lock_fd, &lock_identity) &&
+        same_named_record(runtime, "registry.json", record_fd, &record_identity) &&
+        same_named_record(run_fd, "app-bound-lease.json", lease_fd, &lease_identity) &&
+        getppid() == controller.pid && root_process(&controller, INSTALL "/node", 0);
+    if (current >= 0) close(current);
+done:
+    if (runtime >= 0) close(runtime);
+    if (run_fd >= 0) close(run_fd);
+    if (lock_fd >= 0) close(lock_fd);
+    if (lease_fd >= 0) close(lease_fd);
+    if (record_fd >= 0) close(record_fd);
+    free(lease_bytes);
+    free(lock_bytes);
+    free(record_bytes);
+    return authorized;
+}
+int envara_app_native_reclaim_command(int argc, char **argv) {
+    int error = EINVAL;
+    const char *registration = "", *version = "";
+    struct envara_app_reclaim_result result = {.reason = "request-invalid"};
+    if (argc == 5 && argv && uuid(argv[2]) && uuid(argv[3]) && uuid(argv[4])) {
+        registration = argv[2];
+        version = argv[3];
+        error = EACCES;
+        result.reason = "stop-unconfirmed";
+        @autoreleasepool {
+            if (reclaim_authorized(registration, version, argv[4])) {
+                struct envara_app_registry registry = {.fd = -1};
+                result.reason = "registry-uncertain";
+                int status = envara_app_registry_open(&registry, NULL, 0, 0);
+                if (!status) status = envara_app_registry_reclaim(&registry, registration, version, NULL, &result);
+                error = status ? (errno ? errno : EIO) : 0;
+                envara_app_registry_close(&registry);
+            }
+        }
+    }
+    if (error < 0 || error > 1024 || !result.reason) {
+        error = EIO;
+        result.reason = "registry-uncertain";
+    }
+    printf("{\"schema\":1,\"ok\":%s,\"error\":%d,\"registrationId\":\"%s\",\"versionId\":\"%s\","
+        "\"bytesReclaimed\":%llu,\"generationsReclaimed\":%u,\"generationsRetained\":%u,\"reason\":\"%s\"}\n",
+        error ? "false" : "true", error, registration, version, (unsigned long long)result.bytes_reclaimed,
+        result.generations_reclaimed, result.generations_retained, result.reason);
+    return error ? 1 : 0;
+}
 static int registered_app(struct envara_app_native_factory *f) {
     struct envara_app_registry store;struct envara_app_registration actual;
     if(envara_app_registry_open(&store,NULL,0,0))return 0;
@@ -293,10 +425,10 @@ static int load_bound(struct envara_app_native_factory *f,const char *run,const 
     sha(f->lease_bytes,f->lease_size,f->plan.lease_sha256);
     if(!registry_matches(f,l))return refuse(EACCES);return 0;
 }
-static int load(struct envara_app_native_factory *f,const char *run,const char *env) {
+static int load(struct envara_app_native_factory *f,const char *run,const char *env,int verify_registration) {
     if(!envara_app_family_available())return refuse(ENOTSUP);
     if(load_bound(f,run,env))return -1;
-    if(!registered_app(f)||!native_hash(f->plan.native_sha256))return refuse(EACCES);return 0;
+    if((verify_registration&&!registered_app(f))||!native_hash(f->plan.native_sha256))return refuse(EACCES);return 0;
 }
 static void dispose(struct envara_app_native_factory *f) {
     if(!f)return;
@@ -308,10 +440,16 @@ static void dispose(struct envara_app_native_factory *f) {
 static struct envara_app_native_factory *allocate(void) {
     struct envara_app_native_factory *f=calloc(1,sizeof(*f));if(f){f->owner=getpid();f->lease_fd=f->lock_fd=f->run_fd=f->runtime_fd=f->pf_fd=f->journal_fd=-1;for(size_t i=0;i<32;i++)f->journal_file_fds[i]=-1;f->journal_entries_trusted=1;}return f;
 }
-int envara_app_native_preflight(const char *run,const char *env,struct envara_app_native_preflight *out) {
+static int native_preflight(const char *run,const char *env,struct envara_app_native_preflight *out,int verify_registration) {
     envara_app_native_failure_begin();
     native_failure_reason="NATIVE_CONTEXT_LOAD_REFUSED";
-    if(!out)return refuse(EINVAL);@autoreleasepool {struct envara_app_native_factory *f=allocate();if(!f)return -1;int status=load(f,run,env),error=errno;if(!status)*out=f->plan;dispose(f);errno=error;return status;}
+    if(!out)return refuse(EINVAL);@autoreleasepool {struct envara_app_native_factory *f=allocate();if(!f)return -1;int status=load(f,run,env,verify_registration),error=errno;if(!status)*out=f->plan;dispose(f);errno=error;return status;}
+}
+int envara_app_native_preflight(const char *run,const char *env,struct envara_app_native_preflight *out) {
+    return native_preflight(run,env,out,1);
+}
+int envara_app_native_transport_preflight(const char *run,const char *env,struct envara_app_native_preflight *out) {
+    return native_preflight(run,env,out,0);
 }
 int envara_app_native_abort_plan(const char *run,const char *env,struct envara_app_native_preflight *out,
                                 char *hook,size_t capacity,size_t *length) {
@@ -757,7 +895,7 @@ int envara_app_native_factory_open(const struct envara_app_native_owned_context 
         struct envara_app_native_factory *f=allocate();if(!f)return -1;int error=EACCES;
 #define OPEN_SYSCALL(reason,condition) do { if(condition){error=errno?errno:EIO;native_failure_reason=reason;goto failed;} } while(0)
 #define OPEN_REQUIRE(reason,condition) do { if(!(condition)){error=EACCES;native_failure_reason=reason;goto failed;} } while(0)
-        OPEN_SYSCALL("NATIVE_CONTEXT_LOAD_REFUSED",load(f,owned->run_id,owned->environment_id));f->owned=*owned;
+        OPEN_SYSCALL("NATIVE_CONTEXT_LOAD_REFUSED",load(f,owned->run_id,owned->environment_id,1));f->owned=*owned;
         OPEN_REQUIRE("NATIVE_CONTROLLER_BINDING_REFUSED",!memcmp(&owned->controller,&f->plan.controller,sizeof(owned->controller)));
         OPEN_SYSCALL("NATIVE_ORIGINAL_SOCKET_REFUSED",fstat(owned->original_utun_fd,&f->utun_identity)||fstat(owned->original_listener_fd,&f->listener_identity));
         OPEN_REQUIRE("NATIVE_LISTENER_CREDENTIAL_REFUSED",f->listener_identity.st_uid==0&&f->listener_identity.st_gid==f->plan.realm_gid);

@@ -3,18 +3,20 @@
 #include <libproc.h>
 #include <sys/stat.h>
 #include <sys/file.h>
+#include <sys/proc.h>
 #include <sys/acl.h>
 #include <sys/xattr.h>
 #include <dirent.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-/* No CLI or installed caller exists yet. Fixed compiled callers must resolve
- * records here instead of trusting wire manifests. No launch/resume/GC API. */
+/* Fixed compiled callers resolve records here instead of trusting wire
+ * manifests. A resolved registration alone never confers launch authority. */
 enum { DESCRIPTOR = 1, INTENT = 2, COMMIT = 3, RETIRED = 4 };
 struct disk_record {
     char magic[8];
@@ -25,6 +27,29 @@ struct disk_record {
 };
 struct names { char **items; size_t count; };
 struct copy_limits { uint64_t bytes; size_t entries; char bundle[PATH_MAX]; };
+struct generation {
+    char version[37];
+    uint32_t sequence, committed;
+};
+struct reclaim_target {
+    struct generation generation;
+    uint64_t device, inode, snapshot_inode;
+    int64_t sealed_seconds, sealed_nanoseconds;
+};
+struct reclaim_journal {
+    char magic[8];
+    uint32_t size, owner, fixture_only, count, through_sequence, keep_sequence;
+    char registration[37], keep[37], predecessor[37];
+    uint64_t bytes_reclaimed, generations_reclaimed;
+    struct reclaim_target targets[ENVARA_APP_REGISTRY_MAX_VERSIONS - 1];
+    char checksum[65];
+};
+struct generations {
+    struct generation entries[ENVARA_APP_REGISTRY_MAX_VERSIONS];
+    unsigned count;
+    uint32_t last_sequence, committed_sequence;
+    struct reclaim_journal checkpoint, pending;
+};
 static int refuse(int error) { errno = error; return -1; }
 static int string_ok(const char *s, size_t size) { return s && memchr(s, 0, size) && strnlen(s, size) > 0; }
 static int uuid(const char *s) {
@@ -180,10 +205,11 @@ void envara_app_registry_close(struct envara_app_registry *registry) {
     if (registry && registry->fd >= 0) close(registry->fd);
     if (registry) { memset(registry, 0, sizeof(*registry)); registry->fd = -1; }
 }
-static void record_hash(struct disk_record *record, char out[65]) {
-    unsigned char hash[CC_SHA256_DIGEST_LENGTH]; char saved[65]; memcpy(saved, record->checksum, sizeof(saved));
-    memset(record->checksum, 0, sizeof(record->checksum)); CC_SHA256(record, (CC_LONG)sizeof(*record), hash);
-    memcpy(record->checksum, saved, sizeof(saved));
+static void hash_record(void *record, size_t size, char checksum[65], char out[65]) {
+    unsigned char hash[CC_SHA256_DIGEST_LENGTH]; char saved[65];
+    memcpy(saved, checksum, sizeof(saved));
+    memset(checksum, 0, sizeof(saved)); CC_SHA256(record, (CC_LONG)size, hash);
+    memcpy(checksum, saved, sizeof(saved));
     for (size_t i = 0; i < sizeof(hash); i++) snprintf(out + 2 * i, 3, "%02x", hash[i]); out[64] = 0;
 }
 static void record_init(struct disk_record *record, struct envara_app_registry *registry, unsigned kind, const char *id) {
@@ -203,13 +229,12 @@ static int manifest_shape(const struct envara_gui_manifest *m, int fixture) {
     }
     return 1;
 }
-static int write_record(int parent, const char *name, struct disk_record *record) {
-    record_hash(record, record->checksum);
+static int write_record_bytes(int parent, const char *name, const void *record, size_t size) {
     int fd = openat(parent, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) return -1;
     size_t offset = 0; int error = 0;
-    while (offset < sizeof(*record)) {
-        ssize_t count = write(fd, (char *)record + offset, sizeof(*record) - offset);
+    while (offset < size) {
+        ssize_t count = write(fd, (const char *)record + offset, size - offset);
         if (count < 0 && errno == EINTR) continue;
         if (count <= 0) { error = errno ? errno : EIO; break; } offset += (size_t)count;
     }
@@ -218,18 +243,25 @@ static int write_record(int parent, const char *name, struct disk_record *record
     if (!error && fsync(parent)) error = errno;
     return error ? refuse(error) : 0; // Partial/uncertain records are never removed.
 }
-static int read_record(int parent, const char *name, struct envara_app_registry *registry, unsigned kind, const char *id, struct disk_record *record) {
+static int write_record(int parent, const char *name, struct disk_record *record) {
+    hash_record(record, sizeof(*record), record->checksum, record->checksum);
+    return write_record_bytes(parent, name, record, sizeof(*record));
+}
+static int read_record_bytes(int parent, const char *name, struct envara_app_registry *registry, void *record, size_t size) {
     int fd = openat(parent, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC); if (fd < 0) return -1;
     struct stat before, after, named; int error = 0; size_t offset = 0;
-    if (metadata(fd, registry->owner, 0, 0600, 1) || fstat(fd, &before) || before.st_size != sizeof(*record)) error = EILSEQ;
-    while (!error && offset < sizeof(*record)) {
-        ssize_t count = read(fd, (char *)record + offset, sizeof(*record) - offset);
+    if (metadata(fd, registry->owner, 0, 0600, 1) || fstat(fd, &before) || before.st_size < 0 || (uint64_t)before.st_size != size) error = EILSEQ;
+    while (!error && offset < size) {
+        ssize_t count = read(fd, (char *)record + offset, size - offset);
         if (count < 0 && errno == EINTR) continue;
         if (count <= 0) { error = EIO; break; } offset += (size_t)count;
     }
     if (!error && (fstat(fd, &after) || fstatat(parent, name, &named, AT_SYMLINK_NOFOLLOW) || !same_stat(&before, &after) || !same_stat(&after, &named))) error = ESTALE;
-    close(fd); if (error) return refuse(error);
-    char hash[65]; record_hash(record, hash);
+    close(fd); return error ? refuse(error) : 0;
+}
+static int read_record(int parent, const char *name, struct envara_app_registry *registry, unsigned kind, const char *id, struct disk_record *record) {
+    if (read_record_bytes(parent, name, registry, record, sizeof(*record))) return -1;
+    char hash[65]; hash_record(record, sizeof(*record), record->checksum, hash);
     if (memcmp(record->magic, "EVAPP01", 8) || record->schema != ENVARA_APP_REGISTRY_SCHEMA || record->size != sizeof(*record) ||
         record->kind != kind || record->fixture_only != (unsigned)registry->fixture_only || record->owner != registry->owner ||
         !uuid(record->registration_id) || strcmp(record->registration_id, id) || !memchr(record->checksum, 0, 65) || strcmp(hash, record->checksum) ||
@@ -262,58 +294,170 @@ static int root_inventory(struct envara_app_registry *registry, int *records, in
     }
     free_names(&ids); return valid ? 0 : refuse(EILSEQ);
 }
-static int version_inventory(int fd, struct envara_app_registry *registry, const char *id, unsigned *highest, struct disk_record *latest) {
-    struct names names; if (list(fd, &names, 2 * ENVARA_APP_REGISTRY_MAX_VERSIONS + 2)) return -1;
-    unsigned intents = 0, commits = 0; int descriptor = 0, retired = 0, error = 0;
-    for (size_t i = 0; i < names.count && !error; i++) {
-        const char *name = names.items[i]; unsigned sequence = 0; char suffix[16], expected[32];
-        if (!strcmp(name, "descriptor")) { descriptor++; continue; }
-        if (!strcmp(name, "retired")) { retired++; continue; }
-        if (sscanf(name, "%8u.%15s", &sequence, suffix) != 2 || sequence < 1 || sequence > ENVARA_APP_REGISTRY_MAX_VERSIONS ||
-            (strcmp(suffix, "intent") && strcmp(suffix, "commit"))) { error = EILSEQ; break; }
-        snprintf(expected, sizeof(expected), "%08u.%s", sequence, suffix); if (strcmp(name, expected)) { error = EILSEQ; break; }
-        if (!strcmp(suffix, "intent")) intents |= 1u << (sequence - 1); else commits |= 1u << (sequence - 1);
-    }
-    free_names(&names);
-    if (error || descriptor != 1 || (commits & ~intents)) return refuse(error ? error : EILSEQ);
-    struct disk_record desc; if (read_record(fd, "descriptor", registry, DESCRIPTOR, id, &desc)) return -1;
-    if (retired) { struct disk_record dead; if (read_record(fd, "retired", registry, RETIRED, id, &dead)) return -1; return refuse(ENOENT); }
-    *highest = 0;
-    while (intents & (1u << *highest)) (*highest)++;
-    if (intents != (*highest ? (1u << *highest) - 1 : 0)) return refuse(EILSEQ);
-    char previous[37] = {0};
-    for (unsigned i = 1; i <= *highest; i++) {
-        char name[32]; struct disk_record intent, committed;
-        snprintf(name, sizeof(name), "%08u.intent", i);
-        if (read_record(fd, name, registry, INTENT, id, &intent) || intent.sequence != i || !uuid(intent.version_id) ||
-            strcmp(intent.original.bundle, desc.original.bundle) || strcmp(intent.original.identifier, desc.original.identifier) ||
-            strcmp(intent.original.requirement, desc.original.requirement) || strcmp(intent.previous_version_id, previous)) return refuse(EILSEQ);
-        if (!(commits & (1u << (i - 1)))) return refuse(EINPROGRESS);
-        snprintf(name, sizeof(name), "%08u.commit", i);
-        if (read_record(fd, name, registry, COMMIT, id, &committed) || committed.sequence != i ||
-            strcmp(committed.version_id, intent.version_id) || strcmp(committed.previous_version_id, intent.previous_version_id) ||
-            memcmp(&committed.original, &intent.original, sizeof(intent.original))) return refuse(EILSEQ);
-        strcpy(previous, committed.version_id);
-        if (latest) *latest = committed;
+static void generation_name(char name[32], uint32_t sequence, int committed) {
+    snprintf(name, 32, "%08u.%s", sequence, committed ? "commit" : "intent");
+}
+static int generation_order(const void *left, const void *right) {
+    uint32_t a = ((const struct generation *)left)->sequence, b = ((const struct generation *)right)->sequence;
+    return (a > b) - (a < b);
+}
+static int generation_record(int fd, struct envara_app_registry *registry, const struct disk_record *descriptor,
+                             uint32_t sequence, int committed, struct disk_record *record) {
+    char name[32]; generation_name(name, sequence, committed);
+    if (read_record(fd, name, registry, committed ? COMMIT : INTENT, descriptor->registration_id, record)) return -1;
+    if (record->sequence != sequence || strcmp(record->original.bundle, descriptor->original.bundle) ||
+        strcmp(record->original.identifier, descriptor->original.identifier) ||
+        strcmp(record->original.requirement, descriptor->original.requirement)) return refuse(EILSEQ);
+    return 0;
+}
+static int read_reclaim(int fd, const char *name, struct envara_app_registry *registry, const char *id, struct reclaim_journal *out) {
+    if (read_record_bytes(fd, name, registry, out, sizeof(*out))) return -1;
+    char hash[65]; hash_record(out, sizeof(*out), out->checksum, hash);
+    if (memcmp(out->magic, "EVRECL1", 8) || out->size != sizeof(*out) ||
+        out->fixture_only != (unsigned)registry->fixture_only || out->owner != registry->owner ||
+        !uuid(out->registration) || strcmp(out->registration, id) || !uuid(out->keep) ||
+        (out->predecessor[0] && !uuid(out->predecessor)) || !out->count ||
+        out->count >= ENVARA_APP_REGISTRY_MAX_VERSIONS || out->generations_reclaimed < out->count ||
+        !out->keep_sequence || out->through_sequence < out->keep_sequence ||
+        !memchr(out->checksum, 0, sizeof(out->checksum)) || strcmp(hash, out->checksum)) return refuse(EILSEQ);
+    for (unsigned i = 0; i < out->count; i++) {
+        struct reclaim_target *target = &out->targets[i]; struct generation *g = &target->generation;
+        if (!uuid(g->version) || !strcmp(g->version, out->keep) || !g->sequence || g->sequence > out->through_sequence ||
+            g->sequence == out->keep_sequence || g->committed > 1 ||
+            (g->committed && (g->sequence > out->keep_sequence || !target->snapshot_inode ||
+              target->sealed_seconds <= 0 || target->sealed_nanoseconds < 0 || target->sealed_nanoseconds >= 1000000000)) ||
+            (!target->inode && (target->snapshot_inode || target->device)) ||
+            (i && g->sequence <= out->targets[i - 1].generation.sequence)) return refuse(EILSEQ);
+        for (unsigned j = 0; j < i; j++) if (!strcmp(g->version, out->targets[j].generation.version)) return refuse(EILSEQ);
     }
     return 0;
 }
-static int object_inventory(int object_reg, int reg, struct envara_app_registry *registry, const char *id, unsigned highest) {
-    struct names versions; if (list(object_reg, &versions, ENVARA_APP_REGISTRY_MAX_VERSIONS + 1)) return -1;
-    int error = versions.count != highest ? EILSEQ : 0;
-    for (size_t i = 0; !error && i < versions.count; i++) {
-        if (!uuid(versions.items[i])) { error = EILSEQ; break; }
-        int found = 0;
-        for (unsigned sequence = 1; sequence <= highest; sequence++) {
-            char name[32]; struct disk_record intent; snprintf(name, sizeof(name), "%08u.intent", sequence);
-            if (read_record(reg, name, registry, INTENT, id, &intent)) { error = errno; break; }
-            if (!strcmp(intent.version_id, versions.items[i])) found++;
+static const struct reclaim_target *reclaimed_sequence(const struct reclaim_journal *journal, uint32_t sequence) {
+    for (unsigned i = 0; i < journal->count; i++)
+        if (journal->targets[i].generation.sequence == sequence) return &journal->targets[i];
+    return NULL;
+}
+static int version_inventory(int fd, struct envara_app_registry *registry, const char *id, struct generations *set,
+                             struct disk_record *latest) {
+    struct names names;
+    memset(set, 0, sizeof(*set));
+    if (list(fd, &names, 2 * ENVARA_APP_REGISTRY_MAX_VERSIONS + 4)) return -1;
+    int descriptor = 0, retired = 0, error = 0;
+    struct { uint32_t sequence; unsigned intent, commit; } leaves[ENVARA_APP_REGISTRY_MAX_VERSIONS] = {0};
+    unsigned count = 0;
+    for (size_t i = 0; i < names.count && !error; i++) {
+        const char *name = names.items[i];
+        if (!strcmp(name, "descriptor")) { descriptor++; continue; }
+        if (!strcmp(name, "retired")) { retired++; continue; }
+        if (!strcmp(name, "reclaimed") || !strcmp(name, "reclaim")) {
+            struct reclaim_journal *journal = !strcmp(name, "reclaimed") ? &set->checkpoint : &set->pending;
+            if (read_reclaim(fd, name, registry, id, journal)) error = errno;
+            continue;
         }
-        if (found != 1) error = EILSEQ;
-        if (!error) { int fd = open_dir(object_reg, versions.items[i], registry->owner, 0755);
-            if (fd < 0) error = errno; else close(fd); }
+        unsigned sequence = 0; char suffix[16], expected[32];
+        if (sscanf(name, "%10u.%15s", &sequence, suffix) != 2 || sequence < 1 ||
+            (strcmp(suffix, "intent") && strcmp(suffix, "commit"))) { error = EILSEQ; break; }
+        int committed = !strcmp(suffix, "commit");
+        generation_name(expected, sequence, committed);
+        if (strcmp(name, expected)) { error = EILSEQ; break; }
+        unsigned entry = 0;
+        while (entry < count && leaves[entry].sequence != sequence) entry++;
+        if (entry == ENVARA_APP_REGISTRY_MAX_VERSIONS) { error = ENOSPC; break; }
+        if (entry == count) { leaves[entry].sequence = sequence; count++; }
+        if (committed) leaves[entry].commit = 1; else leaves[entry].intent = 1;
     }
-    free_names(&versions); return error ? refuse(error) : 0;
+    free_names(&names);
+    if (error || descriptor != 1) return refuse(error ? error : EILSEQ);
+    struct disk_record desc;
+    if (read_record(fd, "descriptor", registry, DESCRIPTOR, id, &desc)) return -1;
+    if (retired) {
+        struct disk_record dead; if (read_record(fd, "retired", registry, RETIRED, id, &dead)) return -1;
+        return refuse(EIDRM);
+    }
+    if (set->pending.count && (set->pending.keep_sequence < set->checkpoint.keep_sequence ||
+        set->pending.through_sequence < set->checkpoint.through_sequence ||
+        set->pending.bytes_reclaimed < set->checkpoint.bytes_reclaimed ||
+        set->pending.generations_reclaimed - set->pending.count != set->checkpoint.generations_reclaimed)) return refuse(EILSEQ);
+    const struct reclaim_journal *base = set->pending.count ? &set->pending : &set->checkpoint;
+    for (unsigned i = 0; i < count; i++) {
+        const struct reclaim_target *target = reclaimed_sequence(&set->pending, leaves[i].sequence);
+        struct disk_record intent, commit;
+        if (!leaves[i].intent || generation_record(fd, registry, &desc, leaves[i].sequence, 0, &intent)) return refuse(EILSEQ);
+        if (leaves[i].commit && (generation_record(fd, registry, &desc, leaves[i].sequence, 1, &commit) ||
+            strcmp(commit.version_id, intent.version_id) || strcmp(commit.previous_version_id, intent.previous_version_id) ||
+            memcmp(&commit.original, &intent.original, sizeof(intent.original)))) return refuse(EILSEQ);
+        if (target) {
+            if (strcmp(target->generation.version, intent.version_id) || leaves[i].commit > target->generation.committed) return refuse(EILSEQ);
+            continue;
+        }
+        struct generation *entry = &set->entries[set->count++];
+        strcpy(entry->version, intent.version_id);
+        entry->sequence = leaves[i].sequence;
+        entry->committed = leaves[i].commit;
+    }
+    qsort(set->entries, set->count, sizeof(*set->entries), generation_order);
+    char previous[37] = {0};
+    if (base->count) {
+        if (!set->count || set->entries[0].sequence != base->keep_sequence || !set->entries[0].committed ||
+            strcmp(set->entries[0].version, base->keep) ||
+            set->count + set->pending.count > ENVARA_APP_REGISTRY_MAX_VERSIONS) return refuse(EILSEQ);
+        strcpy(previous, base->predecessor);
+    }
+    set->last_sequence = base->through_sequence;
+    for (unsigned i = 0; i < set->count; i++) {
+        struct generation *entry = &set->entries[i];
+        if (i || !base->count) {
+            if (set->last_sequence == UINT32_MAX || entry->sequence != set->last_sequence + 1) return refuse(EILSEQ);
+            set->last_sequence = entry->sequence;
+        }
+        for (unsigned j = 0; j < i; j++) if (!strcmp(entry->version, set->entries[j].version)) return refuse(EILSEQ);
+        struct disk_record record;
+        if (generation_record(fd, registry, &desc, entry->sequence, entry->committed, &record) ||
+            strcmp(previous, record.previous_version_id)) return refuse(EILSEQ);
+        if (entry->committed) {
+            strcpy(previous, entry->version);
+            set->committed_sequence = entry->sequence;
+            if (latest) *latest = record;
+        }
+    }
+    return 0;
+}
+static int generation_dir(int parent, const char *name, struct envara_app_registry *registry, int allow_private) {
+    int fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return -1;
+    if (metadata(fd, registry->owner, 1, 0755, 1) &&
+        (!allow_private || metadata(fd, registry->owner, 1, 0700, 1))) { close(fd); return refuse(EACCES); }
+    return fd;
+}
+static int object_inventory(int object_reg, struct envara_app_registry *registry, const struct generations *set) {
+    struct names versions;
+    if (list(object_reg, &versions, ENVARA_APP_REGISTRY_MAX_VERSIONS)) return -1;
+    unsigned found = 0;
+    int error = 0;
+    for (size_t i = 0; !error && i < versions.count; i++) {
+        const char *version = versions.items[i];
+        unsigned entry = 0;
+        while (entry < set->count && strcmp(set->entries[entry].version, version)) entry++;
+        if (entry < set->count) {
+            int fd = generation_dir(object_reg, version, registry, !set->entries[entry].committed);
+            if (fd < 0) { error = errno; break; }
+            close(fd); found |= 1u << entry;
+            continue;
+        }
+        const struct reclaim_target *target = NULL;
+        for (unsigned j = 0; j < set->pending.count; j++)
+            if (!strcmp(set->pending.targets[j].generation.version, version)) target = &set->pending.targets[j];
+        if (!target) { error = EILSEQ; break; }
+        int fd = generation_dir(object_reg, version, registry, 1); struct stat identity;
+        if (fd < 0) { error = errno; break; }
+        if (fstat(fd, &identity) || (uint64_t)identity.st_ino != target->inode ||
+            (uint64_t)identity.st_dev != target->device) error = ESTALE;
+        close(fd);
+    }
+    for (unsigned i = 0; !error && i < set->count; i++)
+        if (set->entries[i].committed && !(found & (1u << i))) error = EILSEQ;
+    free_names(&versions);
+    return error ? refuse(error) : 0;
 }
 static int named_dir(int parent, const char *name, int fd, struct envara_app_registry *registry, mode_t mode) {
     struct stat held, named;
@@ -467,7 +611,7 @@ int envara_app_registry_register(struct envara_app_registry *registry, const cha
     if (handle_valid(registry) || !uuid(id) || !uuid(version) || !out || (previous && !uuid(previous)) || (hook && !registry->fixture_only)) return refuse(EINVAL);
     if (flock(registry->fd, LOCK_EX | LOCK_NB)) return -1;
     int records = -1, objects = -1, reg = -1, object_reg = -1, object_version = -1, source = -1, snapshot = -1, committed_fd = -1, error = 0;
-    size_t count = 0; unsigned highest = 0; struct disk_record descriptor, latest, intent;
+    size_t count = 0; struct generations generations; struct disk_record descriptor, latest, intent;
     struct envara_gui_manifest inspected;
     if (root_inventory(registry, &records, &objects, &count) || envara_gui_manifest_inspect(original, registry->fixture_only, &inspected)) { error = errno; goto done; }
     reg = open_dir(records, id, registry->owner, 0700);
@@ -477,16 +621,26 @@ int envara_app_registry_register(struct envara_app_registry *registry, const cha
         record_init(&descriptor, registry, DESCRIPTOR, id); descriptor.original = inspected;
         if (write_record(reg, "descriptor", &descriptor)) { error = errno; goto done; }
     } else if (reg < 0) { error = errno; goto done; }
-    if (version_inventory(reg, registry, id, &highest, &latest) || read_record(reg, "descriptor", registry, DESCRIPTOR, id, &descriptor)) { error = errno; goto done; }
+    if (version_inventory(reg, registry, id, &generations, &latest) || read_record(reg, "descriptor", registry, DESCRIPTOR, id, &descriptor)) { error = errno; goto done; }
     if (strcmp(descriptor.original.bundle, inspected.bundle) || strcmp(descriptor.original.identifier, inspected.identifier) ||
-        strcmp(descriptor.original.requirement, inspected.requirement) || (highest ? !previous || strcmp(previous, latest.version_id) : previous != NULL)) { error = ESTALE; goto done; }
-    if (highest >= ENVARA_APP_REGISTRY_MAX_VERSIONS || (highest && !strcmp(version, latest.version_id))) { error = ENOSPC; goto done; }
+        strcmp(descriptor.original.requirement, inspected.requirement) ||
+        (generations.committed_sequence ? !previous || strcmp(previous, latest.version_id) : previous != NULL)) { error = ESTALE; goto done; }
+    if (generations.count + generations.pending.count >= ENVARA_APP_REGISTRY_MAX_VERSIONS ||
+        generations.last_sequence == UINT32_MAX) { error = ENOSPC; goto done; }
+    for (unsigned i = 0; i < generations.count; i++)
+        if (!strcmp(version, generations.entries[i].version)) { error = EEXIST; goto done; }
+    /* Refuse recently retired UUIDs too. Older tickets also pin the full
+     * registration, including its monotonically increasing sequence. */
+    for (unsigned i = 0; i < generations.checkpoint.count; i++)
+        if (!strcmp(version, generations.checkpoint.targets[i].generation.version)) { error = EEXIST; goto done; }
+    for (unsigned i = 0; i < generations.pending.count; i++)
+        if (!strcmp(version, generations.pending.targets[i].generation.version)) { error = EEXIST; goto done; }
     object_reg = make_dir(objects, id, 0755, registry->owner); if (object_reg < 0) { error = errno; goto done; }
-    if (object_inventory(object_reg, reg, registry, id, highest)) { error = errno; goto done; }
+    if (object_inventory(object_reg, registry, &generations)) { error = errno; goto done; }
     struct stat existing; if (!fstatat(object_reg, version, &existing, AT_SYMLINK_NOFOLLOW) || errno != ENOENT) { error = EEXIST; goto done; }
-    record_init(&intent, registry, INTENT, id); intent.sequence = highest + 1; strcpy(intent.version_id, version);
+    record_init(&intent, registry, INTENT, id); intent.sequence = generations.last_sequence + 1; strcpy(intent.version_id, version);
     if (previous) strcpy(intent.previous_version_id, previous); intent.original = inspected;
-    char name[32]; snprintf(name, sizeof(name), "%08u.intent", intent.sequence);
+    char name[32]; generation_name(name, intent.sequence, 0);
     if (write_record(reg, name, &intent) || hook_call(hook, "after-intent")) { error = errno; goto done; }
     // This durable intent invalidates the old version before any snapshot bytes.
     if (mkdirat(object_reg, version, 0755)) { error = errno; goto done; }
@@ -502,14 +656,15 @@ int envara_app_registry_register(struct envara_app_registry *registry, const cha
     if (envara_gui_manifest_inspect(path, registry->fixture_only, &intent.snapshot) || !content_matches(&intent.original, &intent.snapshot)) { error = ESTALE; goto done; }
     struct copy_limits sealed = {0}; strcpy(sealed.bundle, path);
     if (validate_tree(snapshot, registry, &sealed, 0) || envara_gui_manifest_unchanged(&inspected) || exact_version(object_version) ||
-        object_inventory(object_reg, reg, registry, id, intent.sequence) ||
+        version_inventory(reg, registry, id, &generations, NULL) || generations.last_sequence != intent.sequence ||
+        object_inventory(object_reg, registry, &generations) ||
         named_chain(registry, records, objects, reg, object_reg, object_version, snapshot, id, version)) { error = errno ? errno : ESTALE; goto done; }
-    intent.kind = COMMIT; snprintf(name, sizeof(name), "%08u.commit", intent.sequence);
-    struct stat commit_identity; struct disk_record reread; unsigned final_highest;
+    intent.kind = COMMIT; generation_name(name, intent.sequence, 1);
+    struct stat commit_identity; struct disk_record reread;
     if (write_record(reg, name, &intent) || (committed_fd = pin_record(reg, name, registry, &commit_identity)) < 0 ||
         hook_call(hook, "after-commit") || pinned_record_unchanged(reg, name, committed_fd, &commit_identity) ||
-        version_inventory(reg, registry, id, &final_highest, &reread) || final_highest != intent.sequence || memcmp(&reread, &intent, sizeof(intent)) ||
-        exact_version(object_version) || object_inventory(object_reg, reg, registry, id, intent.sequence) ||
+        version_inventory(reg, registry, id, &generations, &reread) || generations.committed_sequence != intent.sequence || memcmp(&reread, &intent, sizeof(intent)) ||
+        exact_version(object_version) || object_inventory(object_reg, registry, &generations) ||
         named_chain(registry, records, objects, reg, object_reg, object_version, snapshot, id, version)) { error = errno ? errno : ESTALE; goto done; }
     if (result_of(&intent, out)) error = errno;
 done:
@@ -522,16 +677,18 @@ int envara_app_registry_resolve(struct envara_app_registry *registry, const char
     if (handle_valid(registry) || !uuid(id) || !uuid(version) || !out) return refuse(EINVAL);
     if (flock(registry->fd, LOCK_SH | LOCK_NB)) return -1;
     int records = -1, objects = -1, reg = -1, object_reg = -1, object_version = -1, snapshot = -1, committed_fd = -1, error = 0;
-    size_t count; unsigned highest = 0, final_highest = 0; struct disk_record current, final;
+    size_t count; struct generations generations; struct disk_record current, final;
     if (root_inventory(registry, &records, &objects, &count) || (reg = open_dir(records, id, registry->owner, 0700)) < 0 ||
-        version_inventory(reg, registry, id, &highest, &current) || !highest) { error = errno ? errno : ENOENT; goto done; }
+        version_inventory(reg, registry, id, &generations, &current)) { error = errno; goto done; }
+    if (!generations.count) { error = ENOENT; goto done; }
+    if (!generations.entries[generations.count - 1].committed) { error = EINPROGRESS; goto done; }
     if (strcmp(current.version_id, version) || !string_ok(current.snapshot.bundle, PATH_MAX)) { error = ESTALE; goto done; }
     char expected[PATH_MAX]; if (snprintf(expected, sizeof(expected), "%s/objects/%s/%s/Snapshot.app", registry->root, id, version) >= (int)sizeof(expected) ||
         strcmp(expected, current.snapshot.bundle)) { error = EILSEQ; goto done; }
-    char commit_name[32]; struct stat commit_identity; snprintf(commit_name, sizeof(commit_name), "%08u.commit", highest);
+    char commit_name[32]; struct stat commit_identity; generation_name(commit_name, current.sequence, 1);
     committed_fd = pin_record(reg, commit_name, registry, &commit_identity); if (committed_fd < 0) { error = errno; goto done; }
     object_reg = open_dir(objects, id, registry->owner, 0755); if (object_reg < 0) { error = errno; goto done; }
-    if (object_inventory(object_reg, reg, registry, id, highest)) { error = errno; goto done; }
+    if (object_inventory(object_reg, registry, &generations)) { error = errno; goto done; }
     object_version = open_dir(object_reg, version, registry->owner, 0755); if (object_version < 0) { error = errno; goto done; }
     if (exact_version(object_version)) { error = errno; goto done; }
     snapshot = open_dir(object_version, "Snapshot.app", registry->owner, 0555); if (snapshot < 0) { error = errno; goto done; }
@@ -546,8 +703,8 @@ int envara_app_registry_resolve(struct envara_app_registry *registry, const char
     int sealed_witnessed = envara_gui_validation_witnessed(&current.snapshot);
     if ((!sealed_witnessed && validate_tree(snapshot, registry, &limits, 0)) || envara_gui_manifest_unchanged(&current.original) ||
         envara_gui_manifest_unchanged(&current.snapshot) || !content_matches(&current.original, &current.snapshot) ||
-        version_inventory(reg, registry, id, &final_highest, &final) || highest != final_highest || memcmp(&current, &final, sizeof(current)) ||
-        object_inventory(object_reg, reg, registry, id, highest) || exact_version(object_version) ||
+        version_inventory(reg, registry, id, &generations, &final) || !generations.count || !generations.entries[generations.count - 1].committed ||
+        memcmp(&current, &final, sizeof(current)) || object_inventory(object_reg, registry, &generations) || exact_version(object_version) ||
         pinned_record_unchanged(reg, commit_name, committed_fd, &commit_identity) ||
         named_chain(registry, records, objects, reg, object_reg, object_version, snapshot, id, version)) { error = errno ? errno : ESTALE; goto done; }
     struct stat held, named;
@@ -643,12 +800,12 @@ int envara_app_registry_current(struct envara_app_registry *registry, const char
     if (handle_valid(registry) || !uuid(id) || !version || !reusable) return refuse(EINVAL);
     version[0] = 0; *reusable = 0;
     if (flock(registry->fd, LOCK_SH | LOCK_NB)) return -1;
-    int records = -1, objects = -1, reg = -1, error = 0; size_t count; unsigned highest = 0; struct disk_record latest; struct stat dead;
+    int records = -1, objects = -1, reg = -1, error = 0; size_t count; struct generations generations; struct disk_record latest; struct stat dead;
     if (root_inventory(registry, &records, &objects, &count)) error = errno;
     else if ((reg = open_dir(records, id, registry->owner, 0700)) < 0) error = errno;   /* ENOENT: never registered */
     else if (!fstatat(reg, "retired", &dead, AT_SYMLINK_NOFOLLOW)) error = EIDRM;    /* retired, or a delete was interrupted */
-    else if (version_inventory(reg, registry, id, &highest, &latest)) error = errno;   /* EINPROGRESS: an interrupted copy */
-    else if (!highest) error = ENOENT;                                                  /* registered, but no version yet */
+    else if (version_inventory(reg, registry, id, &generations, &latest)) error = errno;
+    else if (!generations.committed_sequence) error = ENOENT;
     else strcpy(version, latest.version_id);
     if (reg >= 0) close(reg); if (objects >= 0) close(objects); if (records >= 0) close(records);
     flock(registry->fd, LOCK_UN);
@@ -692,6 +849,316 @@ int envara_app_registry_delete(struct envara_app_registry *registry, const char 
 done:
     if (reg >= 0) close(reg); if (objects >= 0) close(objects); if (records >= 0) close(records);
     flock(registry->fd, LOCK_UN); return error ? refuse(error) : 0;
+}
+/* Census all candidates together. A saturated or unverifiable snapshot of
+ * live processes cannot establish absence. Inert fixtures own only processes
+ * they or their same-UID test driver launched. */
+static int no_reclaim_process(struct envara_app_registry *registry, const struct reclaim_journal *journal) {
+    char prefixes[ENVARA_APP_REGISTRY_MAX_VERSIONS - 1][PATH_MAX];
+    size_t lengths[ENVARA_APP_REGISTRY_MAX_VERSIONS - 1];
+    for (unsigned i = 0; i < journal->count; i++) {
+        int length = snprintf(prefixes[i], sizeof(prefixes[i]), "%s/objects/%s/%s/",
+            registry->root, journal->registration, journal->targets[i].generation.version);
+        if (length < 0 || length >= (int)sizeof(prefixes[i])) return refuse(ENAMETOOLONG);
+        lengths[i] = (size_t)length;
+    }
+    uint32_t selector = registry->fixture_only ? PROC_UID_ONLY : PROC_ALL_PIDS;
+    int estimate = proc_listpids(selector, registry->owner, NULL, 0);
+    if (estimate <= 0 || estimate > 1024 * 1024) return refuse(EIO);
+    int capacity = estimate + 1024 * sizeof(pid_t);
+    pid_t *pids = calloc(1, (size_t)capacity);
+    if (!pids) return -1;
+    int bytes = proc_listpids(selector, registry->owner, pids, capacity);
+    int error = bytes <= 0 || bytes >= capacity || bytes % sizeof(pid_t) ? EIO : 0;
+    for (int i = 0; bytes > 0 && bytes < capacity && i < bytes / (int)sizeof(pid_t); i++) {
+        pid_t pid = pids[i];
+        if (pid <= 0) continue;
+        struct proc_bsdinfo before = {0}, after = {0};
+        errno = 0;
+        int n = proc_pidinfo(pid, PROC_PIDTBSDINFO, 1, &before, sizeof(before));
+        if (!n && errno == ESRCH) continue;
+        if (n != sizeof(before) || before.pbi_pid != (uint32_t)pid || !before.pbi_start_tvsec ||
+            before.pbi_start_tvusec >= 1000000 || before.pbi_status < SIDL || before.pbi_status > SZOMB) { error = EIO; continue; }
+        if (registry->fixture_only && before.pbi_ppid != (uint32_t)getppid() && before.pbi_ppid != (uint32_t)getpid()) continue;
+        if (before.pbi_status == SZOMB) continue;
+        char path[PROC_PIDPATHINFO_MAXSIZE] = {0};
+        int length = proc_pidpath(pid, path, sizeof(path));
+        errno = 0;
+        n = proc_pidinfo(pid, PROC_PIDTBSDINFO, 1, &after, sizeof(after));
+        if (!n && errno == ESRCH) continue;
+        if (n != sizeof(after) || after.pbi_pid != before.pbi_pid || after.pbi_start_tvsec != before.pbi_start_tvsec ||
+            after.pbi_start_tvusec != before.pbi_start_tvusec) { error = EIO; continue; }
+        if (after.pbi_status == SZOMB) continue;
+        if (length <= 0 || path[0] != '/' || !memchr(path, 0, sizeof(path))) { error = EIO; continue; }
+        for (unsigned j = 0; j < journal->count; j++)
+            if (!strncmp(path, prefixes[j], lengths[j])) { free(pids); return refuse(EBUSY); }
+    }
+    free(pids);
+    return error ? refuse(error) : 0;
+}
+/* An installed bundle may have relative framework links. Inspect their
+ * text only, without opening a link target, and reject lexical escapes.
+ * Only physical, same-device directories may be descended into. */
+static int reclaim_link(int parent, const char *name, unsigned depth) {
+    char target[PATH_MAX], *save = NULL;
+    ssize_t size = readlinkat(parent, name, target, sizeof(target) - 1);
+    if (size < 1 || size >= (ssize_t)sizeof(target) - 1 || target[0] == '/') return refuse(EACCES);
+    target[size] = 0;
+    for (char *part = strtok_r(target, "/", &save); part; part = strtok_r(NULL, "/", &save)) {
+        if (!strcmp(part, "..")) { if (!depth) return refuse(EACCES); depth--; }
+        else if (strcmp(part, ".")) depth++;
+    }
+    return 0;
+}
+struct reclaim_walk {
+    dev_t device;
+    uid_t owner;
+    int partial, resumed;
+    int64_t sealed_seconds, sealed_nanoseconds;
+    size_t entries;
+    uint64_t size, bytes;
+};
+static int reclaim_payload(int parent, const char *name, struct reclaim_walk *walk, unsigned depth, int erase) {
+    struct stat info, held;
+    if (depth > 32 || ++walk->entries > ENVARA_APP_REGISTRY_MAX_ENTRIES ||
+        fstatat(parent, name, &info, AT_SYMLINK_NOFOLLOW) || info.st_uid != walk->owner || info.st_dev != walk->device ||
+        info.st_blocks < 0 || (uint64_t)info.st_blocks > (UINT64_MAX - walk->bytes) / 512U) return refuse(EACCES);
+    /* The copy seals its root only after all descendants. A later descendant
+     * inode change is uncertain, except directory changes made by deletion
+     * under the durable journal. The OS may update bundle-root metadata. */
+    if (depth && walk->sealed_seconds && (!walk->resumed || !S_ISDIR(info.st_mode)) &&
+        (info.st_ctimespec.tv_sec > walk->sealed_seconds || (info.st_ctimespec.tv_sec == walk->sealed_seconds &&
+        info.st_ctimespec.tv_nsec > walk->sealed_nanoseconds))) return refuse(ESTALE);
+    walk->bytes += (uint64_t)info.st_blocks * 512U;
+    if (S_ISLNK(info.st_mode)) {
+        if (!depth || reclaim_link(parent, name, depth - 1)) return refuse(EACCES);
+        return erase ? unlinkat(parent, name, 0) : 0;
+    }
+    int directory = S_ISDIR(info.st_mode);
+    if (!directory && !S_ISREG(info.st_mode)) return refuse(EACCES);
+    int fd = openat(parent, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC | (directory ? O_DIRECTORY : 0));
+    if (fd < 0) return -1;
+    mode_t mode = info.st_mode & 0777;
+    int error = 0;
+    if (fstat(fd, &held) || !same_stat(&info, &held) || metadata(fd, walk->owner, directory, 0, 1) ||
+        (directory ? mode != 0555 && !(walk->partial && mode == 0700) :
+         mode != 0444 && mode != 0555 && !(walk->partial && mode == 0600))) error = EACCES;
+    if (!error && !directory) {
+        if (info.st_size < 0 || (uint64_t)info.st_size > ENVARA_APP_REGISTRY_MAX_BYTES - walk->size) error = EACCES;
+        else walk->size += (uint64_t)info.st_size;
+    }
+    if (!error && directory) {
+        struct names names;
+        if (list(fd, &names, ENVARA_APP_REGISTRY_MAX_ENTRIES)) error = errno;
+        else {
+            if (erase && geteuid() && mode != 0700 && fchmod(fd, 0700)) error = errno;
+            for (size_t i = 0; !error && i < names.count; i++)
+                if (reclaim_payload(fd, names.items[i], walk, depth + 1, erase)) error = errno;
+            free_names(&names);
+        }
+        if (!error && erase && fsync(fd)) error = errno;
+    }
+    if (!error && (fstatat(parent, name, &held, AT_SYMLINK_NOFOLLOW) ||
+        (erase && directory ? info.st_dev != held.st_dev || info.st_ino != held.st_ino : !same_stat(&info, &held)))) error = ESTALE;
+    close(fd);
+    if (!error && erase && unlinkat(parent, name, directory ? AT_REMOVEDIR : 0)) error = errno;
+    return error ? refuse(error) : 0;
+}
+static int reclaim_snapshot(int fd, const struct disk_record *record, struct reclaim_target *target,
+                            int resumed, int erase, uint64_t *bytes) {
+    struct names names;
+    if (list(fd, &names, 2)) return -1;
+    int present = names.count == 1 && !strcmp(names.items[0], "Snapshot.app");
+    int error = names.count && !present ? EILSEQ : 0;
+    free_names(&names);
+    if (error) return refuse(error);
+    if (!present) return !resumed && record ? refuse(EILSEQ) : 0;
+    struct stat info;
+    if (fstatat(fd, "Snapshot.app", &info, AT_SYMLINK_NOFOLLOW) || !S_ISDIR(info.st_mode) || (uint64_t)info.st_dev != target->device ||
+        (resumed && target->snapshot_inode != (uint64_t)info.st_ino)) return refuse(ESTALE);
+    if (record && (record->snapshot.bundle_identity.device != (uint64_t)info.st_dev ||
+        record->snapshot.bundle_identity.inode != (uint64_t)info.st_ino)) return refuse(ESTALE);
+    if (record) {
+        target->sealed_seconds = record->snapshot.bundle_identity.changed_seconds;
+        target->sealed_nanoseconds = record->snapshot.bundle_identity.changed_nanoseconds;
+    }
+    struct reclaim_walk walk = {.device = info.st_dev, .owner = info.st_uid,
+        .partial = !target->generation.committed || (resumed && geteuid()),
+        .resumed = resumed, .sealed_seconds = target->sealed_seconds, .sealed_nanoseconds = target->sealed_nanoseconds};
+    struct stat parent;
+    if (fstat(fd, &parent)) return -1;
+    if (info.st_uid != parent.st_uid) return refuse(EACCES);
+    if (reclaim_payload(fd, "Snapshot.app", &walk, 0, erase)) return -1;
+    target->snapshot_inode = info.st_ino;
+    if (UINT64_MAX - *bytes < walk.bytes) return refuse(EOVERFLOW);
+    *bytes += walk.bytes;
+    return 0;
+}
+static int preflight_reclaim_target(int object_reg, int reg, struct envara_app_registry *registry,
+                                    const struct disk_record *descriptor, struct reclaim_target *target,
+                                    int resumed, uint64_t *bytes) {
+    struct disk_record commit, *record = NULL;
+    const struct generation *g = &target->generation;
+    if (!resumed && g->committed) {
+        if (generation_record(reg, registry, descriptor, g->sequence, 1, &commit)) return -1;
+        char expected[PATH_MAX];
+        if (snprintf(expected, sizeof(expected), "%s/objects/%s/%s/Snapshot.app", registry->root, descriptor->registration_id,
+            g->version) >= (int)sizeof(expected) || strcmp(expected, commit.snapshot.bundle)) return refuse(EILSEQ);
+        record = &commit;
+    }
+    int fd = generation_dir(object_reg, g->version, registry, resumed || !g->committed);
+    if (fd < 0) return errno == ENOENT && (resumed || !g->committed) ? 0 : -1;
+    struct stat info, parent;
+    int error = 0;
+    if (fstat(fd, &info) || fstat(object_reg, &parent) || info.st_dev != parent.st_dev ||
+        (resumed && ((uint64_t)info.st_dev != target->device || (uint64_t)info.st_ino != target->inode))) error = ESTALE;
+    if (!error) {
+        target->device = info.st_dev; target->inode = info.st_ino;
+        if (reclaim_snapshot(fd, record, target, resumed, 0, bytes)) error = errno;
+    }
+    close(fd);
+    return error ? refuse(error) : 0;
+}
+static int reclaim_gate(int object_reg, struct envara_app_registry *registry, const struct reclaim_target *target) {
+    int fd = generation_dir(object_reg, target->generation.version, registry, 1);
+    if (fd < 0) return errno == ENOENT ? 0 : -1;
+    struct stat info, named;
+    int good = !fstat(fd, &info) && (uint64_t)info.st_dev == target->device && (uint64_t)info.st_ino == target->inode &&
+        !fstatat(object_reg, target->generation.version, &named, AT_SYMLINK_NOFOLLOW) && same_stat(&info, &named) &&
+        !fchmod(fd, 0700) && !fsync(fd);
+    close(fd);
+    return good ? 0 : refuse(ESTALE);
+}
+static int reclaim_remove(int object_reg, int reg, struct envara_app_registry *registry, struct reclaim_target *target) {
+    const struct generation *g = &target->generation;
+    int fd = open_dir(object_reg, g->version, registry->owner, 0700);
+    if (fd >= 0) {
+        uint64_t bytes = 0; struct stat info, named; int error = 0;
+        if (fstat(fd, &info) || (uint64_t)info.st_dev != target->device || (uint64_t)info.st_ino != target->inode ||
+            reclaim_snapshot(fd, NULL, target, 1, 1, &bytes) || fsync(fd) || fstat(fd, &info) ||
+            fstatat(object_reg, g->version, &named, AT_SYMLINK_NOFOLLOW) || !same_stat(&info, &named)) error = errno ? errno : ESTALE;
+        close(fd);
+        if (error) return refuse(error);
+        if (unlinkat(object_reg, g->version, AT_REMOVEDIR)) return -1;
+    } else if (errno != ENOENT) return -1;
+    if (fsync(object_reg)) return -1;
+    /* Keep the intent while the commit exists. A missing record is accepted
+     * only under this durable, validated generation-retirement journal. */
+    char name[32];
+    if (g->committed) {
+        generation_name(name, g->sequence, 1);
+        if (unlinkat(reg, name, 0) && errno != ENOENT) return -1;
+        if (fsync(reg)) return -1;
+    }
+    generation_name(name, g->sequence, 0);
+    if (unlinkat(reg, name, 0) && errno != ENOENT) return -1;
+    return fsync(reg);
+}
+static struct reclaim_journal plan_reclaim(const struct envara_app_registry *registry, const struct disk_record *latest,
+                                           const struct generations *generations) {
+    struct reclaim_journal journal = {0};
+    memcpy(journal.magic, "EVRECL1", 8);
+    journal.size = sizeof(journal); journal.owner = registry->owner; journal.fixture_only = registry->fixture_only;
+    strcpy(journal.registration, latest->registration_id); strcpy(journal.keep, latest->version_id);
+    strcpy(journal.predecessor, latest->previous_version_id);
+    journal.keep_sequence = latest->sequence; journal.through_sequence = generations->last_sequence;
+    for (unsigned i = 0; i < generations->count; i++) {
+        const struct generation *entry = &generations->entries[i];
+        if (entry->sequence != journal.keep_sequence) journal.targets[journal.count++].generation = *entry;
+    }
+    return journal;
+}
+int envara_app_registry_reclaim(struct envara_app_registry *registry, const char *id, const char *keep,
+                               const struct envara_app_registry_fixture_hook *hook, struct envara_app_reclaim_result *out) {
+    if (!out) return refuse(EINVAL);
+    *out = (struct envara_app_reclaim_result){.reason = "registry-uncertain"};
+    if (handle_valid(registry) || !uuid(id) || !uuid(keep) || (hook && !registry->fixture_only)) return refuse(EINVAL);
+    if (flock(registry->fd, LOCK_EX | LOCK_NB)) {
+        if (errno == EWOULDBLOCK) out->reason = "copy-in-progress";
+        return -1;
+    }
+    int records = -1, objects = -1, reg = -1, object_reg = -1, current = -1, snapshot = -1, error = 0;
+    size_t count; struct generations generations; struct disk_record latest, descriptor;
+    if (root_inventory(registry, &records, &objects, &count) ||
+        (reg = open_dir(records, id, registry->owner, 0700)) < 0 ||
+        (object_reg = open_dir(objects, id, registry->owner, 0755)) < 0 ||
+        read_record(reg, "descriptor", registry, DESCRIPTOR, id, &descriptor)) { error = errno; goto done; }
+again:
+    out->reason = "registry-uncertain";
+    if (version_inventory(reg, registry, id, &generations, &latest) ||
+        object_inventory(object_reg, registry, &generations)) { error = errno; goto done; }
+    out->generations_retained = generations.count + generations.pending.count;
+    if (!generations.committed_sequence || strcmp(keep, latest.version_id)) {
+        out->reason = "current-changed"; error = ESTALE; goto done;
+    }
+    if ((current = open_dir(object_reg, keep, registry->owner, 0755)) < 0 || exact_version(current) ||
+        (snapshot = open_dir(current, "Snapshot.app", registry->owner, 0555)) < 0 ||
+        named_chain(registry, records, objects, reg, object_reg, current, snapshot, id, keep)) { error = errno; goto done; }
+    struct stat kept;
+    if (fstat(snapshot, &kept) || (uint64_t)kept.st_dev != latest.snapshot.bundle_identity.device ||
+        (uint64_t)kept.st_ino != latest.snapshot.bundle_identity.inode) { error = ESTALE; goto done; }
+    if (generations.count == 1 && !generations.pending.count) { out->reason = "current"; goto done; }
+    struct reclaim_journal fresh = plan_reclaim(registry, &latest, &generations);
+    int resumed = generations.pending.count != 0;
+    struct reclaim_journal journal = resumed ? generations.pending : fresh;
+    if (hook_call(hook, "reclaim-process-census") || no_reclaim_process(registry, &journal) ||
+        (resumed && fresh.count && no_reclaim_process(registry, &fresh))) {
+        error = errno; if (error == EBUSY) out->reason = "older-generation-running"; goto done;
+    }
+    uint64_t bytes = 0;
+    for (unsigned i = 0; i < journal.count; i++)
+        if (preflight_reclaim_target(object_reg, reg, registry, &descriptor, &journal.targets[i], resumed, &bytes)) {
+            error = errno; goto done;
+        }
+    /* A successful launch may have appended a newer version after an
+     * interrupted retirement. Inspect all now-superseded targets before any
+     * deletion, then finish the earlier transaction before opening another. */
+    uint64_t unused = 0;
+    for (unsigned i = 0; resumed && i < fresh.count; i++)
+        if (preflight_reclaim_target(object_reg, reg, registry, &descriptor, &fresh.targets[i], 0, &unused)) {
+            error = errno; goto done;
+        }
+    if (named_chain(registry, records, objects, reg, object_reg, current, snapshot, id, keep)) { error = errno; goto done; }
+    out->reason = "retirement-pending";
+    if (!resumed) {
+        if (UINT64_MAX - generations.checkpoint.bytes_reclaimed < bytes) { error = EOVERFLOW; goto done; }
+        journal.bytes_reclaimed = generations.checkpoint.bytes_reclaimed + bytes;
+        journal.generations_reclaimed = generations.checkpoint.generations_reclaimed + journal.count;
+        hash_record(&journal, sizeof(journal), journal.checksum, journal.checksum);
+        if (write_record_bytes(reg, "reclaim", &journal, sizeof(journal))) { error = errno; goto done; }
+    } else if (fsync(reg)) { error = errno; goto done; }
+    if (hook_call(hook, "after-reclaim-retire")) { error = errno; goto done; }
+    /* Close public traversal before the final census. Combined with native
+     * managed-launch exclusion, no stale version can be selected or staged. */
+    for (unsigned i = 0; i < journal.count; i++)
+        if (reclaim_gate(object_reg, registry, &journal.targets[i])) { error = errno; goto done; }
+    if (no_reclaim_process(registry, &journal) || (resumed && fresh.count && no_reclaim_process(registry, &fresh))) {
+        error = errno; if (error == EBUSY) out->reason = "older-generation-running"; goto done;
+    }
+    for (unsigned i = 0; i < journal.count; i++)
+        if (reclaim_remove(object_reg, reg, registry, &journal.targets[i]) || hook_call(hook, "after-reclaim-delete")) {
+            error = errno; goto done;
+        }
+    /* One atomic rename makes the verified result the new chain anchor.
+     * It preserves the current commit's identity and predecessor for tickets. */
+    if (renameat(reg, "reclaim", reg, "reclaimed") || fsync(reg)) { error = errno; goto done; }
+    out->bytes_reclaimed += journal.bytes_reclaimed - generations.checkpoint.bytes_reclaimed;
+    out->generations_reclaimed += journal.count;
+    if (resumed && fresh.count) {
+        close(current); current = -1;
+        close(snapshot); snapshot = -1;
+        goto again;
+    }
+    out->generations_retained = 1; out->reason = "current";
+done:
+    if (snapshot >= 0) close(snapshot);
+    if (current >= 0) close(current);
+    if (object_reg >= 0) close(object_reg);
+    if (reg >= 0) close(reg);
+    if (objects >= 0) close(objects);
+    if (records >= 0) close(records);
+    flock(registry->fd, LOCK_UN);
+    return error ? refuse(error) : 0;
 }
 /* Unlinks the short root-owned aliases (gui-launch.h) of this environment's
  * scoped directories before the directories go. Only verified root-owned
@@ -789,13 +1256,27 @@ int envara_app_storage_inventory(struct envara_app_registry *registry, const cha
         unsigned versions = 0; struct names version_names = {0};
         int object_reg = open_dir(objects, ids.items[i], registry->owner, 0755);
         if (object_reg >= 0 && !list(object_reg, &version_names, ENVARA_APP_REGISTRY_MAX_VERSIONS + 8)) versions = (unsigned)version_names.count;
+        uint64_t reclaimed_bytes = 0, reclaimed_count = 0;
+        const char *reason = retired ? "registration-retired" : "registry-uncertain";
+        struct generations generations;
+        if (has_descriptor && !retired && !version_inventory(reg, registry, ids.items[i], &generations, NULL) &&
+            object_reg >= 0 && !object_inventory(object_reg, registry, &generations)) {
+            reclaimed_bytes = generations.checkpoint.bytes_reclaimed;
+            reclaimed_count = generations.checkpoint.generations_reclaimed;
+            reason = generations.pending.count ? "retirement-pending" :
+                !generations.count || !generations.entries[generations.count - 1].committed ? "interrupted-copy" :
+                generations.count > 1 ? "superseded" : "current";
+        }
         free_names(&version_names); if (object_reg >= 0) close(object_reg); if (reg >= 0) close(reg);
         uint64_t bytes = 0; size_t budget = REMOVE_MAX_ENTRIES;
         if (tree_bytes(objects, ids.items[i], 0, &budget, &bytes)) bytes = 0;
         fprintf(out, "%s{\"registrationId\":\"%s\",\"identifier\":", i ? "," : "", ids.items[i]);
         inventory_string(out, has_descriptor ? descriptor.original.identifier : "");
         fprintf(out, ",\"bundle\":"); inventory_string(out, has_descriptor ? descriptor.original.bundle : "");
-        fprintf(out, ",\"versions\":%u,\"retired\":%s,\"bytes\":%llu}", versions, retired ? "true" : "false", (unsigned long long)bytes);
+        fprintf(out, ",\"versions\":%u,\"retired\":%s,\"bytes\":%llu,\"reclamation\":{"
+            "\"bytesReclaimed\":%llu,\"generationsReclaimed\":%llu,\"generationsRetained\":%u,\"reason\":\"%s\"}}",
+            versions, retired ? "true" : "false", (unsigned long long)bytes,
+            (unsigned long long)reclaimed_bytes, (unsigned long long)reclaimed_count, versions, reason);
     }
     fprintf(out, "],\"environments\":[");
     const char *data_root = registry->fixture_only ? fixture_data_root : ENVARA_APP_DATA_ROOT;

@@ -20,6 +20,20 @@ export function stableEnvaraUUID(namespace, ...parts) {
 export const pfApplicationRegistrationId = bundlePath => stableEnvaraUUID('envara.application-registration/v1', bundlePath);
 export const pfAttachEnvironmentId = profileId =>
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(profileId ?? '') ? profileId : stableEnvaraUUID('envara.attach-environment/v1', profileId);
+const reclamationReasons = new Set(['current', 'retirement-pending', 'interrupted-copy', 'superseded', 'registry-uncertain',
+  'registration-retired', 'copy-in-progress', 'older-generation-running', 'current-changed', 'stop-unconfirmed', 'request-invalid',
+  'reclamation-unconfirmed']);
+export function projectPFGenerationReclamation(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const { bytesReclaimed, generationsReclaimed, generationsRetained, reason } = value;
+  const count = number => Number.isSafeInteger(number) && number >= 0;
+  if (!reclamationReasons.has(reason)) return null;
+  if (reason === 'reclamation-unconfirmed') {
+    if (bytesReclaimed !== null || generationsReclaimed !== null || generationsRetained !== null) return null;
+  } else if (!count(bytesReclaimed) || !count(generationsReclaimed) ||
+      !(generationsRetained === null || count(generationsRetained) && generationsRetained <= 64)) return null;
+  return { bytesReclaimed, generationsReclaimed, generationsRetained, reason };
+}
 export function pfRoutingAnchor(runId) {
   if (!isPFRoutingRunId(runId)) throw fail('PF_ROUTING_INVALID_RUN');
   return `${PF_ROUTING_NAMESPACE}${runId}`;

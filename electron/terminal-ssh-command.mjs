@@ -8,25 +8,34 @@ import path from 'node:path';
 import { sameSshTarget, validateSshProxyUrl, validateSshTarget } from './terminal-ssh-proxy.mjs';
 import { runPasswordSshClient } from './terminal-ssh-client.mjs';
 import { normalizeSshRoute, sameSshRoute } from './terminal-ssh-route.mjs';
+import { sshCommandMessages } from './terminal-ssh-errors.mjs';
 
 export const SSH_SESSION_SCHEMA = 'envara.ssh-session';
 export const SSH_SESSION_VERSION = 2;
+export const SSH_HOST_NETWORK_ACCESS = 'all-ports-via-proxy';
 const MAX_CONNECTION_BYTES = 1024 * 1024;
 const MAX_LAUNCH_STATE_BYTES = 4 * MAX_CONNECTION_BYTES;
 const USER = /^[A-Za-z_][A-Za-z0-9_.-]{0,63}$/;
 const ALIAS = /^envara-[a-f0-9]{12}$/;
 const MESSAGES = Object.freeze({
+  ...sshCommandMessages,
   SSH_SESSION_INVALID: 'The protected SSH session is unavailable. Start a new terminal session.',
   SSH_CONNECTIONS_EMPTY: 'No saved SSH connections are loaded in this terminal. Open Terminal > SSH connections to save a connection or unlock a password for a new terminal session.',
-  SSH_AUTHORIZATION_EXPIRED: 'SSH authorization has expired. Start a new terminal session to load the saved connections again. No authorization was renewed.',
-  SSH_TARGET_NOT_AUTHORIZED: 'This request does not match the saved SSH connection. No other network route was used. Run envara-ssh list and use the intended saved alias and user.',
   SSH_SAVED_CONNECTION_UNAVAILABLE: 'This saved SSH connection is unavailable in this terminal. Unlock or load it in Terminal > SSH connections, then start a new terminal session.',
-  SSH_TARGET_AMBIGUOUS: 'More than one saved connection matches this host, port and user. Run envara-ssh list and use the intended saved alias.',
-  SSH_OPTIONS_UNSUPPORTED: 'Custom connection options are not allowed. Use only -p PORT, -l USER, -T, -t, -v, -vv or -vvv. Run envara-ssh help for examples.',
-  SSH_ARGUMENT_INVALID: 'SSH arguments are invalid or conflicting. Use a saved alias or an explicit user@host, and run envara-ssh help for syntax.',
   SSH_CLIENT_UNAVAILABLE: 'The protected SSH client could not start. Start a new terminal session.',
 });
 const failure = code => Object.assign(new Error(MESSAGES[code] ?? MESSAGES.SSH_SESSION_INVALID), { code });
+const rejectedOptionSuffix = option => typeof option === 'string' && /^-(?:[A-Za-z]|o [A-Za-z]{1,40})$/.test(option)
+  ? ` Rejected option ${option}.` : '';
+
+function unsupportedOption(argument, next) {
+  const error = failure('SSH_OPTIONS_UNSUPPORTED');
+  const option = argument === '-o' ? next : argument.startsWith('-o') ? argument.slice(2) : undefined;
+  const key = /^([A-Za-z]{1,40})(?=[= \t]|$)/.exec(option ?? '')?.[1];
+  error.rejectedOption = key ? `-o ${key}` : argument.length === 2 ? argument : undefined;
+  error.message += rejectedOptionSuffix(error.rejectedOption);
+  return error;
+}
 
 const usage = () => ({
   list: 'envara-ssh list [--json]',
@@ -34,6 +43,7 @@ const usage = () => ({
   target: 'ssh [-p PORT] [-l USER] USER@HOST [COMMAND ...]',
   options: 'Connection options may also follow the destination until the first command argument. Use -- to end connection options explicitly. Later command arguments are preserved unchanged.',
   setup: 'Open Terminal > SSH connections to save or unlock a connection. A connection that cannot be loaded live requires a new terminal session. Saved connections use their selected network route. Other explicit USER@HOST destinations use the current terminal environment proxy. A failed saved route never switches to another network.',
+  hostNetwork: 'A connection with hostNetworkAccess set to all-ports-via-proxy allows proxy-aware TCP traffic to its saved host over the host network on any port. Raw off-loopback traffic from tools such as ping and nc remains blocked by the network fence.',
 });
 
 const absolutePath = value => typeof value === 'string' && path.isAbsolute(value) && path.normalize(value) === value
@@ -101,6 +111,15 @@ export function describeSshSession(manifest, now = Date.now(), { closed = false,
     || manifest.schema !== SSH_SESSION_SCHEMA || ![1, SSH_SESSION_VERSION].includes(manifest.version)
     || !Number.isFinite(now) || typeof closed !== 'boolean' || typeof unavailable !== 'boolean') throw failure('SSH_SESSION_INVALID');
   const records = publicConnections(manifest.connections);
+  const routeLost = Object.hasOwn(manifest, 'unavailableConnections') ? manifest.unavailableConnections : [];
+  const lostRecords = publicConnections(routeLost);
+  if (Object.hasOwn(manifest, 'closed') && (manifest.closed !== true || records.length || lostRecords.length)
+      || manifest.version === 1 && (Object.hasOwn(manifest, 'closed') || lostRecords.length)
+      || routeLost.some(record => record.reason !== 'route-lost' || record.route?.kind !== 'environment'
+        || !['password', 'publickey'].includes(record.authType) || record.expiresAt !== null)
+      || lostRecords.some(lost => records.some(record => record.alias === lost.alias || record.id === lost.id))) {
+    throw failure('SSH_SESSION_INVALID');
+  }
   if (!Array.isArray(unavailableAliases) || unavailableAliases.length > records.length || new Set(unavailableAliases).size !== unavailableAliases.length
     || Array.from(unavailableAliases).some(alias => typeof alias !== 'string' || !ALIAS.test(alias) || !records.some(record => record.alias === alias))) {
     throw failure('SSH_SESSION_INVALID');
@@ -124,11 +143,16 @@ export function describeSshSession(manifest, now = Date.now(), { closed = false,
       ? Math.max(...manifest.connections.map(record => record.expiresAt)) : null;
     if (expiresAt !== aggregate) throw failure('SSH_SESSION_INVALID');
     connections = records.map((record, index) => ({ ...record, authType: manifest.connections[index].authType,
-      expiresAt: manifest.connections[index].expiresAt, status: states[index], available: states[index] === 'ready' }));
+      expiresAt: manifest.connections[index].expiresAt, status: states[index], available: states[index] === 'ready',
+      ...(states[index] === 'ready' && record.route?.kind === 'host'
+        && manifest.connections[index].hostNetworkAccess === SSH_HOST_NETWORK_ACCESS ? { hostNetworkAccess: SSH_HOST_NETWORK_ACCESS } : {}) }));
+    connections.push(...lostRecords.map((record, index) => ({ ...record, authType: routeLost[index].authType,
+      expiresAt: null, status: 'unavailable', available: false, reason: 'route-lost' })));
   }
-  const status = closed ? 'closed' : unavailable ? 'unavailable' : !records.length ? 'empty'
-    : states.includes('ready') ? 'ready' : states.includes('unavailable') ? 'unavailable' : 'expired';
-  const concealed = status === 'closed' || status === 'unavailable';
+  const status = closed || manifest.closed === true ? 'closed' : unavailable ? 'unavailable'
+    : states.includes('ready') ? 'ready' : states.includes('unavailable') || lostRecords.length ? 'unavailable'
+      : records.length ? 'expired' : 'empty';
+  const concealed = status === 'closed' || unavailable || status === 'unavailable' && !lostRecords.length;
   return { schema: SSH_SESSION_SCHEMA, version: manifest.version, status, available: status === 'ready',
     expiresAt: concealed ? null : expiresAt, connections: concealed ? [] : connections, usage: usage() };
 }
@@ -185,7 +209,7 @@ export function parseSshInvocation(argv, { connections = [], entry = 'ssh', allo
         if (typeof value !== 'string' || !USER.test(value)) throw failure('SSH_ARGUMENT_INVALID');
         selectedUser = value; continue;
       }
-      throw failure('SSH_OPTIONS_UNSUPPORTED');
+      throw unsupportedOption(argument, argv[index]);
     }
     if (targetToken === null) { targetToken = argument; continue; }
     command = argv.slice(index - 1);
@@ -220,10 +244,12 @@ function describeText(description) {
   const lines = ['Envara SSH connections loaded in this terminal:'];
   if (description.status === 'empty') lines.push(MESSAGES.SSH_CONNECTIONS_EMPTY);
   else if (description.status === 'expired') lines.push(MESSAGES.SSH_AUTHORIZATION_EXPIRED);
-  else if (!description.available) lines.push(MESSAGES.SSH_SESSION_INVALID);
+  else if (!description.available && !description.connections.length) lines.push(MESSAGES.SSH_SESSION_INVALID);
   for (const connection of description.connections) {
-    const status = ['expired', 'unavailable'].includes(connection.status) ? ` [${connection.status}]` : '';
+    const status = connection.reason === 'route-lost' ? ' [unavailable: route-lost]'
+      : ['expired', 'unavailable'].includes(connection.status) ? ` [${connection.status}]` : '';
     lines.push(`${connection.name}: ${connection.user}@${connection.host}:${connection.port}${status}`, `  ssh ${connection.alias}`);
+    if (connection.hostNetworkAccess) lines.push('  Host network access on all ports through the terminal proxy');
   }
   if (description.expiresAt !== null) {
     const date = new Date(description.expiresAt);
@@ -234,7 +260,7 @@ function describeText(description) {
 }
 
 function helpText(description) {
-  return `${describeText(description)}\nUsage:\n  ${description.usage.list}\n  ${description.usage.alias}\n  ${description.usage.target}\n${description.usage.options}\n` +
+  return `${describeText(description)}\nUsage:\n  ${description.usage.list}\n  ${description.usage.alias}\n  ${description.usage.target}\n${description.usage.options}\n${description.usage.hostNetwork}\n` +
     'Saved hosts, ports and users select their fixed connection. Other USER@HOST destinations use the environment proxy when this terminal supports it. An unavailable saved connection never changes routes. Without -p, a host target uses port 22; aliases keep their saved port and user. IPv6 hosts may use brackets; inline host:port is not supported.\n' +
     'Custom key/configuration/proxy options, jump hosts, forwarding, scp and sftp are not supported. No direct-network fallback is used.\n';
 }
@@ -272,7 +298,7 @@ function checkedConfiguredConnections(manifest, value, fallback) {
   if (value === undefined) return fallback;
   const configured = publicConnections(value);
   const byAlias = new Map(configured.map(record => [record.alias, record]));
-  for (const record of publicConnections(manifest.connections)) {
+  for (const record of publicConnections([...manifest.connections, ...(manifest.unavailableConnections ?? [])])) {
     const candidate = byAlias.get(record.alias);
     if (!candidate || candidate.id !== record.id || candidate.user !== record.user || !sameSshTarget(candidate, record)
       || !sameSshRoute(normalizeSshRoute(candidate.route, { legacy: true }), normalizeSshRoute(record.route, { legacy: true }))) {
@@ -327,7 +353,7 @@ export async function runSshCommand({ argv = [], entry = 'ssh', manifest, config
   adHocConfigPath, configuredConnections, childEnvironment, adHocProxyUrl = childEnvironment?.proxyUrl,
   passwordBroker = null, passwordClient = runPasswordSshClient, input = process.stdin,
   unavailableAliases = [], now = Date.now, spawn = spawnChild, output = process.stdout, errorOutput = process.stderr, signals = process } = {}) {
-  const writeError = code => errorOutput.write(`Envara SSH [${code}]: ${MESSAGES[code] ?? MESSAGES.SSH_SESSION_INVALID}\n`);
+  const writeError = (code, message = MESSAGES[code] ?? MESSAGES.SSH_SESSION_INVALID) => errorOutput.write(`Envara SSH [${code}]: ${message}\n`);
   try {
     const description = describeSshSession(manifest, typeof now === 'function' ? now() : now, { unavailableAliases });
     const configured = checkedConfiguredConnections(manifest, configuredConnections, description.connections);
@@ -340,14 +366,14 @@ export async function runSshCommand({ argv = [], entry = 'ssh', manifest, config
     }
     if (adHocConfigPath !== undefined && !absolutePath(adHocConfigPath)) throw failure('SSH_SESSION_INVALID');
     if (description.status === 'empty' && !adHocConfigPath && !configured.length) throw failure('SSH_CONNECTIONS_EMPTY');
-    if (description.status === 'unavailable' || description.status === 'closed') throw failure('SSH_SESSION_INVALID');
+    if (description.status === 'closed' || description.status === 'unavailable' && !description.connections.length) throw failure('SSH_SESSION_INVALID');
     const invocation = parseSshInvocation(argv, { connections: configured, entry, allowAdHoc: adHocConfigPath !== undefined });
     const selected = description.connections.find(record => record.alias === invocation.alias);
     if (invocation.alias && !selected) throw failure('SSH_SAVED_CONNECTION_UNAVAILABLE');
     const selectedStatus = !selected ? 'ready' : description.version === 1
       ? unavailableAliases.includes(invocation.alias) ? 'unavailable' : description.status : selected.status;
     if (selectedStatus === 'expired') throw failure('SSH_AUTHORIZATION_EXPIRED');
-    if (selectedStatus === 'unavailable') throw failure('SSH_SESSION_INVALID');
+    if (selectedStatus === 'unavailable') throw failure(selected.reason === 'route-lost' ? 'SSH_ROUTE_LOST' : 'SSH_SESSION_INVALID');
     if (!absolutePath(configPath)) throw failure('SSH_SESSION_INVALID');
     if (passwordBroker?.aliases.includes(invocation.alias)) {
       return await passwordClient({ socket: passwordBroker.socket, argv: [...argv], input, output, errorOutput, signals,
@@ -389,7 +415,7 @@ export async function runSshCommand({ argv = [], entry = 'ssh', manifest, config
     });
   } catch (error) {
     const code = Object.hasOwn(MESSAGES, error?.code ?? '') ? error.code : 'SSH_SESSION_INVALID';
-    writeError(code);
+    writeError(code, code === 'SSH_OPTIONS_UNSUPPORTED' ? MESSAGES[code] + rejectedOptionSuffix(error.rejectedOption) : undefined);
     return 2;
   }
 }

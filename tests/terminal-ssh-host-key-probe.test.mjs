@@ -6,7 +6,7 @@ import { mkdir,mkdtemp,readdir,realpath,rm,writeFile } from 'node:fs/promises';
 import net from 'node:net';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
-import { probeSshHostKey } from '../electron/terminal-ssh-host-key-probe.mjs';
+import { classifySshProbeStderr, probeSshHostKey } from '../electron/terminal-ssh-host-key-probe.mjs';
 import { createSshDirectTransport } from '../electron/terminal-ssh-direct.mjs';
 import { parseSshPublicKey } from '../electron/terminal-ssh-key.mjs';
 const run=promisify(execFile),darwin=process.platform==='darwin';
@@ -83,6 +83,33 @@ const ownedClean=async()=>{await wait(()=>stats.active===0);assert.equal(stats.a
 // route-socket connector. These assertions ensure exact target authority.
 const hostConnector=options=>{assert.equal(options.host,target.host);assert.equal(options.port,target.port);return net.connect({host:'127.0.0.1',port:serverPort,allowHalfOpen:true});};
 
+test('classifies fixed OpenSSH diagnostics without returning endpoint, banner or other stderr text', () => {
+  const prefix = 'Unable to negotiate with fixture.invalid port 2222: ';
+  const cases = [
+    [prefix + 'no matching host key type found. Their offer: ssh-rsa,ssh-dss,127.0.0.1,fixture.example,alice@fixture.example',
+      'host-key-algorithm', ['ssh-rsa', 'ssh-dss']],
+    [prefix + 'no matching key exchange method found. Their offer: diffie-hellman-group14-sha1,curve25519-sha256@libssh.org',
+      'kex-algorithm', ['diffie-hellman-group14-sha1', 'curve25519-sha256@libssh.org']],
+    [prefix + 'no matching cipher found. Their offer: 3des-cbc', 'kex-algorithm', ['3des-cbc']],
+    [prefix + 'no matching MAC found. Their offer: hmac-sha1-96', 'kex-algorithm', ['hmac-sha1-96']],
+    ['kex_exchange_identification: banner line contains invalid characters', 'not-ssh'],
+    ['kex_exchange_identification: Connection closed by remote host\nConnection closed by fixture.invalid port 2222', 'closed'],
+    ['Connection timed out during banner exchange', 'timeout'],
+    ['KnownHostsCommand-HOSTNAME failed, status 18', 'no-host-key'],
+    ['unrecognized server output with private data', 'no-host-key'],
+  ];
+  for (const [stderr, reason, offered] of cases)
+    assert.deepEqual(classifySshProbeStderr(stderr + '\r\n'), { stage: 'ssh', reason, ...(offered ? { offered } : {}) });
+  assert.deepEqual(classifySshProbeStderr('sandbox-exec: sandbox_apply: Operation not permitted'), { stage: 'setup', reason: 'setup-failed' });
+  assert.equal(classifySshProbeStderr(prefix + 'no matching host key type found. Their offer: ' + Array(24).fill('ssh-rsa').join(',')).offered.length, 16);
+});
+
+test('invalid probe setup returns a bounded diagnostic without running the connector', async () => {
+  await assert.rejects(probeSshHostKey(options({ target: { host: '/private/synthetic', port: 22 },
+    connector: () => assert.fail('Invalid target must not reach the connector'),
+  })), { code: 'SSH_HOST_PROBE_INVALID', sshDiagnostic: { stage: 'setup', reason: 'setup-failed' } });
+});
+
 test('native host observation captures public key before even permissive none authentication',{skip:!darwin},async context=>{
  if(!directory){context.skip('Paramiko unavailable');return;}
  const result=await probeSshHostKey(options({connector:hostConnector}));
@@ -101,7 +128,7 @@ test('route refusal cannot fall back to the reachable host connector',{skip:!dar
  if(!directory){context.skip('Paramiko unavailable');return;}
  const before=stats.connections;proxyMode='refuse';
  const {openSshRouteSocket}=await import('../electron/terminal-ssh-route-socket.mjs');
- try{await assert.rejects(probeSshHostKey(options({connector:socketOptions=>openSshRouteSocket({target:socketOptions,routeContext:{route:{kind:'environment',profileId:'synthetic_environment'},proxyUrl:`http://fixture:${credentials}@127.0.0.1:${proxyPort}`,isActive:()=>true},signal:socketOptions.signal})})),{code:'SSH_HOST_PROBE_FAILED'});}finally{proxyMode='accept';}
+ try{await assert.rejects(probeSshHostKey(options({connector:socketOptions=>openSshRouteSocket({target:socketOptions,routeContext:{route:{kind:'environment',profileId:'synthetic_environment'},proxyUrl:`http://fixture:${credentials}@127.0.0.1:${proxyPort}`,isActive:()=>true},signal:socketOptions.signal})})),{code:'SSH_HOST_PROBE_FAILED',sshDiagnostic:{stage:'route',reason:'proxy-rejected',httpStatus:407}});}finally{proxyMode='accept';}
  assert.equal(stats.connections,before);await ownedClean();
 });
 

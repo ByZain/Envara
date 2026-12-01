@@ -162,8 +162,9 @@ test('duplicates create fresh independent PTYs from the resolved launch context 
   for (const key of ['DO_NOT_TRACK', 'DISABLE_TELEMETRY', 'DISABLE_ERROR_REPORTING', 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC']) assert.equal(f.fakes[1].options.env[key], '1');
   assert.equal(duplicate.replay, ''); assert.deepEqual(f.fakes[1].written, []);
   assert.equal(resolutions, 1, 'Copy must use the existing native context without network resolution');
-  for (const key of ['HOME', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'XDG_STATE_HOME', 'HISTFILE', 'CLAUDE_CONFIG_DIR', 'HTTP_PROXY', 'TZ']) assert.equal(f.fakes[1].options.env[key], f.fakes[0].options.env[key]);
-  assert.match(f.fakes[1].options.env.HTTPS_PROXY, /secret-original@/);
+  for (const key of ['HOME', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'XDG_STATE_HOME', 'HISTFILE', 'CLAUDE_CONFIG_DIR', 'TZ']) assert.equal(f.fakes[1].options.env[key], f.fakes[0].options.env[key]);
+  assert.notEqual(f.fakes[1].options.env.HTTPS_PROXY, f.fakes[0].options.env.HTTPS_PROXY);
+  assert.equal(f.service.sessions.get(duplicate.sessionId).launchContext.proxy.password, 'secret-original');
   await f.service.write({ sessionId: duplicate.sessionId, data: 'duplicate-only-command\r' });
   assert.deepEqual(f.fakes[0].written, ['still-running-command\r']);
   assert.deepEqual(f.fakes[1].written, ['duplicate-only-command\r']);
@@ -184,7 +185,7 @@ test('duplicates create fresh independent PTYs from the resolved launch context 
   await f.service.close({ sessionId: duplicate.sessionId });
   const restarted = await f.service.create({ id: 'profile_a' });
   assert.equal(resolutions, 2); assert.equal(restarted.timezone, 'UTC');
-  assert.match(f.fakes[2].options.env.HTTPS_PROXY, /changed-password@/);
+  assert.equal(f.service.sessions.get(restarted.sessionId).launchContext.proxy.password, 'changed-password');
 });
 
 test('each SOCKS duplicate owns a separate authenticated bridge and closing it preserves the other endpoint', async t => {
@@ -361,14 +362,24 @@ test('owned configuration symlinks and invalid profile IDs cannot escape the ter
 test('metadata and streaming replay redact proxy credentials even when secret output splits across PTY chunks', async t => {
   const f = await fixture(t, { resolveContext: async id => ({ id, name: 'safe', timezone: 'UTC', timezoneSource: 'proxy', proxy: { protocol: 'https', host: 'proxy.invalid', port: 8443, username: 'fixture-user', password: 'secret-password' } }) });
   await f.service.setDirectory({ id: 'profile_a', path: f.cwd }); const session = await f.service.create({ id: 'profile_a' });
-  assert.match(f.fakes[0].options.env.HTTPS_PROXY, /^https:\/\/fixture-user:secret-password@/);
-  f.fakes[0].output('secret-pa'); f.fakes[0].output('ssword\n'); f.fakes[0].output(f.fakes[0].options.env.HTTP_PROXY + '\n');
+  const { HTTP_PROXY: proxyUrl } = f.fakes[0].options.env;
+  const { username, password, hostname } = new URL(proxyUrl);
+  const basic = Buffer.from(`${username}:${password}`).toString('base64');
+  assert.equal(hostname, '127.0.0.1');
+  const secrets = [proxyUrl, username, password, basic, 'secret-password', 'https://fixture-user:secret-password@proxy.invalid:8443'];
+  for (const secret of secrets) {
+    f.fakes[0].output(secret.slice(0, 8));
+    f.fakes[0].output(`${secret.slice(8)}\n`);
+  }
   await delay(10);
   const document = JSON.stringify(await f.service.snapshot());
   assert.equal(document.includes('secret-password'), false); assert.equal(document.includes('fixture-user'), false);
   assert.ok(document.includes('[redacted]'));
   const data = f.events.filter(event => event.type === 'data').map(event => event.data).join('');
-  assert.equal(data.includes('secret-password'), false);
+  for (const secret of secrets) {
+    assert.equal(document.includes(secret), false);
+    assert.equal(data.includes(secret), false);
+  }
   assert.equal(session.network.scope, 'proxy-aware-cli'); assert.equal(session.network.mode, 'https');
 });
 
@@ -566,14 +577,14 @@ test('repeated refused launches keep only bounded finished history without spawn
 test('short proxy credentials are redacted as complete credential-bearing URLs without corrupting ordinary output', async t => {
   const f = await fixture(t, { resolveContext: async id => ({ id, timezone: 'UTC', proxy: { protocol: 'http', host: 'proxy.invalid', port: 8080, username: 'user', password: 'x' } }) });
   await f.service.setDirectory({ id: 'profile_a', path: f.cwd }); await f.service.create({ id: 'profile_a' });
-  const endpoint = f.fakes[0].options.env.HTTP_PROXY;
+  const upstreamUrl = 'http://user:x@proxy.invalid:8080';
   const normal = 'cat data, status, paths\n';
   f.fakes[0].output(normal);
-  for (let offset = 0; offset < endpoint.length; offset += 3) f.fakes[0].output(endpoint.slice(offset, offset + 3));
+  for (let offset = 0; offset < upstreamUrl.length; offset += 3) f.fakes[0].output(upstreamUrl.slice(offset, offset + 3));
   f.fakes[0].output('\n');
   await delay(10);
   assert.equal(f.events.filter(event => event.type === 'data').map(event => event.data).join(''), normal + '[redacted]\n');
-  assert.equal(JSON.stringify(await f.service.snapshot()).includes(endpoint), false);
+  assert.equal(JSON.stringify(await f.service.snapshot()).includes(upstreamUrl), false);
 });
 
 test('a shell exiting during PID capture is never announced running afterward', async t => {
@@ -659,7 +670,7 @@ test('a local-network terminal needs no fence and receives no proxy variables', 
   for (const key of ['HTTPS_PROXY', 'ALL_PROXY', 'NODE_USE_ENV_PROXY']) assert.equal(launches[0].env[key], undefined);
 });
 
-test('the managed core listener is fenced as the only route; a remote HTTP upstream is reported unfenced', async t => {
+test('the fence receives the session proxy port and checks the local upstream port', async t => {
   const wraps = [];
   const networkFence = { wrap: async (shell, options) => { wraps.push(options); return { executable: '/usr/bin/sandbox-exec', args: ['-p', 'FIXTURE-PROFILE', shell.executable, ...shell.args], environment: shell.environment }; } };
   const managedLaunches = [];
@@ -667,7 +678,12 @@ test('the managed core listener is fenced as the only route; a remote HTTP upstr
     resolveContext: async id => ({ id, timezone: 'UTC', proxy: { protocol: 'http', host: '127.0.0.1', port: 51234, username: 'runtime-user', password: 'runtime-password' } }) });
   await managed.service.setDirectory({ id: 'profile_a', path: managed.cwd });
   assert.equal((await managed.service.create({ id: 'profile_a' })).networkFence, true);
-  assert.deepEqual(wraps, [{ routePort: 51234 }]);
+  const managedEnv = managedLaunches[0].env;
+  const endpoint = new URL(managedEnv.HTTP_PROXY);
+  assert.equal(endpoint.hostname, '127.0.0.1');
+  assert.notEqual(Number(endpoint.port), 51234);
+  assert.deepEqual(wraps, [{ routePort: Number(endpoint.port), upstreamPort: 51234 }]);
+  for (const key of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy']) assert.equal(managedEnv[key], endpoint.href.replace(/\/$/, ''));
   assert.equal(managedLaunches[0].executable, '/usr/bin/sandbox-exec');
   assert.equal(managedLaunches[0].env.NODE_USE_ENV_PROXY, '1');
   const remoteLaunches = [];
