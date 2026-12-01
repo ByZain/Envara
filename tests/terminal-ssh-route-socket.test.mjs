@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import net from 'node:net';
+import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { openSshRouteSocket } from '../electron/terminal-ssh-route-socket.mjs';
@@ -7,6 +8,57 @@ import { openSshRouteSocket } from '../electron/terminal-ssh-route-socket.mjs';
 const hostRoute = { route: { kind: 'host' }, isActive: () => true };
 const username = 'synthetic-client', password = 'synthetic:password';
 const authorization = `Basic ${Buffer.from(`${username}:${password}`).toString('base64')}`;
+
+test('host connect failures retain only a safe reason and errno', async () => {
+  const cases = [
+    ['ECONNREFUSED', 'refused'], ['ETIMEDOUT', 'timeout'], ['EHOSTUNREACH', 'host-unreachable'],
+    ['EHOSTDOWN', 'host-unreachable'], ['ENETUNREACH', 'network-unreachable'], ['EADDRNOTAVAIL', 'network-unreachable'],
+    ['EPERM', 'permission-denied'], ['EACCES', 'permission-denied'], ['ENOTFOUND', 'dns-failed'],
+    ['EAI_AGAIN', 'dns-failed', false], ['EAI_NONAME', 'dns-failed', false], ['ECONNRESET', 'reset'], ['EPIPE', 'reset'],
+    ['EADDRINUSE', 'unknown'], ['fixture.invalid:2222', 'unknown', false],
+  ];
+  for (const [code, reason, keep = true] of cases) {
+    const socket = new PassThrough();
+    const raw = Object.assign(new Error('private endpoint, user, password and path'), { code, address: 'fixture.invalid', port: 2222 });
+    await assert.rejects(openSshRouteSocket({ target: { host: '127.0.0.1', port: 2222 }, routeContext: hostRoute,
+      connect: () => { queueMicrotask(() => socket.emit('error', raw)); return socket; },
+    }), error => {
+      assert.equal(error.code, 'SSH_ROUTE_UNAVAILABLE');
+      assert.deepEqual(error.sshDiagnostic, { stage: 'connect', reason, ...(keep ? { errno: code } : {}) });
+      assert.doesNotMatch(error.message, /private|fixture/);
+      assert.equal(error.cause, undefined);
+      return true;
+    });
+    assert.equal(socket.destroyed, true);
+  }
+});
+
+test('early close and timer expiry remain distinct and proxy connection errors identify the proxy', async () => {
+  const target = { host: '127.0.0.1', port: 2222 };
+  for (const [event, reason] of [['close', 'closed'], [null, 'timeout']]) {
+    const socket = new PassThrough();
+    await assert.rejects(openSshRouteSocket({ target, routeContext: hostRoute, timeoutMs: 10, connect: () => {
+      if (event) queueMicrotask(() => socket.emit(event));
+      return socket;
+    } }), { code: 'SSH_ROUTE_UNAVAILABLE', sshDiagnostic: { stage: 'connect', reason } });
+  }
+  await assert.rejects(openSshRouteSocket({ target, routeContext: environmentRoute(12345), connect: () => {
+    throw Object.assign(new Error('private native error'), { code: 'ECONNREFUSED' });
+  } }), { code: 'SSH_ROUTE_UNAVAILABLE', sshDiagnostic: { stage: 'route', reason: 'proxy-unavailable', errno: 'ECONNREFUSED' } });
+});
+
+test('host route gives private, carrier-grade NAT and link-local addresses to the OS connector', async () => {
+  for (const host of ['172.27.0.1', '10.0.0.1', '192.168.0.1', '100.64.0.1', '169.254.0.1', 'fe80::1']) {
+    const socket = new PassThrough();
+    const opened = await openSshRouteSocket({ target: { host, port: 2222 }, routeContext: hostRoute, connect: options => {
+      assert.deepEqual(options, { host, port: 2222, allowHalfOpen: true });
+      queueMicrotask(() => socket.emit('connect'));
+      return socket;
+    } });
+    assert.equal(opened, socket);
+    opened.destroy();
+  }
+});
 
 async function waitFor(predicate, timeoutMs = 1500) {
   const deadline = Date.now() + timeoutMs;
@@ -151,7 +203,12 @@ test('HTTP 407 rejects without falling back to an otherwise reachable owned targ
     routeContext: environmentRoute(proxy.port), connect: options => {
       calls.push(options);
       return net.connect(options);
-    } }), error => error.code === 'SSH_ROUTE_UNAVAILABLE' && !error.message.includes(password));
+    } }), error => {
+      assert.equal(error.code, 'SSH_ROUTE_UNAVAILABLE');
+      assert.deepEqual(error.sshDiagnostic, { stage: 'route', reason: 'proxy-rejected', httpStatus: 407 });
+      assert.equal(error.message.includes(password), false);
+      return true;
+    });
   assert.equal(requests.length, 1);
   assert.deepEqual(calls, [{ host: '127.0.0.1', port: proxy.port, allowHalfOpen: true }]);
   assert.equal(destinationConnections, 0);

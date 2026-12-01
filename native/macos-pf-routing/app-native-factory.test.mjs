@@ -39,6 +39,11 @@ test('native factory uses bounded manifest JSON, the real hook parser and zero-s
         for(const key of ['ok','firstFailureSurvivesCleanup','preflightErrnoPreserved','knownOutcomeOnly','unknownAndRollbackAckRemainRefused','cleanupCannotRestoreProvider'])assert.equal(proof[key],true,key);
         for(const key of ['root','pf','ready','protected'])assert.equal(proof[key],false,key);
       });
+      await t.test('reclaim requires a confirmed stop bound to the exact controller, run and version', () => {
+        const result = spawnSync(executable, ['reclaim-stop'], { encoding: 'utf8', timeout: 5_000 });
+        assert.equal(result.status, 0, result.stderr + result.stdout);
+        assert.deepEqual(JSON.parse(result.stdout), { ok: true, confirmedStopAccepted: true, unconfirmedOrMismatchedStopRefused: true });
+      });
       await t.test('exact c37 65-input manifest passes only the manifest decoder; private records retain all bounds', () => {
         const manifest = fileURLToPath(new URL('../../tests/fixtures/macos-pf-app-factory-c37-manifest.json', import.meta.url));
         const bytes = readFileSync(manifest);

@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict';
+import dns from 'node:dns';
 import { once } from 'node:events';
 import http from 'node:http';
+import https from 'node:https';
 import net from 'node:net';
 import test from 'node:test';
-import { createTerminalProxyBridge } from '../electron/terminal-proxy-bridge.mjs';
+import tls from 'node:tls';
+import { createTerminalHostGrantBridge, createTerminalProxyBridge } from '../electron/terminal-proxy-bridge.mjs';
+import { cert, key } from './claude-download-fixture.mjs';
 
 async function listen(t, server) {
   const sockets = new Set();
@@ -158,6 +162,17 @@ function waitForBytes(socket, predicate, timeoutMs = 3000) {
     socket.once('error', onError);
     socket.once('close', onClose);
   });
+}
+
+async function openTunnel(t, bridge, authority, head = Buffer.alloc(0)) {
+  const socket = net.connect(bridge.port, bridge.host);
+  t.after(() => socket.destroy());
+  await once(socket, 'connect');
+  const reply = waitForBytes(socket, (bytes) => bytes.includes('\r\n\r\n') && bytes.includes(head));
+  socket.write(Buffer.concat([Buffer.from(`CONNECT ${authority} HTTP/1.1\r\nHost: unrelated.invalid\r\nProxy-Authorization: ${localAuth(bridge)}\r\n\r\n`), head]));
+  const received = await reply;
+  assert.match(received.toString(), /^HTTP\/1\.1 200 Connection Established\r\n/);
+  return { socket, head: received.subarray(received.indexOf('\r\n\r\n') + 4) };
 }
 
 test('streams HTTP GET, HEAD and POST through authenticated SOCKS with remote DNS and sanitized headers', async (t) => {
@@ -415,4 +430,173 @@ test('validates SOCKS configuration and refuses invalid limits without exposing 
     await assert.rejects(createTerminalProxyBridge(proxy), (error) => error instanceof TypeError && !error.message.includes('private-password'));
   }
   await assert.rejects(createTerminalProxyBridge({ host: '127.0.0.1', port: 1234 }, { maxConnections: 0 }), TypeError);
+});
+
+test('host grants match exact names and normalized IP literals before any URL or DNS normalization', async (t) => {
+  const observed = [];
+  const originPort = await listen(t, http.createServer((request, response) => {
+    observed.push({ host: request.headers.host, auth: request.headers['proxy-authorization'], path: request.url });
+    response.end('direct origin');
+  }));
+  const upstreamPort = await listen(t, http.createServer((_request, response) => response.end('environment proxy')));
+  const bridge = await createTerminalHostGrantBridge({ protocol: 'http', host: '127.0.0.1', port: upstreamPort });
+  t.after(() => bridge.close());
+  const lookup = t.mock.method(dns, 'lookup', (host, options, callback) => {
+    assert.equal(host, 'localhost');
+    if (options.all) callback(null, [{ address: '127.0.0.1', family: 4 }]);
+    else callback(null, '127.0.0.1', 4);
+  });
+  async function request(host, expected) {
+    const response = await proxyRequest(bridge, `http://${host}:${originPort}/path/../resource?signature=a%2Fb`, {
+      headers: { Host: 'unrelated.invalid' },
+    });
+    assert.equal(response.status, 200, host);
+    assert.equal(response.body.toString(), expected, host);
+  }
+  bridge.setGrantedHosts(['127.0.0.1']);
+  for (const host of ['127.0.0.1', '[::ffff:127.0.0.1]', '[0:0:0:0:0:FFFF:7f00:1]']) await request(host, 'direct origin');
+  for (const host of ['localhost', '127.1', '0x7f000001', '%31%32%37.0.0.1']) await request(host, 'environment proxy');
+  bridge.setGrantedHosts(['localhost']);
+  await request('localhost', 'direct origin');
+  for (const host of ['LOCALHOST', 'localhost.', '127.0.0.1']) await request(host, 'environment proxy');
+
+  assert.deepEqual(observed, ['127.0.0.1', '[::ffff:127.0.0.1]', '[0:0:0:0:0:FFFF:7f00:1]', 'localhost']
+    .map(host => ({ host: `${host}:${originPort}`, auth: undefined, path: '/path/../resource?signature=a%2Fb' })));
+  assert.equal(lookup.mock.callCount(), 1);
+});
+
+test('hot-added host grants allow separate HTTP and CONNECT ports and revocation closes both live streams', { timeout: 5000 }, async (t) => {
+  const upstream = http.createServer((_request, response) => response.writeHead(403).end('environment refused'));
+  let upstreamTunnels = 0;
+  upstream.on('connect', (_request, socket) => {
+    upstreamTunnels += 1;
+    socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+  });
+  const upstreamPort = await listen(t, upstream);
+  const bridge = await createTerminalHostGrantBridge({ protocol: 'http', host: '127.0.0.1', port: upstreamPort });
+  t.after(() => bridge.close());
+  let originClosed;
+  let directHttpRequests = 0;
+  const originPort = await listen(t, http.createServer((request, response) => {
+    directHttpRequests += 1;
+    originClosed = once(request.socket, 'close');
+    response.write('stream open');
+  }));
+  let echoClosed;
+  const echoPort = await listen(t, net.createServer((socket) => {
+    echoClosed = once(socket, 'close');
+    socket.pipe(socket);
+  }));
+  const destination = `http://127.0.0.1:${originPort}/`;
+  assert.equal((await proxyRequest(bridge, destination)).status, 403);
+  assert.equal(directHttpRequests, 0);
+  bridge.setGrantedHosts(['127.0.0.1']);
+
+  const request = http.get({ host: bridge.host, port: bridge.port, path: destination, agent: false,
+    headers: { 'Proxy-Authorization': localAuth(bridge) } });
+  t.after(() => request.destroy());
+  const [response] = await once(request, 'response');
+  const [chunk] = await once(response, 'data');
+  assert.equal(chunk.toString(), 'stream open');
+  response.on('error', () => {});
+  const responseClosed = new Promise(resolve => response.once('close', resolve));
+  const payload = Buffer.from([0x16, 0x03, 0xff, 0x00]);
+  const tunnel = await openTunnel(t, bridge, `[::ffff:7f00:1]:${echoPort}`, payload);
+  assert.deepEqual(tunnel.head, payload);
+  assert.equal(upstreamTunnels, 0);
+  const tunnelClosed = once(tunnel.socket, 'close');
+  bridge.setGrantedHosts(['::ffff:7f00:1']);
+  const echoed = waitForBytes(tunnel.socket, bytes => bytes.length >= payload.length);
+  tunnel.socket.write(payload);
+  assert.deepEqual(await echoed, payload);
+
+  bridge.setGrantedHosts([]);
+  await Promise.all([originClosed, responseClosed, echoClosed, tunnelClosed]);
+  assert.equal((await proxyRequest(bridge, destination)).status, 403);
+  const denied = await rawRequest(bridge, `CONNECT 127.0.0.1:${echoPort} HTTP/1.1\r\nHost: 127.0.0.1\r\nProxy-Authorization: ${localAuth(bridge)}\r\n\r\n`);
+  assert.match(denied.toString(), /^HTTP\/1\.1 502 /);
+  assert.equal(upstreamTunnels, 1);
+  assert.equal(directHttpRequests, 1);
+});
+
+for (const protocol of ['http', 'https']) {
+  test(`non-granted requests preserve HTTP targets and CONNECT bytes through an authenticated ${protocol.toUpperCase()} upstream`, async (t) => {
+    const username = 'fixture-user';
+    const password = 'fixture:%passwd';
+    const authorization = `Basic ${Buffer.from(`${username}:${password}`).toString('base64')}`;
+    const observed = [];
+    const handle = async (request, response) => {
+      const chunks = [];
+      for await (const chunk of request) chunks.push(chunk);
+      observed.push({ url: request.url, host: request.headers.host, auth: request.headers['proxy-authorization'], body: Buffer.concat(chunks) });
+      response.end('proxy body');
+    };
+    const proxy = protocol === 'https' ? https.createServer({ key, cert }, handle) : http.createServer(handle);
+    const greeting = Buffer.from([0x01, 0x00, 0xfa]);
+    proxy.on('connect', (request, socket, head) => {
+      observed.push({ url: request.url, host: request.headers.host, auth: request.headers['proxy-authorization'] });
+      socket.write(Buffer.concat([Buffer.from('HTTP/1.1 200 OK\r\n\r\n'), greeting]));
+      if (head.length) socket.write(head);
+      socket.pipe(socket);
+    });
+    const port = await listen(t, proxy);
+    const bridge = await createTerminalHostGrantBridge({ protocol, host: '127.0.0.1', port, username, password });
+    t.after(() => bridge.close());
+    const rawUrl = 'http://unresolved.invalid:47111/a/../name?signature=a%2Fb';
+    if (protocol === 'https') {
+      assert.equal((await proxyRequest(bridge, rawUrl)).status, 502);
+      assert.deepEqual(observed, []);
+      const ca = tls.getCACertificates('default');
+      tls.setDefaultCACertificates([...ca, cert]);
+      t.after(() => tls.setDefaultCACertificates(ca));
+    }
+    const body = Buffer.from([0x00, 0xff, 0xA0, 0x0d, 0x0a]);
+    const headers = { Host: 'service.invalid', 'Content-Length': body.length };
+    const response = await proxyRequest(bridge, rawUrl, { method: 'POST', headers, body });
+    assert.equal(response.status, 200);
+    assert.equal(response.body.toString(), 'proxy body');
+    assert.deepEqual(observed, [{ url: rawUrl, host: headers.Host, auth: authorization, body }]);
+    const authority = 'unresolved.invalid:38261';
+    const tunnel = await openTunnel(t, bridge, authority, body);
+    assert.deepEqual(tunnel.head, Buffer.concat([greeting, body]));
+    assert.deepEqual(observed[1], { url: authority, host: authority, auth: authorization });
+  });
+}
+
+test('an unavailable HTTP upstream fails closed for reachable ungranted targets', async (t) => {
+  let originRequests = 0;
+  const originPort = await listen(t, http.createServer((_request, response) => { originRequests += 1; response.end('origin'); }));
+  const unavailable = net.createServer();
+  const upstreamPort = await listen(t, unavailable);
+  await new Promise(resolve => unavailable.close(resolve));
+  const bridge = await createTerminalHostGrantBridge({ protocol: 'http', host: '127.0.0.1', port: upstreamPort });
+  t.after(() => bridge.close());
+  assert.equal((await proxyRequest(bridge, `http://127.0.0.1:${originPort}/`)).status, 502);
+  assert.equal(originRequests, 0);
+});
+
+test('host grants require session credentials and separate SOCKS credentials remain upstream-only', async (t) => {
+  const originAuth = [];
+  const originPort = await listen(t, http.createServer((request, response) => {
+    originAuth.push(request.headers['proxy-authorization']);
+    response.end('origin');
+  }));
+  const socks = await socksFixture(t);
+  const bridge = await createTerminalHostGrantBridge(socks.proxy);
+  t.after(() => bridge.close());
+  bridge.setGrantedHosts(['127.0.0.1']);
+  const destination = `http://127.0.0.1:${originPort}/`;
+  assert.equal((await proxyRequest(bridge, destination, { auth: false })).status, 407);
+  const noTunnel = await rawRequest(bridge, `CONNECT 127.0.0.1:${originPort} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n`);
+  assert.match(noTunnel.toString(), /^HTTP\/1\.1 407 /);
+  assert.deepEqual(originAuth, []);
+  assert.deepEqual(socks.destinations, []);
+  assert.equal((await proxyRequest(bridge, destination)).status, 200);
+  assert.deepEqual(socks.destinations, []);
+
+  assert.notEqual(bridge.upstreamOnlyUrl, bridge.url);
+  const headers = { 'Proxy-Authorization': localAuth({ url: bridge.upstreamOnlyUrl }) };
+  assert.equal((await proxyRequest(bridge, destination, { headers })).status, 200);
+  assert.deepEqual(socks.destinations, [{ host: '127.0.0.1', port: originPort, atyp: 1 }]);
+  assert.deepEqual(originAuth, [undefined, undefined]);
 });

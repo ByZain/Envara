@@ -6,21 +6,23 @@ import { execFile, spawn as spawnChild } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { validateSshProxyUrl, validateSshTarget } from './terminal-ssh-proxy.mjs';
-import { describeSshSession, SSH_SESSION_SCHEMA, SSH_SESSION_VERSION } from './terminal-ssh-command.mjs';
+import { describeSshSession, SSH_HOST_NETWORK_ACCESS, SSH_SESSION_SCHEMA, SSH_SESSION_VERSION } from './terminal-ssh-command.mjs';
 import { createPasswordSshBroker } from './terminal-ssh-broker.mjs';
 import { createSshDirectTransport } from './terminal-ssh-direct.mjs';
 import { parseSshPublicKey as publicKey } from './terminal-ssh-key.mjs';
-import { normalizeSshRoute, sameSshRoute } from './terminal-ssh-route.mjs';
+import { normalizeSshRoute, sameSshRoute, sshRouteFailure } from './terminal-ssh-route.mjs';
 import { openSshRouteSocket } from './terminal-ssh-route-socket.mjs';
 import { probeSshHostKey } from './terminal-ssh-host-key-probe.mjs';
 import { createSshPasswordStorage, validSshPasswordCiphertext } from './terminal-ssh-password-storage.mjs';
+import { sanitizeSshDiagnostic } from '../shared/ssh-diagnostic.mjs';
 
 const STORE_SCHEMA = 'envara.terminal-ssh';
 const MAX_STORE_BYTES = 1024 * 1024;
 const MAX_PUBLIC_BYTES = 16 * 1024;
 const TOKEN_TTL = 30 * 60 * 1000;
 const PRIVATE_MODE = 0o600;
-const fail = (code, message) => Object.assign(new Error(message), { code });
+const fail = (code, message, sshDiagnostic) => Object.assign(new Error(message), { code, ...(sshDiagnostic ? { sshDiagnostic } : {}) });
+const probeSetupFailure = () => ({ stage: 'setup', reason: 'setup-failed' });
 const invalid = () => fail('SSH_INVALID_INPUT', 'SSH 连接信息无效。');
 const unsafe = () => fail('SSH_UNSAFE_PATH', 'SSH 文件路径、所有者或权限不符合保护要求。');
 const storageInvalid = () => fail('SSH_STORAGE_INVALID', 'SSH 连接配置无法安全读取。');
@@ -63,8 +65,11 @@ const sameFile = (a, b) => a.dev === b.dev && a.ino === b.ino;
 const routeActive = context => { try { return context.isActive() === true; } catch { return false; } };
 const sessionConnection = record => ({ id: record.id, name: record.name, alias: record.alias,
   host: record.host, port: record.port, user: record.user, route: normalizeSshRoute(record.route, { legacy: true }), authType: authType(record) });
-const sessionManifest = records => ({ schema: SSH_SESSION_SCHEMA, version: SSH_SESSION_VERSION, expiresAt: null,
-  connections: records.map(record => ({ ...sessionConnection(record), expiresAt: null })) });
+const sessionManifest = (lease, records, lost = []) => ({ schema: SSH_SESSION_SCHEMA, version: SSH_SESSION_VERSION, expiresAt: null,
+  connections: records.map(record => ({ ...sessionConnection(record), expiresAt: null,
+    ...(lease.onHostNetworkGrantsChanged && record.route.kind === 'host' && !lease.revokedHostNetworkAliases.has(record.alias)
+      ? { hostNetworkAccess: SSH_HOST_NETWORK_ACCESS } : {}) })),
+  ...(lost.length ? { unavailableConnections: lost.map(record => ({ ...sessionConnection(record), expiresAt: null, reason: 'route-lost' })) } : {}) });
 const directTarget = ({ alias, host, port }) => ({ alias, host, port });
 const liveUpdate = (status, sessions = 0, failed = 0, reason = null) => ({ status, sessions, failed, reason });
 const passwordBytes = value => {
@@ -315,7 +320,7 @@ export class TerminalSshManager {
     return value;
   }
   assertOpen() { if (this.closed) throw fail('SSH_SESSION_CLOSED', 'SSH 通道已关闭，请重新打开境舱。'); }
-  assertSupported() { this.assertOpen(); if (!this.supported) throw fail('SSH_UNSUPPORTED', '此系统未提供所需的受约束 OpenSSH 代理。'); }
+  assertSupported() { this.assertOpen(); if (!this.supported) throw fail('SSH_UNSUPPORTED', '此系统未提供所需的受约束 OpenSSH 代理。', probeSetupFailure()); }
   async list({ id: profileId }) {
     id(profileId); await this.ready;
     this.restorePasswords(profileId);
@@ -338,7 +343,12 @@ export class TerminalSshManager {
   }
   clearPassword(selectedId) {
     const grant = this.#passwordGrants.get(selectedId);
-    if (grant) { grant.secret.fill(0); this.#passwordGrants.delete(selectedId); }
+    if (!grant) return;
+    grant.secret.fill(0);
+    this.#passwordGrants.delete(selectedId);
+    for (const lease of this.sessions.values()) {
+      if (lease.passwordGrants.has(selectedId)) this.revokeHostNetworkGrants(lease, record => record.id === selectedId);
+    }
   }
   grantPassword(selectedId, secret) {
     this.clearPassword(selectedId);
@@ -351,12 +361,13 @@ export class TerminalSshManager {
   async readTrust(checkedTarget) {
     const filename = path.join(this.hostHome, '.ssh', 'known_hosts');
     let before;
-    try { before = await safeRead(filename, MAX_STORE_BYTES); } catch { throw fail('SSH_HOST_UNTRUSTED', '无法读取此地址和端口的已有可信主机密钥。'); }
+    try { before = await safeRead(filename, MAX_STORE_BYTES); } catch { throw fail('SSH_HOST_UNTRUSTED', '无法读取此地址和端口的已有可信主机密钥。', probeSetupFailure()); }
     let result;
     try { result = await this.execute('/usr/bin/ssh-keygen', ['-F', endpoint(checkedTarget), '-f', filename], this.nativeOptions(this.hostHome)); }
-    catch { throw fail('SSH_HOST_UNTRUSTED', '宿主已知主机记录中没有此地址和端口的可信密钥；请先确认服务器身份。'); }
+    catch { throw fail('SSH_HOST_UNTRUSTED', '宿主已知主机记录中没有此地址和端口的可信密钥；请先确认服务器身份。', { stage: 'ssh', reason: 'no-host-key' }); }
     try { if (before !== await safeRead(filename, MAX_STORE_BYTES)) throw identityChanged(); } catch { throw identityChanged(); }
-    return trustedHostKeys(result.stdout);
+    try { return trustedHostKeys(result.stdout); }
+    catch (error) { throw Object.assign(error, { sshDiagnostic: { stage: 'ssh', reason: 'no-host-key' } }); }
   }
   async identity(keyPath) {
     keyPath = absolute(keyPath);
@@ -381,22 +392,28 @@ export class TerminalSshManager {
   async routeContext(profileId, route, sessionId, signal) {
     this.assertOpen();
     let context;
-    if (typeof this.resolveRoute === 'function') context = await this.resolveRoute({ ownerProfileId: profileId, route, sessionId, signal });
-    else if (route.kind === 'host') context = { route, routeIdentity: 'host', isActive: () => !this.closed, dispose: async () => {} };
-    else throw fail('SSH_ROUTE_UNAVAILABLE', 'SSH 所选网络不可用，未切换其他路线。');
+    const unavailable = () => sshRouteFailure('SSH_ROUTE_UNAVAILABLE', 'SSH 所选网络不可用，未切换其他路线。', route);
+    if (typeof this.resolveRoute === 'function') {
+      try { context = await this.resolveRoute({ ownerProfileId: profileId, route, sessionId, signal }); }
+      catch (error) {
+        if (sanitizeSshDiagnostic(error?.sshDiagnostic)) throw error;
+        throw sshRouteFailure(error?.code, 'SSH 所选网络不可用，未切换其他路线。', route);
+      }
+    } else if (route.kind === 'host') context = { route, routeIdentity: 'host', isActive: () => !this.closed, dispose: async () => {} };
+    else throw unavailable();
     try {
       if (!context || !sameSshRoute(context.route, route) || typeof context.routeIdentity !== 'string'
         || !context.routeIdentity || context.routeIdentity.length > 256 || /[\x00-\x1f\x7f]/.test(context.routeIdentity)
         || typeof context.isActive !== 'function' || typeof context.dispose !== 'function') throw invalid();
       if (route.kind === 'environment') validateSshProxyUrl(context.proxyUrl);
       else if (context.proxyUrl != null) throw invalid();
-      if (this.closed || signal?.aborted || !routeActive(context)) throw fail('SSH_ROUTE_CHANGED', 'SSH 所选网络已改变，请重新读取指纹或新建终端。');
+      if (this.closed || signal?.aborted || !routeActive(context)) throw sshRouteFailure('SSH_ROUTE_CHANGED', 'SSH 所选网络已改变，请重新读取指纹或新建终端。', route);
       return context;
     } catch (error) {
       if (typeof context?.dispose === 'function') {
         try { await context.dispose(); } catch { this.retainedRoutes.add(context); throw fail('SSH_ROUTE_CLEANUP_FAILED', 'SSH 网络资源清理尚未确认。'); }
       }
-      throw error.code === 'SSH_ROUTE_CHANGED' ? error : fail('SSH_ROUTE_UNAVAILABLE', 'SSH 所选网络不可用，未切换其他路线。');
+      throw error.code === 'SSH_ROUTE_CHANGED' ? error : unavailable();
     }
   }
   async releaseRoute(context) {
@@ -425,7 +442,10 @@ export class TerminalSshManager {
       if (typeof error.sshCleanup === 'function') operation.probeCleanup = error.sshCleanup;
     } finally {
       if (!operation.probeCleanup) try { await this.releasePreparation(operation); }
-      catch (error) { failure = error; }
+      catch (error) {
+        const diagnostic = sanitizeSshDiagnostic(failure?.sshDiagnostic);
+        failure = diagnostic ? fail(error.code, error.message, diagnostic) : error;
+      }
       signal?.removeEventListener('abort', abort); finish();
     }
     if (failure) throw failure;
@@ -435,10 +455,15 @@ export class TerminalSshManager {
     if (requestedRoute === undefined) return { route: { kind: 'host' }, trustSource: 'host-known-hosts', hostKeys: await this.readTrust(checkedTarget) };
     const route = normalizeSshRoute(requestedRoute);
     return this.withRoute(profileId, route, 'sshprep', async (context, probeSignal) => {
-      const parent = await checkedPath(path.dirname(this.agentRoot));
-      if (!parent.isDirectory()) throw unsafe();
-      try { await mkdir(this.agentRoot, { mode: 0o700 }); } catch (error) { if (error.code !== 'EEXIST') throw error; }
-      await checkedDirectory(this.agentRoot, { privateMode: true });
+      try {
+        const parent = await checkedPath(path.dirname(this.agentRoot));
+        if (!parent.isDirectory()) throw unsafe();
+        try { await mkdir(this.agentRoot, { mode: 0o700 }); } catch (error) { if (error.code !== 'EEXIST') throw error; }
+        await checkedDirectory(this.agentRoot, { privateMode: true });
+      } catch (error) {
+        if (error.code === 'SSH_UNSAFE_PATH') throw Object.assign(error, { sshDiagnostic: probeSetupFailure() });
+        throw fail('SSH_HOST_PROBE_INVALID', '无法安全准备所选线路的主机指纹探测。', probeSetupFailure());
+      }
       const result = await this.probeHost({ target: checkedTarget, routeBinding: context.routeIdentity,
         isActive: () => !this.closed && routeActive(context), signal: probeSignal, nodeExecutable: this.nodeExecutable,
         root: this.agentRoot, hostHome: this.hostHome,
@@ -447,15 +472,20 @@ export class TerminalSshManager {
             || request.allowHalfOpen !== true) throw invalid();
           return openSshRouteSocket({ target: checkedTarget, routeContext: context, signal: request.signal ?? probeSignal });
         } });
-      if (!result || result.routeBinding !== context.routeIdentity || result.unverified !== true
-        || !Array.isArray(result.hostKeys) || !result.hostKeys.length || result.hostKeys.length > 32 || !routeActive(context))
-        throw fail('SSH_HOST_PROBE_FAILED', '无法核验所选线路返回的主机指纹。');
-      const hostKeys = result.hostKeys.map(value => {
-        const key = publicKey(value?.text);
-        if (key.fingerprint !== value.fingerprint) throw fail('SSH_HOST_PROBE_FAILED', '无法核验所选线路返回的主机指纹。');
-        return { fingerprint: key.fingerprint, text: key.text };
-      }).sort((a, b) => a.fingerprint.localeCompare(b.fingerprint));
-      if (new Set(hostKeys.map(key => key.fingerprint)).size !== hostKeys.length) throw fail('SSH_HOST_PROBE_FAILED', '无法核验所选线路返回的主机指纹。');
+      const probeFailed = (stage, reason) => fail('SSH_HOST_PROBE_FAILED', '无法核验所选线路返回的主机指纹。', { stage, reason });
+      if (!routeActive(context) || result?.routeBinding !== context.routeIdentity) throw probeFailed('route', 'unknown');
+      if (result.unverified !== true || !Array.isArray(result.hostKeys) || !result.hostKeys.length)
+        throw probeFailed('ssh', 'no-host-key');
+      if (result.hostKeys.length > 32) throw probeFailed('ssh', 'unknown');
+      let hostKeys;
+      try {
+        hostKeys = result.hostKeys.map(value => {
+          const key = publicKey(value?.text);
+          if (key.fingerprint !== value.fingerprint) throw invalid();
+          return { fingerprint: key.fingerprint, text: key.text };
+        }).sort((a, b) => a.fingerprint.localeCompare(b.fingerprint));
+      } catch { throw probeFailed('ssh', 'unknown'); }
+      if (new Set(hostKeys.map(key => key.fingerprint)).size !== hostKeys.length) throw probeFailed('ssh', 'unknown');
       return { route, trustSource: 'probe', routeIdentity: context.routeIdentity, hostKeys };
     }, signal);
   }
@@ -553,7 +583,7 @@ export class TerminalSshManager {
       const { record, liveEligible } = trustSource(selected) !== 'probe' ? await retain()
         : await this.withRoute(profileId, normalizeSshRoute(selected.route), 'sshsave', async context => {
           if (context.routeIdentity !== selected.routeIdentity || !routeActive(context))
-            throw fail('SSH_ROUTE_CHANGED', 'SSH 所选网络已改变，请重新读取指纹并确认。');
+            throw sshRouteFailure('SSH_ROUTE_CHANGED', 'SSH 所选网络已改变，请重新读取指纹并确认。', selected.route);
           return retain();
         });
       const update = await this.extendSessions(profileId, record, liveEligible, selected.routeIdentity);
@@ -642,7 +672,7 @@ export class TerminalSshManager {
       && lease.child.exitCode == null && lease.child.signalCode == null;
   }
   connectionActive(lease, alias) {
-    if (lease.revoked || this.closed || lease.controller.signal.aborted) return false;
+    if (lease.revoked || this.closed || lease.controller.signal.aborted || lease.lostRoutes.has(alias)) return false;
     const record = lease.records.find(value => value.alias === alias);
     if (!record || !routeActive(lease.routeContexts.get(alias))) return false;
     if (authType(record) === 'password') {
@@ -651,6 +681,36 @@ export class TerminalSshManager {
       return !!grant && this.passwordGrant(record.id) === grant;
     }
     return this.agentActive(lease);
+  }
+  publishHostNetworkGrants(lease) {
+    if (!lease.onHostNetworkGrantsChanged || !lease.setupSucceeded) return;
+    const hosts = [...new Set(lease.records.filter(record => record.route.kind === 'host'
+      && !lease.revokedHostNetworkAliases.has(record.alias)
+      && this.connectionActive(lease, record.alias)).map(record => record.host))];
+    if (same(hosts, lease.hostNetworkGrants)) return;
+    lease.onHostNetworkGrantsChanged(hosts);
+    lease.hostNetworkGrants = hosts;
+  }
+  revokeHostNetworkGrants(lease, matches) {
+    if (!lease.onHostNetworkGrantsChanged || !lease.setupSucceeded || lease.controller.signal.aborted || this.closed) return;
+    const aliases = lease.records.filter(record => record.route.kind === 'host' && matches(record)
+      && !lease.revokedHostNetworkAliases.has(record.alias)).map(record => record.alias);
+    if (!aliases.length) return;
+    for (const alias of aliases) lease.revokedHostNetworkAliases.add(alias);
+    this.publishHostNetworkGrants(lease);
+    // Revocation is immediate in the bridge. Serialize the CLI's metadata
+    // update with the same protected writes used for hot-add and route loss.
+    void this.updateSession(lease, async () => {
+      const manifest = sessionManifest(lease, lease.records.filter(record => !lease.lostRoutes.has(record.alias)),
+        [...lease.lostRoutes.values()].map(lost => lost.record));
+      try {
+        await this.replacePublicFiles(lease, new Map([[lease.files.manifest, JSON.stringify(manifest)],
+          [lease.files.state, this.sessionState(lease, manifest, lease.configuredRecords)]]), new Set());
+        lease.manifest = manifest;
+      } catch {
+        void this.disposeSession(lease).catch(() => {});
+      }
+    });
   }
   async verifySocket(socket) {
     const info = await checkedPath(socket);
@@ -701,8 +761,18 @@ export class TerminalSshManager {
       { env: this.nativeEnvironment(lease.publicDirectory), stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
     lease.child = child; lease.processError = false; lease.stopped = false;
     child.stderr?.resume();
-    child.once('error', () => { lease.processError = true; if (!child.pid) lease.stopped = true; });
-    child.once('exit', () => { lease.stopped = true; });
+    const revokeHostNetworkKeys = () => this.revokeHostNetworkGrants(lease, record => authType(record) === 'publickey');
+    child.once('error', () => {
+      if (lease.child !== child) return;
+      lease.processError = true;
+      if (!child.pid) lease.stopped = true;
+      revokeHostNetworkKeys();
+    });
+    child.once('exit', () => {
+      if (lease.child !== child) return;
+      lease.stopped = true;
+      revokeHostNetworkKeys();
+    });
     const deadline = Date.now() + 3000;
     while (true) {
       this.checkLease(lease);
@@ -825,6 +895,67 @@ export class TerminalSshManager {
       await verify();
     } finally { await directory.close(); }
   }
+  updateSession(lease, operation) {
+    const task = Promise.resolve(lease.extension).catch(() => {}).then(() => lease.revoked ? 'closed' : operation());
+    lease.extension = task;
+    const clear = () => { if (lease.extension === task) lease.extension = null; };
+    void task.then(clear, clear);
+    return task;
+  }
+  revokeProxy(lease, proxyId) {
+    if (lease.revoked) return;
+    let changed = false;
+    for (const record of lease.records) {
+      const { alias } = record, context = lease.routeContexts.get(alias);
+      if (context?.route.kind !== 'environment' || context.proxyId !== proxyId || lease.lostRoutes.has(alias)) continue;
+      const lost = { record, context, grant: lease.passwordGrants.get(record.id) };
+      lease.lostRoutes.set(alias, lost);
+      lease.passwordGrants.delete(record.id);
+      lease.directTransport.removeConnection(alias);
+      lost.stopped = Promise.resolve(lease.passwordBroker?.removeConnection(alias)).then(() => true, () => false);
+      changed = true;
+    }
+    if (!changed) return;
+    lease.routeRevision++;
+    return this.updateSession(lease, async () => {
+      const records = lease.records.filter(record => !lease.lostRoutes.has(record.alias));
+      const manifest = sessionManifest(lease, records, [...lease.lostRoutes.values()].map(lost => lost.record));
+      const publicKeys = new Map(lease.files.publicKeys);
+      const changes = this.sessionFiles(lease, records, manifest, lease.configuredRecords, publicKeys);
+      let keysRemoved = false;
+      for (const record of lease.records) {
+        if (!lease.lostRoutes.has(record.alias) || !publicKeys.has(record.id)) continue;
+        changes.set(publicKeys.get(record.id), null);
+        publicKeys.delete(record.id);
+        keysRemoved = true;
+      }
+      try {
+        await this.replacePublicFiles(lease, changes, new Set());
+        if (keysRemoved && this.agentActive(lease)) {
+          await this.execute('/usr/bin/ssh-add', ['-D'], this.nativeOptions(lease.publicDirectory, lease.files.socket));
+          await this.loadAgentGroups(lease, records.filter(record => !lease.lostRoutes.has(record.alias)));
+        }
+        lease.records = records; lease.manifest = manifest; lease.files.publicKeys = publicKeys;
+      } catch {
+        // A failed file update or agent reload leaves the runtime uncertain.
+        void this.disposeSession(lease).catch(() => {});
+        return 'failed';
+      }
+    });
+  }
+  restoreProxy(lease, proxyId) {
+    const lostRoutes = [...lease.lostRoutes.values()].filter(lost => lost.context.proxyId === proxyId);
+    if (!lostRoutes.length) return;
+    return this.updateSession(lease, async () => {
+      for (const lost of lostRoutes) {
+        if (lease.revoked) break;
+        if (lease.lostRoutes.get(lost.record.alias) === lost && typeof lost.context.recover === 'function' && await lost.stopped)
+          // The recovered context's own isActive pins proxy, epoch and core;
+          // a restarted core legitimately has a new routeIdentity.
+          await this.extendSession(lease, lost.record, true, undefined, lost);
+      }
+    });
+  }
   // Called inside save's mutation. Startup registers its snapshot before its
   // first setup await, so either that snapshot or this pass includes the save.
   async extendSessions(profileId, record, liveEligible, routeIdentity) {
@@ -833,8 +964,7 @@ export class TerminalSshManager {
       await lease.setup;
       if (!lease.setupSucceeded || lease.revoked) return 'closed';
       const eligible = liveEligible && (authType(record) !== 'publickey' || inside(lease.protectedSshDirectory, record.keyPath));
-      lease.extension = this.extendSession(lease, record, eligible, routeIdentity);
-      try { return await lease.extension; } finally { lease.extension = null; }
+      return this.updateSession(lease, () => this.extendSession(lease, record, eligible, routeIdentity));
     }));
     const applied = results.filter(result => result === 'applied').length;
     const failed = results.filter(result => result === 'failed').length;
@@ -843,15 +973,15 @@ export class TerminalSshManager {
     if (results.includes('deferred')) return liveUpdate('deferred', 0, 0, 'SSH_KEY_OUTSIDE_PROTECTED');
     return liveUpdate('none');
   }
-  async extendSession(lease, record, eligible, routeIdentity) {
+  async extendSession(lease, record, eligible, routeIdentity, recovery) {
     const { files } = lease;
-    const configured = [...lease.configuredRecords, record];
+    const configured = recovery ? lease.configuredRecords : [...lease.configuredRecords, record];
     const oldFiles = this.sessionFiles(lease, lease.records, lease.manifest, configured);
     try {
       this.checkLease(lease);
       // Refuse the saved target before preparing any grant, even when this
       // lease cannot load the record and must defer it to a new terminal.
-      await this.replacePublicFiles(lease, new Map([[files.state, oldFiles.get(files.state)]]), new Set());
+      if (!recovery) await this.replacePublicFiles(lease, new Map([[files.state, oldFiles.get(files.state)]]), new Set());
       lease.configuredRecords = configured;
     } catch {
       if (!lease.revoked) void this.disposeSession(lease).catch(() => {});
@@ -860,18 +990,21 @@ export class TerminalSshManager {
     if (!eligible) return 'deferred';
 
     const key = authType(record) === 'publickey';
-    const records = [...lease.records, record], manifest = sessionManifest(records);
+    const records = [...lease.records, record], manifest = sessionManifest(lease, records,
+      [...lease.lostRoutes.values()].filter(lost => lost !== recovery).map(lost => lost.record));
+    const routeRevision = lease.routeRevision;
     const publicKeys = new Map(files.publicKeys);
     const replaced = new Set(), newFiles = new Set(), revoke = [];
     const previousTransport = lease.directTransport, previousBroker = lease.passwordBroker, previousAgent = lease.child;
     let context, secret, grant, keyTouched = false;
     const check = () => {
       this.checkLease(lease);
-      if (!routeActive(context) || routeIdentity !== undefined && routeIdentity !== context.routeIdentity)
+      if (lease.routeRevision !== routeRevision || !routeActive(context) || routeIdentity !== undefined && routeIdentity !== context.routeIdentity)
         throw fail('SSH_ROUTE_CHANGED', 'SSH 所选网络已改变，请重新读取指纹并确认。');
     };
     try {
-      context = await this.routeContext(lease.profileId, record.route, lease.sessionId, lease.controller.signal);
+      context = recovery ? await recovery.context.recover(lease.controller.signal)
+        : await this.routeContext(lease.profileId, record.route, lease.sessionId, lease.controller.signal);
       check(); await this.revalidate(record, { trust: true }); check();
       describeSshSession(manifest, this.now());
       if (key) { await this.verifyPrivateKey(lease, record); check(); }
@@ -884,12 +1017,17 @@ export class TerminalSshManager {
         nextFiles.set(publicKeyPath, `${record.publicKey}\n`);
       } else {
         grant = this.passwordGrant(record.id);
-        if (!grant) throw fail('SSH_SESSION_CLOSED', 'SSH 会话已取消。');
+        if (!grant || recovery && grant !== recovery.grant) throw fail('SSH_SESSION_CLOSED', 'SSH 会话已取消。');
         secret = Buffer.from(grant.secret);
         if (!lease.passwordBroker) await this.startPasswordBroker(lease, new Map());
       }
       check();
-      for (const [filename, content] of this.sessionFiles(lease, records, manifest, configured, publicKeys)) nextFiles.set(filename, content);
+      const publishedFiles = this.sessionFiles(lease, records, manifest, configured, publicKeys);
+      // Keep the recovery refusal visible while the native signing grant is staged.
+      const discovery = new Map();
+      for (const [filename, content] of publishedFiles) {
+        (recovery && key && [files.manifest, files.state].includes(filename) ? discovery : nextFiles).set(filename, content);
+      }
       await this.replacePublicFiles(lease, nextFiles, replaced, newFiles);
       check();
       revoke.push(lease.directTransport.addConnection(directTarget(record)));
@@ -907,6 +1045,10 @@ export class TerminalSshManager {
         await this.verifyAgentKeys(lease, records);
       }
       check();
+      if (discovery.size) {
+        await this.replacePublicFiles(lease, discovery, replaced);
+        check();
+      }
       if (key ? !this.agentActive(lease) : this.passwordGrant(record.id) !== grant) throw fail('SSH_SESSION_CLOSED', 'SSH 会话已取消。');
       // Publish the routing authority together. Until this point, both
       // listeners reject the new alias even if a shim reads the new files.
@@ -914,17 +1056,23 @@ export class TerminalSshManager {
       if (grant) lease.passwordGrants.set(record.id, grant);
       if (key) files.publicKeys = publicKeys;
       lease.manifest = manifest; lease.records = records;
+      this.publishHostNetworkGrants(lease);
+      if (recovery) {
+        lease.lostRoutes.delete(record.alias);
+        await this.releaseRoute(recovery.context).catch(() => {});
+      }
       return 'applied';
     } catch {
       if (key && lease.child && (keyTouched || !previousAgent)) {
         try {
           if (keyTouched && !lease.controller.signal.aborted) {
             await this.execute('/usr/bin/ssh-add', ['-D'], this.nativeOptions(lease.publicDirectory, files.socket));
-            await this.loadAgentGroups(lease, lease.records);
+            await this.loadAgentGroups(lease, lease.records.filter(record => !lease.lostRoutes.has(record.alias)));
           }
           if (!previousAgent || lease.controller.signal.aborted) await this.stopAgent(lease);
         } catch {
           lease.processError = true;
+          this.revokeHostNetworkGrants(lease, record => authType(record) === 'publickey');
           await this.stopAgent(lease).catch(() => {});
         }
       }
@@ -950,7 +1098,7 @@ export class TerminalSshManager {
       return 'failed';
     } finally { secret?.fill(0); }
   }
-  async createSession({ profileId, sessionId, directories, proxyUrl, nodeExecutable = this.nodeExecutable, signal } = {}) {
+  async createSession({ profileId, sessionId, directories, proxyUrl, nodeExecutable = this.nodeExecutable, signal, onHostNetworkGrantsChanged } = {}) {
     id(profileId); id(sessionId); await this.ready; await this.queue; this.assertOpen();
     this.restorePasswords(profileId);
     const allRecords = structuredClone(this.profiles.get(profileId) ?? []), base = this.protection(allRecords, nodeExecutable);
@@ -974,11 +1122,13 @@ export class TerminalSshManager {
       runtimeReadOnlyPaths: base.readOnlyPaths, passwordGrants: new Map(), directToken: randomBytes(32).toString('hex'),
       revoked: false, child: null, directory: null, directoryIdentity: null, publicDirectory: null, publicIdentity: null,
       binIdentity: null, processError: false, stopped: false, cleanup: null, passwordBroker: null, directTransport: null,
-      routeContexts: new Map(), controller, detachSignal: () => signal?.removeEventListener('abort', abort),
+      routeContexts: new Map(), lostRoutes: new Map(), routeRevision: 0, controller, detachSignal: () => signal?.removeEventListener('abort', abort),
+      onHostNetworkGrantsChanged, hostNetworkGrants: [], revokedHostNetworkAliases: new Set(),
       setup: new Promise(resolve => { settleSetup = resolve; }) };
     controller.signal.addEventListener('abort', () => {
       // An in-flight native command or runtime write must not delay signing
-      // revocation. The normal cleanup still confirms process exit.
+      // and proxy access revocation. Cleanup still confirms process exit.
+      this.publishHostNetworkGrants(lease);
       try { lease.child?.kill('SIGTERM'); } catch {}
     }, { once: true });
     const check = () => this.checkLease(lease);
@@ -1004,7 +1154,7 @@ export class TerminalSshManager {
         lease.routeContexts.set(record.alias, context); check(); records.push(record);
       }
       const keyRecords = records.filter(record => authType(record) === 'publickey');
-      lease.manifest = sessionManifest(records);
+      lease.manifest = sessionManifest(lease, records);
       describeSshSession(lease.manifest, this.now());
       for (const record of records) {
         const baseline = this.#keyIdentities.get(record.id);
@@ -1045,7 +1195,8 @@ export class TerminalSshManager {
         const file = path.join(lease.publicDirectory, `${record.id}.pub`); files.publicKeys.set(record.id, file);
         await writeFile(file, `${record.publicKey}\n`, { mode: 0o400, flag: 'wx' }); check();
       }
-      for (const name of ['terminal-ssh-proxy.mjs', 'terminal-ssh-direct.mjs', 'terminal-ssh-command.mjs', 'terminal-ssh-route.mjs', 'terminal-ssh-client.mjs']) {
+      for (const name of ['terminal-ssh-proxy.mjs', 'terminal-ssh-direct.mjs', 'terminal-ssh-command.mjs',
+        'terminal-ssh-route.mjs', 'terminal-ssh-client.mjs', 'terminal-ssh-errors.mjs']) {
         await writeFile(path.join(lease.publicDirectory, name), await readFile(new URL(name, import.meta.url)), { mode: 0o400, flag: 'wx' });
       }
       const knownHosts = await adHocTrustFile(directories); check();
@@ -1075,9 +1226,16 @@ export class TerminalSshManager {
         ENVARA_SSH_DIRECT_SOCKET: files.transportSocket, ENVARA_SSH_DIRECT_TOKEN: lease.directToken },
         binDirectory, readablePaths: [lease.publicDirectory], readOnlyPaths: [...new Set([lease.publicDirectory, ...base.readOnlyPaths])],
         agentSocket: files.socket, allowedAgentSocket: files.socket, allowedSockets, dispose,
-        describe: () => describeSshSession(lease.manifest, this.now(), { closed: lease.revoked || this.closed,
-          unavailableAliases: lease.records.filter(record => !this.connectionActive(lease, record.alias)).map(record => record.alias) }) };
+        revokeProxy: proxyId => this.revokeProxy(lease, proxyId),
+        restoreProxy: proxyId => this.restoreProxy(lease, proxyId),
+        describe: () => {
+          const records = lease.records.filter(record => !lease.lostRoutes.has(record.alias));
+          const manifest = sessionManifest(lease, records, [...lease.lostRoutes.values()].map(lost => lost.record));
+          return describeSshSession(manifest, this.now(), { closed: lease.revoked || this.closed,
+            unavailableAliases: records.filter(record => !this.connectionActive(lease, record.alias)).map(record => record.alias) });
+        } };
       lease.setupSucceeded = true;
+      this.publishHostNetworkGrants(lease);
     } catch (error) {
       failure = error.code?.startsWith('SSH_') ? error : fail('SSH_AGENT_FAILED', '受保护的 SSH 通道未能创建。');
     } finally {
@@ -1097,8 +1255,17 @@ export class TerminalSshManager {
     if (lease.cleanup) return lease.cleanup;
     lease.cleanup = (async () => {
       await lease.setup;
-      await lease.extension;
+      await lease.extension?.catch(() => {});
       let failure;
+      if (lease.setupSucceeded && !lease.closedStateWritten) {
+        const manifest = { ...sessionManifest(lease, []), closed: true };
+        const { files } = lease;
+        try {
+          await this.replacePublicFiles(lease, new Map([[files.state, this.sessionState(lease, manifest, lease.configuredRecords)],
+            [files.manifest, JSON.stringify(manifest)]]), new Set());
+          lease.closedStateWritten = true;
+        } catch { /* Continue removing the runtime and its capabilities. */ }
+      }
       if (lease.directTransport) {
         try { await lease.directTransport.dispose(); lease.directTransport = null; }
         catch { failure = fail('SSH_CLEANUP_FAILED', 'SSH 直连通道清理尚未确认，请重试结束会话。'); }

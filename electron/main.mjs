@@ -218,10 +218,12 @@ const applicationUpdates = createDesktopApplicationUpdateController({
     workCombinations: workspaceTools.workCombinations, pendingImports, notionTrialReserved,
     extraBusy: workspaceTools.supportExportPending }),
   isClosing: () => quitting, beginClosing: () => { quitting = true; requestEpoch++; },
-  restoreOpen: () => { quitting = false; }, shutdownStrict: () => shutdownOwnedServices({ strict: true }),
+  restoreOpen: () => { quitting = false; proxyCore?.setRecoveryPaused(false); }, shutdownStrict: () => shutdownOwnedServices({ strict: true }),
   quitApplication: () => app.quit(), exitStartup: code => app.exit(code), relaunchStartup: () => app.relaunch(),
 });
 const shutdownOwnedServices = async ({ strict = false } = {}) => {
+  networkRecovery?.cancelStartupEgress();
+  proxyCore?.setRecoveryPaused(true);
   await applicationUpdates.close();
   await workspaceTools.close();
   return shutdownDesktopServices({ applications, diagnostics: notionDiagnostics,
@@ -291,7 +293,8 @@ async function applicationStorageCandidates() {
   const environments = new Map(workspace.profiles.map(profile => [pfAttachEnvironmentId(profile.id), profile.name]));
   return { attachedApplicationActive: inventory.attachedApplicationActive === true,
     registrations: inventory.registrations.map(item => ({ id: item.registrationId, bundle: item.bundle, versions: item.versions, bytes: item.bytes,
-      name: path.basename(item.bundle || '', '.app') || item.identifier || null, inUse: attachedBundles.has(item.bundle) })),
+      name: path.basename(item.bundle || '', '.app') || item.identifier || null, inUse: attachedBundles.has(item.bundle),
+      ...(item.reclamation ? { reclamation: item.reclamation } : {}) })),
     environments: inventory.environments.map(item => ({ id: item.environmentId, bytes: item.bytes,
       environment: environments.get(item.environmentId) ?? null, inUse: environments.has(item.environmentId) })) };
 }
@@ -759,7 +762,8 @@ const ownedQuit = createOwnedQuitController({
   hasResources: () => desktopStartup.phase === 'starting' || !!(service || sidecar || terminal || proxyCore), startup: () => runtimeStep('shutdown.startup', () => desktopStartup.settled),
   shutdown: shutdownOwnedServices, quit: () => app.quit(), onStateChange: value => {
     quitting = value;
-    if (value) requestEpoch++;
+    proxyCore?.setRecoveryPaused(value);
+    if (value) { requestEpoch++; networkRecovery?.cancelStartupEgress(); }
     if (value && ['idle', 'starting'].includes(desktopStartup.phase)) void desktopStartup.close();
   },
   onFailure: () => {
@@ -787,15 +791,21 @@ async function initializeDesktopServices({ checkOpen }) {
     service = new EnvaraService(dataDir, runtime, { platform: process.platform, appVersion: app.getVersion() }, publish);
     await initializeStep('workspace-store', () => service.ready);
   } else {
-    proxyCore = new ProxyCoreManager({ dataDir, resourcesDir: app.isPackaged ? path.join(process.resourcesPath, 'proxy-core') : path.join(root, 'build/proxy-core'), onChange: event => {
-      if (event?.id && event.status === 'failed') {
-        service?.invalidateManagedProxy?.(event.id);
-        // Revoke matching dedicated Claude sessions immediately; the core's
-        // event delivery must not wait for slow child-process cleanup.
-        void terminal?.invalidateManagedProxy?.(event.id)?.catch(() => {});
-      }
-      return publish();
-    } });
+    proxyCore = new ProxyCoreManager({ dataDir, resourcesDir: app.isPackaged ? path.join(process.resourcesPath, 'proxy-core') : path.join(root, 'build/proxy-core'),
+      recheckRecoveredProxy: process.platform === 'darwin' ? (...args) => service.recheckRecoveredProxy(...args) : undefined,
+      onChange: event => {
+        if (event?.id && event.status === 'failed') {
+          service?.invalidateManagedProxy?.(event.id);
+          // Revoke matching dedicated Claude sessions immediately; the core's
+          // event delivery must not wait for slow child-process cleanup.
+          void terminal?.invalidateManagedProxy?.(event.id)?.catch(() => {});
+        } else if (event?.id && event.status === 'stopped') {
+          void terminal?.revokeManagedSshRoutes(event.id)?.catch(() => {});
+        } else if (event?.id && event.status === 'running') {
+          void terminal?.restoreManagedSshRoutes(event.id)?.catch(() => {});
+        }
+        return publish();
+      } });
     await initializeStep('proxy-initialize', () => proxyCore.initialize().catch(() => {}));
     sidecar = new SidecarManager({ dataDir, resourcesDir: app.isPackaged ? path.join(process.resourcesPath, 'backend') : path.join(root, 'build/backend'), onChange: publish, startupStep: initializeStep });
     await initializeStep('sidecar-initialize', () => sidecar.initialize());
@@ -836,6 +846,7 @@ async function initializeDesktopServices({ checkOpen }) {
       additionalExecutablePaths: [path.join(app.isPackaged ? process.resourcesPath : path.join(root, 'build'), 'backend', 'playwright-driver')],
       resolveContext: id => service.resolveWorkspaceContext(id),
       resolveSshContext: id => service.resolveWorkspaceContext(id, { requireManagedRoute: true }),
+      runningSshRoute: proxyId => proxyCore.runningRoute(proxyId),
       onEvent: event => {
         for (const { window: view, kind, profileId } of views.values()) if (!view.isDestroyed() && (kind === 'workspace' || profileId === event.profileId)) view.webContents.send('envara:terminal-event', event);
         if (event.type === 'exit' && !views.size) void quitWhenIdle().catch(() => app.quit());
@@ -909,8 +920,10 @@ async function initializeDesktopServices({ checkOpen }) {
       profileExists: async id => (await service.snapshot()).profiles.some(profile => profile.id === id), onEvent: publish });
     await initializeStep('applications-store', () => applications.ready);
     await initializeStep('application-routing-status', () => applications.getApplicationRoutingStatus());
-    networkRecovery = createNetworkRecoveryMonitor({ recover: options => service.recoverNetwork(options),
-      isOnline: () => net.isOnline(), powerMonitor, onChange: publish });
+    networkRecovery = createNetworkRecoveryMonitor({ recover: options => quitting ? { ok: true, checkedRouteCount: 0 } : service.recoverNetwork(options),
+      isOnline: () => net.isOnline(), powerMonitor, onChange: publish,
+      pollIntervalMs: process.platform === 'darwin' ? 2000 : 5000,
+      onPoll: (online, changed) => proxyCore.pollRecovery(online, changed) });
   }
 }
 
@@ -938,12 +951,19 @@ if (ownsLock) void startupStep('electron-ready', () => app.whenReady()).then(() 
   ]));
   if (process.platform === 'darwin') app.dock?.setIcon(nativeImage.createFromPath(path.join(root, 'build/icon.png')));
   workspaceWindow.markReady();
-  void workspaceWindow.open().catch(reportStartupFailure);
-  void desktopStartup.start().then(() => {
+  const opened = workspaceWindow.open();
+  void opened.catch(reportStartupFailure);
+  const ready = desktopStartup.start();
+  void ready.then(() => {
     startupDiagnostics?.mark('startup-complete');
     if (quitting) return;
     void publish();
     const refreshTimer = setInterval(() => { void publish(); }, 4000);
     refreshTimer.unref();
   }).catch(reportStartupFailure);
+  if (process.platform === 'darwin' && !isSmoke && !isWorkspaceSmoke) {
+    void Promise.all([ready, opened]).then(([, view]) => {
+      if (!quitting && view && !view.isDestroyed()) networkRecovery?.scheduleStartupEgress(options => service.checkStartupEgress(options));
+    }).catch(() => {}); // Readiness failures are reported by the startup handlers above.
+  }
 }).catch(reportStartupFailure);

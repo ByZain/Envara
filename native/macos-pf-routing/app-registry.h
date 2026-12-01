@@ -30,7 +30,7 @@ struct envara_app_registry_fixture_hook {
 /* Production always uses the fixed sibling registry, real/effective root and
  * root-owned ACL-free ancestors. Fixture mode requires a canonical caller-owned
  * 0700 temporary parent outside the fixed system tree, never uid/euid root.
- * create=0 and resolve perform no writes. No API deletes a snapshot or record.
+ * create=0 and resolve perform no writes.
  * Strict copy preserves bounded relative internal bundle symlinks exactly;
  * external/absolute/dangling/cyclic links, regular hardlinks, extended ACLs,
  * app xattrs, special nodes and nonstandard execute bits refuse. Only bounded
@@ -50,14 +50,26 @@ int envara_app_registry_resolve(struct envara_app_registry *registry, const char
 int envara_app_registry_retire(struct envara_app_registry *registry, const char *registration_id);
 /* The latest committed version of a registration and whether resolve still
  * accepts it for the current original. ENOENT: never registered or no version
- * yet. EIDRM: retired (or a delete was interrupted). EINPROGRESS: a copy was
- * interrupted. Read-only. */
+ * yet. EIDRM: retired (or a delete was interrupted). A validated interrupted
+ * copy keeps the latest committed version non-reusable. Read-only. */
 int envara_app_registry_current(struct envara_app_registry *registry, const char *registration_id,
                                 char version_id[37], int *reusable);
 /* Removes one registration and every one of its copies. Durably retires it
  * first, refuses with EBUSY while any process runs from one of its copies, and
  * never follows a symlink. ENOENT when there is nothing to remove. */
 int envara_app_registry_delete(struct envara_app_registry *registry, const char *registration_id);
+struct envara_app_reclaim_result {
+    uint64_t bytes_reclaimed;
+    unsigned generations_reclaimed, generations_retained;
+    const char *reason;
+};
+/* Call only under native launch/stop exclusion after a verified launch of
+ * keep_version_id or a confirmed stop. Independently validates that UUID as
+ * the registry's latest commit and proves candidate process/path absence.
+ * Registry locking excludes concurrent copies. No data-root access. */
+int envara_app_registry_reclaim(struct envara_app_registry *registry, const char *registration_id,
+                               const char *keep_version_id, const struct envara_app_registry_fixture_hook *fixture_hook,
+                               struct envara_app_reclaim_result *out);
 #define ENVARA_APP_DATA_ROOT "/Library/PrivilegedHelperTools/io.envara.pf-app-data"
 /* Removes one environment's attached-application data. Refuses with EBUSY while
  * any attached application runs, and never follows a symlink, including the

@@ -364,6 +364,22 @@ test('custom SSH connection and forwarding options are refused before and immedi
   }
 });
 
+test('unsupported-option message names only an eligible option and excludes its value', async () => {
+  for (const [args, suffix] of [
+    [['-i', '/private/fixture-key'], ' Rejected option -i.'],
+    [['-o', 'ProxyCommand=synthetic@fixture.invalid'], ' Rejected option -o ProxyCommand.'],
+    [['-oHostKeyAlgorithms ssh-rsa'], ' Rejected option -o HostKeyAlgorithms.'],
+    [['-o', 'fixture.invalid=value'], ' Rejected option -o.'],
+    [['-oKey123=synthetic-secret'], ''],
+    [['-i/private/fixture-key'], ''],
+    [['--custom=fixture.invalid'], ''],
+  ]) {
+    const result = await invoke({ argv: [connection.alias, ...args] });
+    assert.equal(result.code, 2);
+    assert.equal(result.calls.length, 0);
+    assert.equal(result.stderr, 'Envara SSH [SSH_OPTIONS_UNSUPPORTED]: Custom connection options are not allowed. Use only -p PORT, -l USER, -T, -t, -v, -vv or -vvv. Run envara-ssh help for examples.' + suffix + '\n');
+  }
+});
 test('IPv6 destinations use validated host identity and a separately matched port', () => {
   const ipv6 = { ...connection, host: '2001:db8::12' };
   for (const host of ['2001:db8::12', '[2001:db8::12]']) assert.equal(parse(['-p2222', `fixture@${host}`], [ipv6]).alias, connection.alias);

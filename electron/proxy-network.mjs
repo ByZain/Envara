@@ -176,8 +176,9 @@ export class ProxyNetworkProbe {
     for (const controller of this.controllers) controller.abort();
   }
   close() { this.closed = true; for (const controller of this.controllers) controller.abort(); }
-  async probe(input, { force = false } = {}) {
+  async probe(input, { force = false, signal } = {}) {
     if (this.closed) throw failure('APP_CLOSING');
+    if (signal?.aborted) throw failure('NETWORK_CHANGED');
     const proxy = proxyValues(input);
     assertHttpProxyUsername(proxy?.protocol, proxy?.username);
     const key = proxyFingerprint(proxy);
@@ -185,8 +186,8 @@ export class ProxyNetworkProbe {
     if (pending) return structuredClone(await pending);
     const entry = this.cache.get(key);
     if (!force && entry?.result.ok && this.nowMs() - entry.timestamp < this.cacheTtlMs) return structuredClone(entry.result);
-    const operation = this.lookup(proxy).then((result) => {
-      if (this.inflight.get(key) === operation) {
+    const operation = this.lookup(proxy, signal).then((result) => {
+      if (!signal?.aborted && this.inflight.get(key) === operation) {
         if (this.cache.size >= 512 && !this.cache.has(key)) this.cache.delete(this.cache.keys().next().value);
         this.cache.set(key, { timestamp: this.nowMs(), result });
       }
@@ -196,13 +197,14 @@ export class ProxyNetworkProbe {
     try { return structuredClone(await operation); }
     finally { if (this.inflight.get(key) === operation) this.inflight.delete(key); }
   }
-  async lookup(proxy) {
+  async lookup(proxy, signal) {
     const revision = this.networkRevision;
     const started = this.nowMs(); let code = 'NETWORK_FAILED', source = null;
     const attempts = [];
     const diagnostics = () => sanitizeNetworkDiagnostics({ version: 1, attempts });
+    const cancelled = () => this.closed || revision !== this.networkRevision || signal?.aborted;
     for (const endpoint of this.endpoints) {
-      if (this.closed || revision !== this.networkRevision) break;
+      if (cancelled()) break;
       source = endpoint.source;
       const attemptStarted = this.nowMs();
       const attempt = { source: networkDiagnosticSource(endpoint.source), elapsedMs: 0, outcome: 'failure', errorCode: 'NETWORK_FAILED',
@@ -220,11 +222,13 @@ export class ProxyNetworkProbe {
         if (errorCode) attempt.errorCode = errorCode; else delete attempt.errorCode;
       };
       let agent; const controller = new AbortController(); this.controllers.add(controller);
+      const abort = () => controller.abort();
+      signal?.addEventListener('abort', abort, { once: true });
       try {
         agent = createProxyAgent(proxy, this.timeoutMs, this.tlsOptions, controller.signal);
         configurationReady = true; observe('configuration', 'passed');
         const data = await this.transport({ url: endpoint.url, agent, timeoutMs: this.timeoutMs, maxBodyBytes: this.maxBodyBytes, tlsOptions: this.tlsOptions, controller, onDiagnostic });
-        if (this.closed || revision !== this.networkRevision) { finishAttempt('cancelled', this.closed ? 'APP_CLOSING' : 'NETWORK_CHANGED'); break; }
+        if (cancelled()) { finishAttempt('cancelled', this.closed ? 'APP_CLOSING' : 'NETWORK_CHANGED'); break; }
         validating = true;
         const geo = parseGeoResponse(data, endpoint, proxy);
         observe('validation', 'passed'); finishAttempt('success');
@@ -233,9 +237,10 @@ export class ProxyNetworkProbe {
         code = Object.hasOwn(messages, value?.code) ? value.code : 'NETWORK_FAILED';
         if (!configurationReady) observe('configuration', 'failed');
         else if (validating) observe('validation', 'failed');
-        finishAttempt(this.closed || revision !== this.networkRevision ? 'cancelled' : 'failure', this.closed ? 'APP_CLOSING' : revision !== this.networkRevision ? 'NETWORK_CHANGED' : code);
+        const aborted = cancelled();
+        finishAttempt(aborted ? 'cancelled' : 'failure', this.closed ? 'APP_CLOSING' : aborted ? 'NETWORK_CHANGED' : code);
       }
-      finally { this.controllers.delete(controller); agent?.destroy?.(); }
+      finally { signal?.removeEventListener('abort', abort); this.controllers.delete(controller); agent?.destroy?.(); }
     }
     return { ok: false, scope: 'egress', ip: null, country: null, countryCode: null, region: null, city: null, timezone: null,
       source, checkedAt: new Date(this.nowMs()).toISOString(), latencyMs: null, errorCode: code, message: messages[code], diagnostics: diagnostics() };

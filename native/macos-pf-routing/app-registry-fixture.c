@@ -22,6 +22,7 @@ static const char *error_name(int error) {
         case EIO: return "EIO"; case ENOSPC: return "ENOSPC";
         case ENOTSUP: return "ENOTSUP"; case EIDRM: return "EIDRM";
         case EBUSY: return "EBUSY"; case ELOOP: return "ELOOP"; case E2BIG: return "E2BIG";
+        case EILSEQ: return "EILSEQ"; case ENOTDIR: return "ENOTDIR";
         default: return "OTHER";
     }
 }
@@ -36,6 +37,10 @@ static void json_string(const char *value) {
 }
 static int observation(const char *stage, void *context) {
     struct fault_context *fault = context;
+    if (!strcmp(fault->stage, "hold-after-intent") && !strcmp(stage, "after-intent")) {
+        puts("copy-intent-durable"); fflush(stdout);
+        return getchar() != '\n';
+    }
     if (!strcmp(fault->stage, "mutate-after-copy-file") && !strcmp(stage, "after-copy-file") &&
         ++fault->copied_files == 3 && !fault->mutated) {
         int fd = open(fault->marker, O_WRONLY | O_APPEND | O_NOFOLLOW | O_CLOEXEC);
@@ -85,6 +90,10 @@ static void parent_diagnostic(const char *root) {
     close(fd);
 }
 int main(int argc, char **argv) {
+    if (getuid() != 0 && geteuid() == getuid() && argc == 2 && !strcmp(argv[1], "fixture-hold")) {
+        puts("fixture-process-running"); fflush(stdout);
+        return getchar() != '\n';
+    }
     if (getuid() == 0 || geteuid() != getuid() || argc < 3) return 90;
     if (!strcmp(argv[1], "data-delete")) {
         /* data-delete <data root> <registry root> <environment id> */
@@ -96,13 +105,14 @@ int main(int argc, char **argv) {
     struct envara_app_registration record; memset(&record, 0, sizeof(record));
     int create = !strcmp(argv[1], "open-create");
     if (!create && strcmp(argv[1], "open-read") && strcmp(argv[1], "register") && strcmp(argv[1], "resolve") && strcmp(argv[1], "retire") &&
-        strcmp(argv[1], "current") && strcmp(argv[1], "delete")) return 91;
+        strcmp(argv[1], "current") && strcmp(argv[1], "delete") && strcmp(argv[1], "reclaim") && strcmp(argv[1], "inventory")) return 91;
     int result = envara_app_registry_open(&registry, argv[2], 1, create);
     if (result != 0) { int error = errno; parent_diagnostic(argv[2]); return output(result, error, NULL); }
     int has_record = 0;
     if (!strcmp(argv[1], "register")) {
         if (argc != 8) { envara_app_registry_close(&registry); return 92; }
-        const char *allowed[] = {"none", "after-intent", "after-copy-file", "after-object", "after-commit", "mutate-after-copy-file", "umask-077"};
+        const char *allowed[] = {"none", "after-intent", "after-copy-file", "after-object", "after-commit",
+            "mutate-after-copy-file", "hold-after-intent", "umask-077"};
         int valid = 0; for (size_t i = 0; i < sizeof(allowed) / sizeof(allowed[0]); i++) if (!strcmp(argv[7], allowed[i])) valid = 1;
         if (!valid) { envara_app_registry_close(&registry); return 93; }
         struct fault_context fault; memset(&fault, 0, sizeof(fault)); fault.stage = argv[7];
@@ -124,6 +134,24 @@ int main(int argc, char **argv) {
     } else if (!strcmp(argv[1], "delete")) {
         if (argc != 4) { envara_app_registry_close(&registry); return 99; }
         result = envara_app_registry_delete(&registry, argv[3]);
+    } else if (!strcmp(argv[1], "reclaim")) {
+        if (argc != 6) { envara_app_registry_close(&registry); return 101; }
+        struct fault_context fault = {.stage = argv[5]};
+        struct envara_app_registry_fixture_hook hook = {observation, &fault};
+        struct envara_app_reclaim_result report;
+        result = envara_app_registry_reclaim(&registry, argv[3], argv[4], &hook, &report);
+        int error = result ? errno : 0;
+        envara_app_registry_close(&registry);
+        printf("{\"ok\":%s,\"errno\":%d,\"error\":\"%s\",\"fixtureOnly\":true,\"ready\":false,\"protected\":false,"
+            "\"activatesSystem\":false,\"bytesReclaimed\":%llu,\"generationsReclaimed\":%u,\"generationsRetained\":%u,\"reason\":\"%s\"}\n",
+            result ? "false" : "true", error, error_name(error), (unsigned long long)report.bytes_reclaimed,
+            report.generations_reclaimed, report.generations_retained, report.reason);
+        return result ? 1 : 0;
+    } else if (!strcmp(argv[1], "inventory")) {
+        if (argc != 4) { envara_app_registry_close(&registry); return 102; }
+        result = envara_app_storage_inventory(&registry, argv[3], stdout);
+        envara_app_registry_close(&registry);
+        return result ? 1 : 0;
     } else if (!strcmp(argv[1], "current")) {
         if (argc != 4) { envara_app_registry_close(&registry); return 100; }
         char version[37]; int reusable = 0;

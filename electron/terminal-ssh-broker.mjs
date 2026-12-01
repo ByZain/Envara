@@ -13,6 +13,7 @@ import { TerminalNetworkFence } from './terminal-network-fence.mjs';
 import { captureTerminalProcess, closeTerminalProcess } from './terminal-process.mjs';
 import { createSshChildEnvironment, describeSshSession, parseSshInvocation } from './terminal-ssh-command.mjs';
 import { validateSshProxyUrl } from './terminal-ssh-proxy.mjs';
+import { sshConnectDetails } from './terminal-ssh-errors.mjs';
 
 const require = createRequire(import.meta.url);
 const defaultPtyFactory = (file, args, options) => require('node-pty').spawn(file, args, options);
@@ -22,9 +23,13 @@ const askpassSource = readFile(new URL('./terminal-ssh-askpass.mjs', import.meta
 const nativePtyWrite = (fd, buffer, offset) => new Promise((resolve, reject) =>
   writeDescriptor(fd, buffer, offset, buffer.length - offset, null, (error, written) => error ? reject(error) : resolve(written)));
 const MAX_LINE = 128 * 1024, MAX_CHUNK = 48 * 1024, MAX_BUFFER = 1024 * 1024, MAX_RUNS = 4, MAX_CLIENTS = 16;
+const MAX_QUEUED_FRAMES = 128;
+const INPUT_HIGH_WATER = 256 * 1024, INPUT_LOW_WATER = 128 * 1024;
+const FRAME_HIGH_WATER = 64, FRAME_LOW_WATER = 32;
 const fail = (code = 'SSH_BROKER_UNAVAILABLE') => Object.assign(new Error('The protected SSH password connection is unavailable.'), { code });
 const allowedErrors = new Set(['SSH_BROKER_INVALID', 'SSH_BROKER_UNAVAILABLE', 'SSH_BROKER_BUSY', 'SSH_AUTHORIZATION_EXPIRED',
-  'SSH_TARGET_NOT_AUTHORIZED', 'SSH_OPTIONS_UNSUPPORTED', 'SSH_ARGUMENT_INVALID', 'SSH_TARGET_AMBIGUOUS', 'SSH_BROKER_CLEANUP_FAILED']);
+  'SSH_TARGET_NOT_AUTHORIZED', 'SSH_OPTIONS_UNSUPPORTED', 'SSH_ARGUMENT_INVALID', 'SSH_TARGET_AMBIGUOUS',
+  'SSH_BROKER_CLEANUP_FAILED', 'SSH_DIRECT_CONNECT', 'SSH_ROUTE_LOST']);
 const checkedPath = value => {
   if (typeof value !== 'string' || !path.isAbsolute(value) || path.normalize(value) !== value || /[\x00-\x1f\x7f]/.test(value)) throw fail('SSH_BROKER_INVALID');
   return value;
@@ -95,7 +100,13 @@ export async function createPasswordSshBroker({ directory, publicDirectory, node
   }
   const createdAt = now(), monotonicStart = monotonicNow();
   if (!Number.isFinite(monotonicStart)) throw fail('SSH_BROKER_INVALID');
-  const { schema, version, expiresAt: sessionExpiry, status, connections } = describeSshSession(structuredClone(manifest), createdAt);
+  const description = describeSshSession(structuredClone(manifest), createdAt);
+  const { schema, version, expiresAt: sessionExpiry, status } = description;
+  const connections = description.connections.filter(connection => connection.reason !== 'route-lost');
+  // Refused targets still disambiguate host/port/user requests. Only the live
+  // registrations can reach the signing and transport paths.
+  const lostConnections = new Map(description.connections.filter(connection => connection.reason === 'route-lost')
+    .map(connection => [connection.alias, connection]));
   if (passwords.size && status !== 'ready') throw fail('SSH_AUTHORIZATION_EXPIRED');
   if (passwords.size > connections.length) throw fail('SSH_BROKER_INVALID');
   const authorizations = new Map();
@@ -168,7 +179,11 @@ export async function createPasswordSshBroker({ directory, publicDirectory, node
     return client.write(line);
   };
   const errorFrame = (client, error) => {
-    try { send(client, { type: 'error', code: allowedErrors.has(error?.code) ? error.code : 'SSH_BROKER_UNAVAILABLE' }); client.end(); }
+    try {
+      const code = allowedErrors.has(error?.code) ? error.code : 'SSH_BROKER_UNAVAILABLE';
+      const details = code === 'SSH_DIRECT_CONNECT' && error.details ? sshConnectDetails(error.details) : null;
+      send(client, { type: 'error', code, ...details }); client.end();
+    }
     catch { client.destroy(); }
   };
   const pauseOutput = run => {
@@ -220,7 +235,22 @@ export async function createPasswordSshBroker({ directory, publicDirectory, node
   }
   const abandon = (run, error = fail()) => {
     run.cancelled = true; errorFrame(run.client, error);
-    void stopRun(run).catch(() => {});
+    const stopping = stopRun(run);
+    void stopping.catch(() => {});
+    return stopping;
+  };
+  const removeConnection = (alias, routeLost = true) => {
+    const index = connections.findIndex(connection => connection.alias === alias);
+    if (index >= 0) {
+      const [connection] = connections.splice(index, 1);
+      if (routeLost) lostConnections.set(alias, connection);
+    }
+    if (authorizations.has(alias)) {
+      expireAuthorization(alias);
+      authorizations.delete(alias);
+    }
+    return Promise.all([...runs].filter(run => run.invocation.alias === alias)
+      .map(run => abandon(run, fail(routeLost ? 'SSH_ROUTE_LOST' : 'SSH_AUTHORIZATION_EXPIRED'))));
   };
   const addConnection = (record, password) => {
     assertLive();
@@ -241,20 +271,20 @@ export async function createPasswordSshBroker({ directory, publicDirectory, node
       authorizations.set(alias, authorization);
     }
     connections.push(connection);
+    const lost = lostConnections.get(alias);
+    lostConnections.delete(alias);
     return () => {
-      const index = connections.indexOf(connection);
-      if (index < 0) return;
-      connections.splice(index, 1);
-      if (!authorizations.has(alias)) return;
-      expireAuthorization(alias); authorizations.delete(alias);
-      for (const run of runs) if (run.invocation.alias === alias) abandon(run, fail('SSH_AUTHORIZATION_EXPIRED'));
+      if (!connections.includes(connection)) return;
+      void removeConnection(alias, false).catch(() => {});
+      if (lost) lostConnections.set(alias, lost);
     };
   };
   async function start(client, frame) {
     assertLive();
     if (!fields(frame, ['type', 'version', 'argv', 'tty', 'cols', 'rows']) || frame.version !== 1 || typeof frame.tty !== 'boolean'
       || !size(frame.cols) || !size(frame.rows)) throw fail('SSH_BROKER_INVALID');
-    const invocation = parseSshInvocation(frame.argv, { connections, entry: 'ssh' });
+    const invocation = parseSshInvocation(frame.argv, { connections: [...connections, ...lostConnections.values()], entry: 'ssh' });
+    if (lostConnections.has(invocation.alias)) throw fail('SSH_ROUTE_LOST');
     if (invocation.kind !== 'connect' || !authorizations.has(invocation.alias)) throw fail('SSH_TARGET_NOT_AUTHORIZED');
     assertAuthorization(invocation.alias);
     if (runs.size >= MAX_RUNS) throw fail('SSH_BROKER_BUSY');
@@ -381,11 +411,11 @@ export async function createPasswordSshBroker({ directory, publicDirectory, node
     commandServer = net.createServer(client => {
       if (!live() || clients.size >= MAX_CLIENTS) { client.destroy(); return; }
       clients.add(client); const decoder = new StringDecoder('utf8');
-      let buffer = '', started = false, chain = Promise.resolve(), queued = 0, queuedFrames = 0;
+      let buffer = '', started = false, chain = Promise.resolve(), queued = 0, queuedFrames = 0, inputPaused = false;
       const timer = setTimeout(() => { if (!started) client.destroy(); }, 10000);
       client.on('error', () => {}); client.on('drain', () => { if (client.run?.ready) resumeOutput(client.run); });
       client.once('close', () => {
-        clearTimeout(timer); clients.delete(client);
+        clearTimeout(timer); clients.delete(client); buffer = '';
         if (client.run && !client.run.completed) { client.run.cancelledByClient = true; void stopRun(client.run).catch(() => {}); }
       });
       const cancel = async run => {
@@ -396,12 +426,16 @@ export async function createPasswordSshBroker({ directory, publicDirectory, node
           if (!client.destroyed) { send(client, { type: 'exit', code: 255 }); client.end(); }
         } catch (error) { abandon(run, error); }
       };
-      client.on('data', chunk => {
-        buffer += decoder.write(chunk);
-        if (Buffer.byteLength(buffer) > MAX_BUFFER) { if (client.run) abandon(client.run, fail('SSH_BROKER_INVALID')); else client.destroy(); return; }
-        while (buffer.includes('\n')) {
-          const index = buffer.indexOf('\n'), line = buffer.slice(0, index); buffer = buffer.slice(index + 1);
-          if (Buffer.byteLength(line) > MAX_LINE || queued + Buffer.byteLength(line) > MAX_BUFFER || queuedFrames >= 128) { client.destroy(); return; }
+      function consume() {
+        while (!client.destroyed && !client.writableEnded && !client.run?.cancelled && !client.run?.exited) {
+          const index = buffer.indexOf('\n');
+          if (index < 0) {
+            if (Buffer.byteLength(buffer) > MAX_LINE) client.destroy();
+            return;
+          }
+          const line = buffer.slice(0, index), lineBytes = Buffer.byteLength(line);
+          if (lineBytes > MAX_LINE || queued + lineBytes > MAX_BUFFER || queuedFrames >= MAX_QUEUED_FRAMES) { client.destroy(); return; }
+          buffer = buffer.slice(index + 1);
           let frame; try { frame = JSON.parse(line); } catch {}
           const immediateRun = client.run;
           // A stalled native input must not queue termination behind itself.
@@ -416,9 +450,9 @@ export async function createPasswordSshBroker({ directory, publicDirectory, node
             } catch (error) { if (!immediateRun.cancelledByClient) abandon(immediateRun, error); }
             continue;
           }
-          queued += Buffer.byteLength(line); queuedFrames++;
+          queued += lineBytes; queuedFrames++;
           chain = chain.then(async () => {
-            if (client.destroyed) return;
+            if (client.destroyed || client.writableEnded) return;
             if (!frame || typeof frame !== 'object' || Array.isArray(frame)) throw fail('SSH_BROKER_INVALID');
             assertLive();
             if (!started) {
@@ -427,12 +461,21 @@ export async function createPasswordSshBroker({ directory, publicDirectory, node
               await start(client, frame); return;
             }
             const run = client.run;
-            if (!run?.ready || run.cancelled || run.exited) throw fail('SSH_BROKER_UNAVAILABLE');
+            if (run?.exited || run?.cancelledByClient) return;
+            if (!run?.ready || run.cancelled) throw fail('SSH_BROKER_UNAVAILABLE');
             if (frame.type === 'stdin' && fields(frame, ['type', 'data'])) {
               if (run.inputEnded) throw fail('SSH_BROKER_INVALID');
               const data = base64(frame.data);
               if (run.tty) await ptyInput(run, data);
-              else await new Promise((resolve, reject) => run.process.stdin.write(data, error => error ? reject(fail()) : resolve()));
+              else if (!run.stdinClosed) {
+                // Await each write callback so there is at most one queued
+                // native write, even when the stream signals backpressure.
+                await new Promise((resolve, reject) => run.process.stdin.write(data, error => {
+                  if (error?.code === 'EPIPE' || error?.code === 'ERR_STREAM_DESTROYED') run.stdinClosed = true;
+                  else if (error) { reject(fail()); return; }
+                  resolve();
+                }));
+              }
             } else if (frame.type === 'eof' && fields(frame, ['type'])) {
               if (run.inputEnded) throw fail('SSH_BROKER_INVALID');
               run.inputEnded = true;
@@ -445,10 +488,33 @@ export async function createPasswordSshBroker({ directory, publicDirectory, node
             } else if (frame.type === 'cancel' && fields(frame, ['type'])) {
               await cancel(run);
             } else throw fail('SSH_BROKER_INVALID');
-          }).catch(error => { if (client.run?.cancelledByClient) return; if (client.run) abandon(client.run, error); else errorFrame(client, error); })
-            .finally(() => { queued -= Buffer.byteLength(line); queuedFrames--; });
+          }).catch(error => {
+            if (client.run?.cancelledByClient || client.run?.exited) return;
+            if (client.run) abandon(client.run, error); else errorFrame(client, error);
+          })
+            .finally(() => {
+              queued -= lineBytes; queuedFrames--;
+              if (inputPaused && queued <= INPUT_LOW_WATER && queuedFrames <= FRAME_LOW_WATER && !client.destroyed) {
+                inputPaused = false;
+                consume();
+                if (!inputPaused) client.resume();
+              }
+            });
+          // Stop parsing this read as well as pausing the socket. One read
+          // can contain hundreds of small frames.
+          if (queued >= INPUT_HIGH_WATER || queuedFrames >= FRAME_HIGH_WATER) {
+            inputPaused = true;
+            client.pause();
+            return;
+          }
         }
-        if (Buffer.byteLength(buffer) > MAX_LINE) client.destroy();
+      }
+      client.on('finish', () => { buffer = ''; client.resume(); });
+      client.on('data', chunk => {
+        if (client.writableEnded || client.run?.cancelled || client.run?.exited) return;
+        buffer += decoder.write(chunk);
+        if (queued + Buffer.byteLength(buffer) > MAX_BUFFER) { client.destroy(); return; }
+        consume();
       });
     });
     await listen(commandServer, socket); ownedFiles.push(socket);
@@ -461,7 +527,7 @@ export async function createPasswordSshBroker({ directory, publicDirectory, node
     }, 250); sweep.unref();
     assertLive();
     if (authorizations.size && ![...authorizations.keys()].map(authorizationAvailable).some(Boolean)) throw fail('SSH_AUTHORIZATION_EXPIRED');
-    return { socket, addConnection, dispose };
+    return { socket, addConnection, removeConnection, dispose };
   } catch (error) {
     const failure = fail(allowedErrors.has(error?.code) ? error.code : undefined);
     try { await dispose(); } catch { failure.sshCleanup = dispose; }

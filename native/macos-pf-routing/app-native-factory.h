@@ -51,6 +51,11 @@ int envara_app_native_failure_error(int fallback);
  * PF activation, app launch, arbitrary executable or caller-selected path. */
 int envara_app_native_preflight(const char *run_id, const char *environment_id,
                                 struct envara_app_native_preflight *out);
+/* Console transport/listener startup binds the lease and native binary. The
+ * direct bootstrap checks the signed registration, and the factory repeats
+ * that verification under shared registry custody and before any app stage. */
+int envara_app_native_transport_preflight(const char *run_id, const char *environment_id,
+                                         struct envara_app_native_preflight *out);
 /* Read-only abort binding only: strict twenty-field private lease, registry,
  * live root controller, realm/console/clock/state and serialized root-hook
  * lease. It does NOT skip any full preflight gate, open routing or attest
@@ -59,6 +64,8 @@ int envara_app_native_preflight(const char *run_id, const char *environment_id,
 int envara_app_native_abort_plan(const char *run_id, const char *environment_id,
     struct envara_app_native_preflight *out, char *hook_json, size_t capacity, size_t *length);
 int envara_app_native_context_clock(int argc, char **argv);
+/* Fixed root-controller operation after confirmed native transport exit. */
+int envara_app_native_reclaim_command(int argc, char **argv);
 int envara_app_native_factory_open(const struct envara_app_native_owned_context *owned,
                                   envara_app_native_factory **out);
 const struct envara_app_supervisor_provider *envara_app_native_factory_provider(envara_app_native_factory *factory);

@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { once } from 'node:events';
 import { mkdtempSync, mkdirSync, writeFileSync, copyFileSync, chmodSync, lchmodSync, rmSync, realpathSync, readFileSync,
   lstatSync, readdirSync, readlinkSync, symlinkSync, linkSync, unlinkSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -28,7 +29,7 @@ function removable(root) {
   if (stat.isDirectory()) { chmodSync(root, 0o700); for (const name of readdirSync(root)) removable(path.join(root, name)); }
   else if (stat.isFile()) chmodSync(root, 0o600);
 }
-test('standalone application registrar: copy, invalidation, durable intent and permanent retirement', () => {
+async function withRegistryFixture(check) {
   assert.equal(process.platform, 'darwin'); assert.notEqual(process.getuid(), 0);
   const temporary = realpathSync(mkdtempSync(path.join(tmpdir(), 'envara-app-registry-fixture-')));
   chmodSync(temporary, 0o700);
@@ -70,6 +71,14 @@ test('standalone application registrar: copy, invalidation, durable intent and p
     const register = (s, version = s.version, previous = '-', fault = 'none', expected = true, errors) =>
       run(['register', s.root, s.id, version, s.bundle, previous, fault], expected, errors);
     const resolve = (s, version = s.version, expected = true, errors) => run(['resolve', s.root, s.id, version], expected, errors);
+    await check({ executable, scenario, run, register, resolve });
+  } finally {
+    removable(temporary); rmSync(temporary, { recursive: true, force: true });
+  }
+}
+
+test('standalone application registrar: copy, invalidation, durable intent and permanent retirement', () =>
+  withRegistryFixture(({ scenario, run, register, resolve }) => {
     const positive = scenario();
     run(['open-read', positive.root], false, ['ENOENT']); assert.equal(existsSync(positive.root), false);
     run(['open-create', positive.root]);
@@ -281,7 +290,176 @@ test('standalone application registrar: copy, invalidation, durable intent and p
     run(['data-delete', dataRoot, data.root, environment], false, ['ENOENT']);
     chmodSync(dataRoot, 0o775); run(['data-delete', dataRoot, data.root, other], false, ['EACCES']); chmodSync(dataRoot, 0o755);
     assert.ok(existsSync(path.join(dataRoot, other, 'kept')), 'a group-writable data root is refused, not used');
-  } finally {
-    removable(temporary); rmSync(temporary, { recursive: true, force: true });
-  }
-});
+  }));
+
+test('standalone generation retirement at a native safe point', async t =>
+  withRegistryFixture(async ({ executable, scenario, run, register, resolve }) => {
+    const reclaim = (s, keep, fault = 'none', expected = true, errors) =>
+      run(['reclaim', s.root, s.id, keep, fault], expected, errors);
+    const records = s => path.join(s.root, 'registrations', s.id);
+    const objects = s => path.join(s.root, 'objects', s.id);
+    function setup() {
+      const s = scenario();
+      run(['open-create', s.root]);
+      return s;
+    }
+    function update(s, version, previous) {
+      writeFileSync(s.marker, version);
+      return register(s, version, previous);
+    }
+    function inventory(s) {
+      const result = spawnSync(executable, ['inventory', s.root, path.join(s.parent, 'data')], { encoding: 'utf8', timeout: 10_000 });
+      assert.equal(result.status, 0, result.stderr);
+      return JSON.parse(result.stdout).registrations.find(entry => entry.registrationId === s.id).reclamation;
+    }
+    async function heldCommand(program, args, announced, check) {
+      const child = spawn(program, args, { stdio: ['pipe', 'pipe', 'pipe'] });
+      const exit = once(child, 'exit');
+      try {
+        const [data] = await once(child.stdout, 'data');
+        assert.equal(data.toString().trim(), announced);
+        await check();
+      } finally {
+        child.stdin.end('\n');
+        assert.deepEqual(await exit, [0, null]);
+      }
+    }
+
+    await t.test('keeps the latest commit, deletes older snapshots and keeps environment data and descriptor', () => {
+      const s = setup();
+      symlinkSync('marker', path.join(path.dirname(s.marker), 'internal'));
+      const v1 = register(s), v2 = update(s, uuid(7001), s.version), v3 = update(s, uuid(7002), v2.versionId);
+      const versionPin = image(v3.snapshotBundle), descriptor = readFileSync(path.join(records(s), 'descriptor'));
+      const data = path.join(s.parent, 'data', uuid(7100), s.id, 'UserData');
+      mkdirSync(data, { recursive: true, mode: 0o700 });
+      writeFileSync(path.join(data, 'Cookies'), 'session');
+      writeFileSync(path.join(data, 'Offline data'), 'offline');
+      const beforeData = image(data);
+      const stale = reclaim(s, v2.versionId, 'none', false, ['ESTALE']);
+      assert.equal(stale.reason, 'current-changed');
+      const report = reclaim(s, v3.versionId);
+      assert.equal(report.generationsReclaimed, 2);
+      assert.equal(report.generationsRetained, 1);
+      assert.equal(report.reason, 'current');
+      assert.ok(report.bytesReclaimed > 0);
+      assert.equal(existsSync(v1.snapshotBundle), false);
+      assert.equal(existsSync(v2.snapshotBundle), false);
+      assert.deepEqual(image(v3.snapshotBundle), versionPin);
+      assert.deepEqual(image(data), beforeData);
+      assert.deepEqual(readFileSync(path.join(records(s), 'descriptor')), descriptor);
+      assert.deepEqual(readdirSync(records(s)), ['00000003.commit', '00000003.intent', 'descriptor', 'reclaimed']);
+      assert.equal(resolve(s, v3.versionId).sequence, 3);
+      assert.deepEqual(inventory(s), {
+        bytesReclaimed: report.bytesReclaimed, generationsReclaimed: 2, generationsRetained: 1, reason: 'current',
+      });
+      assert.equal(reclaim(s, v3.versionId).generationsReclaimed, 0);
+      run(['delete', s.root, s.id]);
+      assert.deepEqual(image(data), beforeData);
+    });
+
+    await t.test('an older running generation prevents any deletion', async () => {
+      const s = setup(), v1 = register(s), v2 = update(s, uuid(7020), s.version), v3 = update(s, uuid(7021), v2.versionId);
+      const previousExecutable = path.join(v2.snapshotBundle, 'Contents', 'MacOS', 'Fixture');
+      await heldCommand(previousExecutable, ['fixture-hold'], 'fixture-process-running', () => {
+        const before = image(s.root);
+        const report = reclaim(s, v3.versionId, 'none', false, ['EBUSY']);
+        assert.equal(report.reason, 'older-generation-running');
+        assert.equal(report.generationsReclaimed, 0);
+        assert.ok(existsSync(v1.snapshotBundle));
+        assert.deepEqual(image(s.root), before);
+      });
+    });
+
+    await t.test('the registry lock refuses reclaim during an active copy', async () => {
+      const s = setup(), v1 = register(s), v2 = update(s, uuid(7030), s.version), pending = uuid(7031);
+      writeFileSync(s.marker, pending);
+      await heldCommand(executable, ['register', s.root, s.id, pending, s.bundle, v2.versionId, 'hold-after-intent'],
+        'copy-intent-durable', () => {
+          const before = image(s.root);
+          const report = reclaim(s, v2.versionId, 'none', false, ['EAGAIN']);
+          assert.equal(report.reason, 'copy-in-progress');
+          assert.ok(existsSync(v1.snapshotBundle));
+          assert.deepEqual(image(s.root), before);
+        });
+      assert.equal(resolve(s, pending).sequence, 3);
+    });
+
+    await t.test('an unavailable process census retains all candidates', () => {
+      const s = setup(), v1 = register(s), v2 = update(s, uuid(7035), v1.versionId);
+      const before = image(s.root);
+      const report = reclaim(s, v2.versionId, 'reclaim-process-census', false, ['EIO']);
+      assert.equal(report.reason, 'registry-uncertain');
+      assert.deepEqual(image(s.root), before);
+    });
+
+    await t.test('resumes after retire or payload deletion, including a newer intervening commit', () => {
+      for (const fault of ['after-reclaim-retire', 'after-reclaim-delete']) {
+        const s = setup(), v1 = register(s), v2 = update(s, uuid(7040), s.version);
+        const report = reclaim(s, v2.versionId, fault, false, ['EIO']);
+        assert.equal(report.reason, 'retirement-pending');
+        assert.equal(existsSync(v1.snapshotBundle), fault === 'after-reclaim-retire');
+        assert.equal(inventory(s).reason, 'retirement-pending');
+        resolve(s, v2.versionId);
+        const v3 = update(s, uuid(7041), v2.versionId);
+        assert.equal(reclaim(s, v3.versionId).generationsReclaimed, 2);
+        assert.equal(existsSync(v1.snapshotBundle), false);
+        assert.equal(existsSync(v2.snapshotBundle), false);
+        assert.equal(resolve(s, v3.versionId).sequence, 3);
+        assert.equal(inventory(s).generationsReclaimed, 2);
+      }
+    });
+
+    await t.test('refuses planted generation and nested links without following them', () => {
+      for (const fixture of ['generation', 'nested-external', 'nested-relative', 'nested-file']) {
+        const s = setup(), v1 = register(s), v2 = update(s, uuid(7050), s.version);
+        const outside = path.join(s.parent, 'outside');
+        mkdirSync(outside, { mode: 0o700 });
+        writeFileSync(path.join(outside, 'keep'), 'must survive');
+        if (fixture === 'generation') symlinkSync(outside, path.join(objects(s), uuid(7500)));
+        else {
+          const parent = path.join(v1.snapshotBundle, 'Contents', 'Resources');
+          chmodSync(parent, 0o755);
+          const planted = path.join(parent, 'planted');
+          if (fixture === 'nested-file') writeFileSync(planted, 'unregistered', { mode: 0o444 });
+          else symlinkSync(fixture === 'nested-external' ? outside : 'marker', planted);
+          chmodSync(parent, 0o555);
+        }
+        const before = image(s.root);
+        const report = reclaim(s, v2.versionId, 'none', false);
+        assert.equal(report.reason, 'registry-uncertain');
+        assert.deepEqual(image(s.root), before);
+        assert.equal(readFileSync(path.join(outside, 'keep'), 'utf8'), 'must survive');
+      }
+    });
+
+    await t.test('cleans validated interrupted intent payloads and keeps the last commit', () => {
+      for (const fault of ['after-intent', 'after-copy-file', 'after-object']) {
+        const s = setup(), v1 = register(s), interrupted = uuid(7070);
+        writeFileSync(s.marker, interrupted);
+        register(s, interrupted, v1.versionId, fault, false, ['EIO']);
+        assert.equal(run(['current', s.root, s.id]).reusable, false);
+        resolve(s, v1.versionId, false, ['EINPROGRESS']);
+        assert.equal(reclaim(s, v1.versionId).generationsReclaimed, 1);
+        assert.equal(existsSync(path.join(objects(s), interrupted)), false);
+        assert.equal(existsSync(v1.snapshotBundle), true);
+        assert.equal(update(s, uuid(7071), v1.versionId).sequence, 3);
+      }
+      const fresh = setup();
+      register(fresh, fresh.version, '-', 'after-copy-file', false, ['EIO']);
+      run(['current', fresh.root, fresh.id], false, ['ENOENT']);
+      const replacement = update(fresh, uuid(7072), '-');
+      assert.equal(reclaim(fresh, replacement.versionId).generationsReclaimed, 1);
+      resolve(fresh, replacement.versionId);
+    });
+
+    await t.test('reclaims reusable capacity without resetting version sequence', () => {
+      const s = setup();
+      let previous = '-';
+      for (let i = 1; i <= 8; i++) previous = update(s, uuid(7100 + i), previous).versionId;
+      register(s, uuid(7109), previous, 'none', false, ['ENOSPC']);
+      assert.equal(reclaim(s, previous).generationsReclaimed, 7);
+      assert.equal(update(s, uuid(7109), previous).sequence, 9);
+      assert.equal(reclaim(s, uuid(7109)).generationsReclaimed, 1);
+      assert.equal(update(s, uuid(7110), uuid(7109)).sequence, 10);
+    });
+  }));

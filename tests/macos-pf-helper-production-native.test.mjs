@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PassThrough, Readable } from 'node:stream';
-import { NativeApplicationCommands, APP_NATIVE_EXECUTABLE, APP_NATIVE_PROTOCOL } from '../native/macos-pf-routing/helper-production-native.mjs';
+import { NativeApplicationCommands, APP_NATIVE_EXECUTABLE, APP_NATIVE_PROTOCOL, parseStorageInventory } from '../native/macos-pf-routing/helper-production-native.mjs';
 import { serveNativeApplicationHelper } from '../native/macos-pf-routing/helper-production-cli.mjs';
 
 const directory = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../native/macos-pf-routing');
@@ -108,6 +108,9 @@ test('unsupported request fields and unavailable installation or root session re
   }
   assert.equal(inspections, 0); assert.equal(executions, 0);
   await assert.rejects(commands.register({ registrationId: planRequest.registrationId, versionId: planRequest.versionId, bundlePath: '/private/tmp/Fixture.app' }), refused('AUTHENTICATED_ROOT_HELPER_REQUIRED'));
+  const { registrationId, versionId, runId } = planRequest;
+  await assert.rejects(commands.reclaimGenerations({ registrationId, versionId, runId, path: '/private/fixture' }), refused('REQUEST_INVALID'));
+  await assert.rejects(commands.reclaimGenerations({ registrationId, versionId, runId }), refused('AUTHENTICATED_ROOT_HELPER_REQUIRED'));
   await assert.rejects(commands.prepareTicket(ticketRequest), refused('AUTHENTICATED_ROOT_HELPER_REQUIRED'));
   await assert.rejects(commands.stageTicket(ticketRequest), refused('AUTHENTICATED_ROOT_HELPER_REQUIRED'));
   assert.equal(inspections, 0); assert.equal(executions, 0); assert.deepEqual(commands.status().sessions, []);
@@ -121,6 +124,17 @@ test('unsupported request fields and unavailable installation or root session re
     falseFlags(instance.status()); assert.equal(instance.status().protectedLaunchSupported, false);
     assert.equal(instance.resume, undefined); assert.equal(instance.resumeGUI, undefined); falseFlags(instance.shutdown());
   }
+});
+
+test('sealed-copy inventory accepts bounded reclamation receipts and legacy rows', () => {
+  const row = { registrationId: planRequest.registrationId, identifier: 'fixture.app', bundle: '/Applications/Fixture.app', versions: 1, retired: false, bytes: 4096 };
+  const value = { schema: 1, ok: true, error: 0, ready: false, protected: false, activatesSystem: false, registrations: [row], environments: [] };
+  assert.deepEqual(parseStorageInventory(value).registrations, [row]);
+  const reclamation = { bytesReclaimed: 8192, generationsReclaimed: 3, generationsRetained: 1, reason: 'current' };
+  const payload = receipts => ({ ...value, registrations: [{ ...row, reclamation: receipts }] });
+  assert.deepEqual(parseStorageInventory(payload(reclamation)).registrations[0].reclamation, reclamation);
+  for (const extra of [{ bytesReclaimed: -1 }, { generationsRetained: 65 }, { reason: 'untrusted-detail' }, { path: '/private/fixture' }])
+    assert.throws(() => parseStorageInventory(payload({ ...reclamation, ...extra })), refused('NATIVE_RESPONSE_INVALID'));
 });
 
 test('RPC rejects unknown methods, authority overrides and supplied readiness proofs', async () => {

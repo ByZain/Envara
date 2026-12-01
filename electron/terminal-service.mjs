@@ -13,7 +13,7 @@ import { ensureClaudeInstallation, claudeInstallationStatus as inspectClaudeInst
 import { ClaudeAccountStore, DEFAULT_CLAUDE_ACCOUNT, claudeAccountId as validateClaudeAccountId } from './claude-account-store.mjs';
 import { TerminalEntryStore } from './terminal-entry-store.mjs';
 import { installedProcessLocales, resolveProcessLanguage } from './workspace-context.mjs';
-import { normalizeSshRoute } from './terminal-ssh-route.mjs';
+import { normalizeSshRoute, sshRouteFailure } from './terminal-ssh-route.mjs';
 import { TerminalProtocol } from './terminal-protocol.mjs';
 import { getTerminalTheme } from '../shared/terminal-theme.mjs';
 import { terminalChildEnvironment, terminalShell } from './terminal-launch-config.mjs';
@@ -138,14 +138,23 @@ async function checkedAccountPath(root, components = []) {
 }
 
 /** Real per-profile PTYs with private tool configuration; this is not an OS sandbox. */
-// Seatbelt admits only loopback peers, so a remote HTTP(S) upstream stays unfenced.
-function loopbackRoutePort(bridge, endpoint) {
-  if (bridge) return bridge.port;
+// Preserve fence eligibility based on the selected HTTP(S) upstream.
+function loopbackRoutePort(endpoint) {
   if (!endpoint) return null;
   try {
     const url = new URL(endpoint);
     return ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname) ? Number(url.port || (url.protocol === 'https:' ? 443 : 80)) : null;
   } catch { return null; }
+}
+
+function terminalProxySecrets(bridge, upstreamUrl, proxy) {
+  const secrets = [upstreamUrl, proxy.password, encodeURIComponent(proxy.password)];
+  if (proxy.username || proxy.password) secrets.push(Buffer.from(`${proxy.username}:${proxy.password}`).toString('base64'));
+  for (const endpoint of [bridge.url, bridge.upstreamOnlyUrl].filter(Boolean)) {
+    const { username, password } = new URL(endpoint);
+    secrets.push(endpoint, username, password, Buffer.from(`${username}:${password}`).toString('base64'));
+  }
+  return [...new Set(secrets.filter(value => typeof value === 'string' && value.length >= 4))].sort((a, b) => b.length - a.length);
 }
 
 const publicSshSessionConnections = connections => connections.map(({ id, alias, name }) => ({ id, alias, name }));
@@ -156,7 +165,7 @@ export class TerminalService {
     /* Links a fenced terminal asks to open come back through this channel and
      * are opened by the app, never by the host's default browser. */
     linkChannel = null, browserBroker = null, sshManager = null, resolveSshContext = resolveContext, claudeExecutableResolver = findClaudeExecutable, claudeInstaller = ensureClaudeInstallation, claudeKeychain = new ClaudeKeychainManager(), availableLocales = null,
-    getTheme = () => getTerminalTheme('dark'), diagnostics = null }) {
+    runningSshRoute = null, getTheme = () => getTerminalTheme('dark'), diagnostics = null }) {
     if (!path.isAbsolute(dataDir ?? '') || typeof resolveContext !== 'function') throw codeError('终端数据目录或环境解析器无效。');
     this.dataDir = path.resolve(dataDir);
     this.onEvent = onEvent;
@@ -166,6 +175,7 @@ export class TerminalService {
     this.resolveContext = resolveContext;
     if (typeof resolveSshContext !== 'function') throw codeError('SSH 网络解析器无效。', 'SSH_ROUTE_INVALID');
     this.resolveSshContext = resolveSshContext;
+    this.runningSshRoute = runningSshRoute;
     this.sshRouteLeases = new Map();
     this.sshRouteEpochs = new Map();
     this.ptyFactory = ptyFactory;
@@ -298,45 +308,65 @@ export class TerminalService {
     return this.sshManager ? this.sshManager.list({ id }) : { supported: false, connections: [] };
   }
   /** Main-only route capability. Neither the listener nor its identity is exported. */
-  async resolveSshRoute({ ownerProfileId, route: input, sessionId, signal } = {}) {
+  async resolveSshRoute({ ownerProfileId, route: input, sessionId, signal, recovery } = {}) {
     validId(ownerProfileId); validId(sessionId);
     const route = normalizeSshRoute(input);
     await this.ready;
     const session = this.sessions.get(sessionId);
     const preparation = /^ssh(?:prep|save)_[a-f0-9]{16,64}$/.test(sessionId);
     if (this.closed || signal?.aborted || session && session.profileId !== ownerProfileId || !session && !preparation)
-      throw codeError('SSH 所选网络不可用，请重新选择。', 'SSH_ROUTE_UNAVAILABLE');
+      throw sshRouteFailure('SSH_ROUTE_UNAVAILABLE', 'SSH 所选网络不可用，请重新选择。');
     // Each saved alias gets a session-scoped lease. A workspace-wide count cap
     // made duplicating a terminal silently lose larger saved connection sets.
     // These are main-only metadata; native transport concurrency stays bounded.
     const key = randomUUID(), epoch = route.kind === 'environment' ? this.sshRouteEpochs.get(route.profileId) ?? 0 : 0;
     const failuresAtStart = new Map(this.managedProxyFailures);
-    const lease = { key, ownerProfileId, sessionId, route, proxyId: null, generation: 0, disposed: false };
+    const lease = { key, ownerProfileId, sessionId, route, proxyId: null, coreIdentity: null, generation: 0, disposed: false };
     // Reserve the dependency before resolving another environment asynchronously.
     this.sshRouteLeases.set(key, lease);
     const dispose = async () => { lease.disposed = true; this.sshRouteLeases.delete(key); };
     const isActive = () => !this.closed && !lease.disposed && !signal?.aborted
       && (!session || !session.startCancelled && !session.finished && !session.finishing && ['starting', 'running'].includes(session.status))
       && (route.kind === 'host' || (this.sshRouteEpochs.get(route.profileId) ?? 0) === epoch)
-      && (!lease.proxyId || (this.managedProxyFailures.get(lease.proxyId) ?? 0) === lease.generation);
+      && (!lease.proxyId || (this.managedProxyFailures.get(lease.proxyId) ?? 0) === lease.generation
+        && (!this.runningSshRoute || this.runningSshRoute(lease.proxyId)?.managedRoute?.routeIdentity === lease.coreIdentity));
     lease.isActive = isActive;
     try {
-      if (!isActive()) throw codeError('SSH 所选网络已停止，请重新选择。', 'SSH_ROUTE_UNAVAILABLE');
+      if (!isActive()) throw sshRouteFailure('SSH_ROUTE_UNAVAILABLE', 'SSH 所选网络已停止，请重新选择。');
       if (route.kind === 'host') return { route, routeIdentity: 'host', isActive, dispose };
-      const context = await this.resolveSshContext(route.profileId);
-      if (!isActive() || context?.id !== route.profileId) throw codeError('SSH 所选网络不可用，请重新选择。', 'SSH_ROUTE_UNAVAILABLE');
+      const unavailable = () => sshRouteFailure('SSH_ROUTE_UNAVAILABLE', 'SSH 所选网络不可用，请重新选择。', route);
+      let context;
+      try {
+        if (recovery) {
+          if (session?.status !== 'running' || epoch !== recovery.epoch) throw unavailable();
+          // The retained lease pins the selected profile and blocks profile
+          // edits until cleanup. Recovery only reads the owned core's listener.
+          // A restarted core rotates its routeIdentity by design; that is the
+          // same check a new terminal performs. Saved route and proxy changes
+          // bump the epoch, and a different proxy is refused below.
+          const running = this.runningSshRoute?.(recovery.proxyId);
+          if (!running || typeof running.managedRoute?.routeIdentity !== 'string') throw unavailable();
+          context = { id: route.profileId, ...running };
+        } else context = await this.resolveSshContext(route.profileId);
+      }
+      catch (error) { throw sshRouteFailure(error?.code, 'SSH 所选网络不可用，请重新选择。', route); }
+      if (!isActive() || context?.id !== route.profileId) throw unavailable();
       const proxy = checkedProxy(context.proxy), proxyId = context.proxyId ?? context.managedRoute?.proxyId;
       if (!proxy || !['http', 'https'].includes(proxy.protocol) || !['127.0.0.1', '::1'].includes(proxy.host)
         || !proxy.username || !proxy.password || typeof proxyId !== 'string')
-        throw codeError('SSH 所选环境尚未配置可用的认证代理。', 'SSH_ROUTE_UNCONFIGURED');
+        throw sshRouteFailure('SSH_ROUTE_UNCONFIGURED', 'SSH 所选环境尚未配置可用的认证代理。', route);
       validId(proxyId);
+      const coreIdentity = context.managedRoute?.routeIdentity;
+      if (typeof coreIdentity !== 'string' || !coreIdentity || recovery && proxyId !== recovery.proxyId) throw unavailable();
+      lease.coreIdentity = coreIdentity;
       lease.proxyId = proxyId; lease.generation = failuresAtStart.get(proxyId) ?? 0;
-      if (!isActive()) throw codeError('SSH 所选网络在准备期间已停止，请重试。', 'SSH_ROUTE_UNAVAILABLE');
+      if (!isActive()) throw sshRouteFailure('SSH_ROUTE_UNAVAILABLE', 'SSH 所选网络在准备期间已停止，请重试。');
       // Temporary port/auth changes are not configuration changes. Core identity
       // and local mutation epochs bind preparation to the selected saved route.
       const routeIdentity = createHash('sha256').update(JSON.stringify({ route, proxyId, epoch,
-        core: context.managedRoute?.routeIdentity ?? null })).digest('hex');
-      return { route, proxyUrl: proxyURL(proxy), routeIdentity, isActive, dispose };
+        core: coreIdentity })).digest('hex');
+      return { route, proxyId, proxyUrl: proxyURL(proxy), routeIdentity, isActive, dispose,
+        recover: signal => this.resolveSshRoute({ ownerProfileId, route, sessionId, signal, recovery: { epoch, proxyId, coreIdentity } }) };
     } catch (error) { await dispose(); throw error; }
   }
   activeSshRouteProfileIds() {
@@ -703,20 +733,27 @@ export class TerminalService {
     session.sshRevocation.catch(() => {});
     return session.sshRevocation;
   }
+  revokeManagedSshRoutes(proxyId) {
+    // Host aliases and their proxy grants do not depend on an SSH proxy core.
+    return Promise.allSettled([...this.sessions.values()].filter(session => !session.finished && !session.sshRevocation)
+      .map(session => session.sshBinding?.revokeProxy?.(proxyId)).filter(Boolean));
+  }
+  restoreManagedSshRoutes(proxyId) {
+    return Promise.allSettled([...this.sessions.values()].filter(session => session.status === 'running' && !session.finished
+      && !session.finishing && !session.sshRevocation && session.sshPrivateKeyProtection)
+      .map(session => session.sshBinding?.restoreProxy?.(proxyId)));
+  }
   /** Called by the owned proxy core's failed event; never repairs/restarts it.
    * Ordinary terminals and sessions using other nodes keep their lifecycle. */
-  invalidateManagedProxy(proxyId) {
-    if (typeof proxyId !== 'string' || !proxyId) return Promise.resolve([]);
+  async invalidateManagedProxy(proxyId) {
+    if (typeof proxyId !== 'string' || !proxyId) return [];
     this.managedProxyFailures.set(proxyId, (this.managedProxyFailures.get(proxyId) ?? 0) + 1);
-    // Ordinary shells keep their existing lifecycle, but a lost route must
-    // revoke their SSH signing capability just as it does for Claude sessions.
-    const sshRevocations = [...this.sessions.values()].filter(session => !session.finished && session.sshBinding
-      && (this.managedProxyId(session) === proxyId || [...this.sshRouteLeases.values()]
-        .some(lease => lease.sessionId === session.sessionId && lease.proxyId === proxyId))).map(session => this.revokeSsh(session));
     const affected = [...this.sessions.values()].filter(session => session.kind === 'claude-code' && !session.finished
       && ['starting', 'running'].includes(session.status) && this.managedProxyId(session) === proxyId);
     for (const session of affected) this.markManagedProxyFailure(session);
-    return Promise.allSettled([...sshRevocations, ...affected.map(session => this.close({ sessionId: session.sessionId }))]);
+    const [ssh, closed] = await Promise.all([this.revokeManagedSshRoutes(proxyId),
+      Promise.allSettled(affected.map(session => this.close({ sessionId: session.sessionId })))]);
+    return [...ssh, ...closed];
   }
   async setDirectory({ id, path: selectedPath }) {
     return this.serialized(id, async () => {
@@ -808,7 +845,11 @@ export class TerminalService {
     }).finally(() => releaseAccount?.());
   }
   requireDuplicable(session) {
+    const proxyId = this.managedProxyId(session);
+    const coreIdentity = session.launchContext?.managedRoute?.routeIdentity;
     if (session.status !== 'running' || session.finished || session.finishing || session.cleanupError || session.networkFailure || session.sshRevocation || !session.launchContext ||
+        proxyId && (session.managedProxyGeneration !== (this.managedProxyFailures.get(proxyId) ?? 0)
+          || coreIdentity && this.runningSshRoute && this.runningSshRoute(proxyId)?.managedRoute?.routeIdentity !== coreIdentity) ||
         [...this.sessions.values()].some(other => other.profileId === session.profileId && !other.finished && (other.status === 'closing' || other.cleanupError || other.finishing))) throw codeError('只能复制仍在运行的终端。', 'TERMINAL_NOT_RUNNING');
   }
   assertStarting(session) {
@@ -936,25 +977,25 @@ export class TerminalService {
       const proxy = checkedProxy(context.proxy);
       session.launchContext = { ...structuredClone(context), id, name: typeof context.name === 'string' ? context.name.slice(0, 100) : null, timezone, timezoneSource: typeof context.timezoneSource === 'string' ? context.timezoneSource.slice(0, 64) : 'unknown', proxy, privacy: context.privacy ?? { mode: 'standard' }, geolocation: context.geolocation ?? null, networkEgress: context.network ?? context.networkEgress ?? null };
       const managedProxyId = this.managedProxyId(session);
+      session.managedProxyGeneration = managedProxyId ? proxyFailuresAtStart.get(managedProxyId) ?? 0 : null;
       if (kind === 'claude-code' && managedProxyId && (this.managedProxyFailures.get(managedProxyId) ?? 0) !== (proxyFailuresAtStart.get(managedProxyId) ?? 0)) {
         this.markManagedProxyFailure(session); this.assertStarting(session);
       }
       const directories = await this.directories(id, account?.id ?? DEFAULT_CLAUDE_ACCOUNT);
       this.assertStarting(session);
-      let endpoint;
-      if (proxy?.protocol === 'socks5') {
-        const { createTerminalProxyBridge } = await import('./terminal-proxy-bridge.mjs');
+      const upstreamUrl = proxy ? proxyURL(proxy) : null;
+      const upstreamPort = proxy?.protocol === 'socks5' ? null : loopbackRoutePort(upstreamUrl);
+      if (proxy) {
+        const { createTerminalHostGrantBridge } = await import('./terminal-proxy-bridge.mjs');
         this.assertStarting(session);
-        const bridge = await createTerminalProxyBridge(proxy);
+        const bridge = await createTerminalHostGrantBridge(proxy);
         try { this.assertStarting(session); }
         catch (error) { await bridge.close(); throw error; }
         session.bridge = bridge;
-        endpoint = session.bridge.url;
-      } else if (proxy) endpoint = proxyURL(proxy);
-      if (endpoint) {
-        const parsed = new URL(endpoint);
-        session.secrets = [...new Set([endpoint, proxy && proxyURL(proxy), proxy?.password, proxy?.password && encodeURIComponent(proxy.password), parsed.password && decodeURIComponent(parsed.password), parsed.username && Buffer.from(`${decodeURIComponent(parsed.username)}:${decodeURIComponent(parsed.password)}`).toString('base64')].filter(value => typeof value === 'string' && value.length >= 4))].sort((a, b) => b.length - a.length);
+        session.secrets = terminalProxySecrets(bridge, upstreamUrl, proxy);
       }
+      const endpoint = session.bridge?.url;
+      const upstreamOnlyEndpoint = session.bridge?.upstreamOnlyUrl ?? upstreamUrl;
       session.timezone = timezone; session.network = { ...publicNetwork(proxy), ...(typeof context.proxyName === 'string' && context.proxyName ? { routeName: context.proxyName.slice(0, 100) } : {}), ...(session.launchContext.networkEgress?.ok ? { egress: session.launchContext.networkEgress } : {}) };
       this.contexts.set(id, { name: session.launchContext.name, timezone, timezoneSource: session.launchContext.timezoneSource, language: session.language, network: session.network, configDir: directories.config, claudeConfigDir: directories.claude });
       if (source) this.requireDuplicable(source);
@@ -965,13 +1006,16 @@ export class TerminalService {
         try { linkShim = { directory: await this.linkChannel.executableDirectory(id), ...this.linkChannel.environment(id) }; }
         catch (error) { this.assertStarting(session); throw codeError(`终端链接通道不可用，未启动终端：${error.message}`, 'TERMINAL_LINK_CHANNEL_UNAVAILABLE'); }
       }
-      const routePort = loopbackRoutePort(session.bridge, endpoint);
+      // A new loopback front does not make remote HTTP(S) routes eligible
+      // for the existing SSH and Claude fence requirements.
+      const routePort = (upstreamPort || proxy?.protocol === 'socks5') ? session.bridge.port : null;
       const sshConfiguration = await this.listTerminalSshConnections({ id });
       this.assertStarting(session);
       if (sshConfiguration.connections?.length && (!routePort || !this.networkFence || !sshConfiguration.supported))
         throw codeError('SSH 连接需要支持网络围栏的认证代理线路。', 'TERMINAL_SSH_ROUTE_REQUIRED');
       if (this.sshManager && sshConfiguration.supported && routePort && this.networkFence) {
-        const binding = await this.sshManager.createSession({ profileId: id, sessionId: session.sessionId, directories, proxyUrl: endpoint });
+        const binding = await this.sshManager.createSession({ profileId: id, sessionId: session.sessionId, directories, proxyUrl: upstreamOnlyEndpoint,
+          signal: session.abortController.signal, onHostNetworkGrantsChanged: hosts => session.bridge?.setGrantedHosts(hosts) });
         try { this.assertStarting(session); }
         catch (error) { await this.retainLaunchCleanup(session, 'sshBinding', binding); throw error; }
         session.sshBinding = binding;
@@ -987,7 +1031,7 @@ export class TerminalService {
       const withSsh = environment => ({ ...environment, ...session.sshBinding?.environment,
         PATH: [session.sshBinding?.binDirectory, environment.PATH].filter(Boolean).join(path.delimiter) });
       if (kind === 'claude-code') {
-        if (!proxy || !loopbackRoutePort(session.bridge, endpoint) || !this.networkFence) throw codeError('Claude Code 专用会话需要支持网络围栏的代理线路。', 'CLAUDE_NETWORK_FENCE_REQUIRED');
+        if (!routePort || !this.networkFence) throw codeError('Claude Code 专用会话需要支持网络围栏的代理线路。', 'CLAUDE_NETWORK_FENCE_REQUIRED');
         if (!this.browserBroker || !linkShim) throw codeError('Claude 浏览器通道不可用，未启动会话。', 'CLAUDE_BROWSER_UNAVAILABLE');
       }
       await this.prepareSessionKeychain(session, directories.home, { required: kind === 'claude-code' });
@@ -996,7 +1040,7 @@ export class TerminalService {
       if (kind === 'claude-code') {
         const installation = await this.claudeInstaller({ home: directories.home, source: session.claudeInstallSource,
           findHostExecutable: () => this.claudeExecutableResolver({ hostHome: this.hostHome, platform: process.platform, additionalExecutablePaths: this.additionalExecutablePaths }),
-          downloadContext: { proxyUrl: endpoint, signal: session.abortController.signal },
+          downloadContext: { proxyUrl: upstreamOnlyEndpoint, signal: session.abortController.signal },
           onProgress: progress => this.installProgress(session, progress) });
         this.assertStarting(session);
         const binding = await this.browserBroker.createSession({ sessionId: session.sessionId, profileId: id, browserProfileId, context: session.launchContext,
@@ -1020,11 +1064,10 @@ export class TerminalService {
       // Dedicated Claude terminals start at a normal prompt. Their private
       // PATH wrapper supplies the binding only when the user runs `claude`.
       let shell = this.shell(claudeLaunch?.environment ?? withSsh(this.childEnvironment(directories, timezone, endpoint, session.launchContext.privacy, linkShim, session.launchContext.locale)));
-      // A loopback route (this session's bridge or the managed core listener)
-      // is the environment's only network path for this whole process tree.
-      // Fence it or refuse to start; never run it unfenced.
       session.networkFence = false;
       if (routePort && this.networkFence) {
+        // Any direct host grants are enforced by the main-process bridge.
+        // This fence still applies to the whole child process tree.
         const sshProtection = session.sshBinding ? { protectedPaths: session.sshBinding.protectedPaths,
           readablePaths: session.sshBinding.readablePaths ?? session.sshBinding.readOnlyPaths,
           readOnlyPaths: session.sshBinding.readOnlyPaths, agentRoot: session.sshBinding.agentRoot,
@@ -1032,7 +1075,8 @@ export class TerminalService {
           allowedSockets: session.sshBinding.allowedSockets ?? [],
           deniedAgentSockets: typeof process.env.SSH_AUTH_SOCK === 'string' && path.isAbsolute(process.env.SSH_AUTH_SOCK)
             ? [process.env.SSH_AUTH_SOCK] : [] } : null;
-        shell = await this.networkFence.wrap(shell, { routePort, ...(kind === 'claude-code' ? { restrictDeviceIdentifiers: true } : {}),
+        shell = await this.networkFence.wrap(shell, { routePort, ...(upstreamPort ? { upstreamPort } : {}),
+          ...(kind === 'claude-code' ? { restrictDeviceIdentifiers: true } : {}),
           ...(sshProtection ? { sshProtection } : {}) });
         if (session.sshBinding && shell.sshPrivateKeyProtection !== true)
           throw codeError('SSH 私钥读取保护未确认，未启动终端。', 'TERMINAL_SSH_PROTECTION_UNAVAILABLE');
@@ -1259,12 +1303,14 @@ export class TerminalService {
   }
   async cleanup(session) {
     session.protocol?.dispose();
+    session.abortController?.abort();
     if (session.cleanupPromise) return session.cleanupPromise;
     session.cleanupPromise = Promise.resolve().then(async () => {
       let failure;
       const attempt = async operation => { try { await operation(); } catch (error) { failure ??= error; } };
       // Revoke first. A private-directory removal failure must never skip the
       // process family, proxy bridge, or other independently owned resources.
+      await attempt(() => session.bridge?.close());
       // Native preparation is bounded and owns its staging cleanup. Wait for
       // its result rather than kill it midway through publishing a selector.
       if (session.keychainPreparation) await session.keychainPreparation.catch(() => {});
@@ -1289,7 +1335,6 @@ export class TerminalService {
           await this.stopUnidentifiedPty(session);
         }
       });
-      await attempt(() => session.bridge?.close());
       await attempt(() => session.claudeLaunch?.cleanup());
       if (failure) {
         if (session.networkFailure) {
@@ -1309,6 +1354,7 @@ export class TerminalService {
   async finish(session, event = {}) {
     if (session.finished) return;
     if (session.finishing) return session.finishing;
+    session.abortController?.abort();
     const closing = session.status === 'closing';
     session.status = 'closing';
     session.finishing = Promise.resolve().then(async () => {

@@ -25,7 +25,7 @@ export function validateSshTarget(host, port) {
   return { host: normalized, port: numericPort };
 }
 
-function endpointHostKey(host) {
+export function endpointHostKey(host) {
   const family = net.isIP(host);
   if (family !== 6) return `${family === 4 ? 'ipv4' : 'name'}:${host}`;
   // WHATWG URL parses/serializes numeric IPv6 locally; it does no DNS lookup.

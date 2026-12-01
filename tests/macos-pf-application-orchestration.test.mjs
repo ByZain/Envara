@@ -67,6 +67,8 @@ function fixture(overrides = {}, extra = {}) {
     register: async input => { calls.push('register'); registered.push(input);
       if (registry.registerFailures.length) throw registry.registerFailures.shift();
       registry.state = 'current'; registry.versionId = input.versionId; return { ...input, applicationIdentityVerified: true }; },
+    reclaimGenerations: async () => { calls.push('reclaim-generations');
+      return { bytesReclaimed: 0, generationsReclaimed: 0, generationsRetained: 1, reason: 'current' }; },
     deleteRegistration: async ({ registrationId }) => { calls.push('delete-registration'); deletedRegistrations.push(registrationId);
       registry.state = 'absent'; registry.versionId = null; return { deleted: true, absent: false }; } };
   const controller = new MacOSPFController({ executor, applicationCommands: commands, inspectInstallation: async () => ({ verified: true, runtimeVerified: true }),
@@ -97,7 +99,7 @@ test('successful stop passes only the issued lease through the real executor val
   const cleanupStart = f.calls.length, clean = await f.controller.stopNotionApplication({ runId: request.runId });
   assert.deepEqual(f.calls.slice(cleanupStart).filter(value => value !== 'persist'), [
     'control:S', 'control:R', 'transport-exit', 'process-absence', 'release-reference',
-    'delete-owned-root-hook', 'hook-status', 'remove-groups', 'network-snapshot', 'retire-lease', 'unlock']);
+    'delete-owned-root-hook', 'hook-status', 'remove-groups', 'network-snapshot', 'reclaim-generations', 'retire-lease', 'unlock']);
   const evidence = clean.cleanupEvidence, keys = ['coreReaped', 'frontReaped', 'childReaped', 'scopeQuiescentObserved',
     'originalUTunClosed', 'originalListenerClosed', 'filterEmptyVerified', 'privateJournalRetired', 'transportExitConfirmed',
     'ownedGIDProcessesAbsent', 'ownedGroupsRemoved', 'ownedRootHookRemoved', 'originalRootRestored', 'namespaceReclaimed',
@@ -163,26 +165,39 @@ test('an application keeps one registration: reused while current, a new version
   assert.equal(updated.registered.length, 1); assert.equal(updated.registered[0].previousVersionId, copied, 'a new version names the one it supersedes');
   assert.equal(updated.executor.sealed.registrationId, expected); assert.notEqual(updated.executor.sealed.versionId, copied);
 });
-test('a full, retired or interrupted registration is removed and registered again under the same id', async () => {
-  const expected = pfApplicationRegistrationId('/Applications/Notion.app'), full = Object.assign(new Error('full'),
+test('a full or unverified registry cannot trigger automatic whole-registration deletion', async () => {
+  const full = Object.assign(new Error('full'),
     { code: 'APPLICATION_NATIVE_REFUSED', nativeFailure: { stage: 'register', reason: 'NATIVE_APP_OPERATION_REFUSED', error: 28 } });
-  for (const [state, failures] of [['stale', [full]], ['retired', []], ['incomplete', []]]) {
+  for (const [state, failures] of [['stale', [full]], ['retired', []], ['incomplete', []], ['mystery', []]]) {
     const f = fixture(); f.registry.state = state; f.registry.versionId = state === 'stale' ? randomUUID() : null; f.registry.registerFailures.push(...failures);
-    const route = await f.prepareRoute(); await f.controller.prepareNotionApplication(input(route.routeId));
-    assert.deepEqual(f.deletedRegistrations, [expected], state);
-    assert.equal(f.registered.at(-1).previousVersionId, undefined, `${state}: registered again from nothing`);
-    assert.equal(f.executor.sealed.registrationId, expected, `${state}: the id, and so the data directory, is kept`);
-    assert.ok(f.calls.indexOf('delete-registration') < f.calls.lastIndexOf('register'));
+    const route = await f.prepareRoute(); await assert.rejects(f.controller.prepareNotionApplication(input(route.routeId)));
+    assert.deepEqual(f.deletedRegistrations, [], state);
+    assert.equal(f.registered.length, state === 'stale' ? 1 : 0);
+    assert.equal(f.calls.includes('lock'), false);
   }
-  const other = Object.assign(new Error('refused'), { code: 'APPLICATION_NATIVE_REFUSED', nativeFailure: { stage: 'register', reason: 'NATIVE_APP_OPERATION_REFUSED', error: 13 } });
-  const refused = fixture(); refused.registry.state = 'stale'; refused.registry.versionId = randomUUID(); refused.registry.registerFailures.push(other);
-  const route = await refused.prepareRoute();
-  await assert.rejects(refused.controller.prepareNotionApplication(input(route.routeId)));
-  assert.deepEqual(refused.deletedRegistrations, [], 'only a full registration is removed; any other refusal stops');
-  const unknown = fixture(); unknown.registry.state = 'mystery';
-  const unknownRoute = await unknown.prepareRoute();
-  await assert.rejects(unknown.controller.prepareNotionApplication(input(unknownRoute.routeId)));
-  assert.equal(unknown.registered.length, 0); assert.deepEqual(unknown.deletedRegistrations, []);
+});
+test('generation housekeeping uses the bound stop lease and does not replace cleanup evidence when the reply is lost', async () => {
+  const f = fixture(), route = await f.prepareRoute(), request = input(route.routeId);
+  let attempts = 0;
+  f.commands.reclaimGenerations = async identifiers => {
+    attempts++;
+    assert.deepEqual(identifiers, { registrationId: f.executor.sealed.registrationId, versionId: f.executor.sealed.versionId, runId: request.runId });
+    assert.ok(f.calls.includes('transport-exit') && f.calls.includes('process-absence') && f.calls.includes('remove-groups'));
+    assert.equal(f.calls.includes('retire-lease'), false);
+    throw new Error('lost fixture response');
+  };
+  await f.controller.prepareNotionApplication(request);
+  await f.controller.resumeNotionApplication({ runId: request.runId, activationAuthorized: true });
+  assert.equal(attempts, 0);
+  const clean = await f.controller.stopNotionApplication({ runId: request.runId });
+  assert.equal(attempts, 1);
+  assert.equal(clean.cleanupComplete, true);
+  assert.equal(clean.cleanupFailure, null);
+  assert.deepEqual(clean.generationReclamation, { bytesReclaimed: null, generationsReclaimed: null, generationsRetained: null, reason: 'reclamation-unconfirmed' });
+  assert.deepEqual(f.controller.applicationSnapshot({ runId: request.runId }).generationReclamation, clean.generationReclamation);
+  await f.controller.stopNotionApplication({ runId: request.runId });
+  assert.equal(attempts, 1);
+  await f.controller.shutdown();
 });
 test('a locally selected application outside Notion is accepted and sealed by its own bundle', async () => {
   const f = fixture(), route = await f.prepareRoute({ application: { id: 'other', profileId: 'profile', executablePath: '/Applications/Other.app/Contents/MacOS/Other' } });

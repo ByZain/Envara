@@ -186,6 +186,7 @@ test('SSH discovery is always advertised, read-only and empty without granting a
   const binding = await f.create('term_a', 'prof_b', () => { reads++; return sshView('empty'); });
   const initialized = await send(binding, { jsonrpc: '2.0', id: 1, method: 'initialize' });
   assert.match(initialized.result.instructions, /envara_ssh_connections/);
+  assert.match(initialized.result.instructions, /hostNetworkAccess.*all-ports-via-proxy/);
   const list = await send(binding, { jsonrpc: '2.0', id: 2, method: 'tools/list' });
   assert.deepEqual(list.result.tools.map(item => item.name), [...BROWSER_TOOLS.map(item => item.name), 'envara_ssh_connections']);
   const tool = list.result.tools.at(-1);
@@ -250,8 +251,10 @@ test('SSH discovery reports expiry and unavailable leases without renewing or le
 
 test('SSH discovery preserves app-run grants and per-connection unavailability without disclosing private fields', async t => {
   const f = await fixture(t), now = Date.now();
-  const password = { ...sshConnection('a'), authType: 'password', expiresAt: null };
-  const key = { ...sshConnection('b'), authType: 'publickey', expiresAt: null };
+  const password = { ...sshConnection('a'), authType: 'password', expiresAt: null,
+    route: { kind: 'host' }, hostNetworkAccess: 'all-ports-via-proxy' };
+  const key = { ...sshConnection('b'), authType: 'publickey', expiresAt: null,
+    route: { kind: 'environment', profileId: 'prof_b' }, hostNetworkAccess: 'all-ports-via-proxy' };
   const manifest = { schema: 'envara.ssh-session', version: 2, expiresAt: null, connections: [password, key] };
   let view = describeSshSession(manifest, now + 86400000);
   const binding = await f.create('term_app_run', 'prof_b', () => ({ ...view,
@@ -260,6 +263,8 @@ test('SSH discovery preserves app-run grants and per-connection unavailability w
   let result = await read(), visible = JSON.parse(result.content[0].text);
   assert.equal(visible.status, 'ready'); assert.equal(visible.expiresAt, null);
   assert.equal(visible.connections.length, 2);
+  assert.equal(visible.connections[0].hostNetworkAccess, 'all-ports-via-proxy');
+  assert.equal(visible.connections[1].hostNetworkAccess, undefined);
   for (const connection of visible.connections) {
     assert.equal(connection.expiresAt, null); assert.equal(connection.status, 'ready'); assert.equal(connection.available, true);
   }
@@ -274,6 +279,24 @@ test('SSH discovery preserves app-run grants and per-connection unavailability w
   assert.equal(visible.status, 'ready'); assert.equal(visible.connections[1].status, 'expired');
   view = { ...view, connections: view.connections.map(connection => ({ ...connection, status: 'ready', available: true })) };
   assert.equal((await read()).isError, true, 'stale per-connection availability must not be advertised');
+});
+
+test('SSH discovery reports route loss even when every alias is unavailable and then reports recovery', async t => {
+  const f = await fixture(t);
+  const key = { ...sshConnection('a'), authType: 'publickey', expiresAt: null,
+    route: { kind: 'environment', profileId: 'prof_b' } };
+  const manifest = { schema: 'envara.ssh-session', version: 2, expiresAt: null, connections: [key] };
+  let view = describeSshSession({ ...manifest, connections: [],
+    unavailableConnections: [{ ...key, reason: 'route-lost', routeIdentity: 'synthetic-private-core' }] });
+  const binding = await f.create('term_route_loss', 'prof_b', () => view);
+  const read = async () => JSON.parse((await send(binding, rpc('envara_ssh_connections'))).result.content[0].text);
+  const unavailable = await read();
+  assert.equal(unavailable.status, 'unavailable'); assert.equal(unavailable.available, false);
+  assert.deepEqual(unavailable.connections, [{ ...key, status: 'unavailable', available: false, reason: 'route-lost', command: `ssh ${key.alias}` }]);
+  view = describeSshSession(manifest);
+  const recovered = await read();
+  assert.equal(recovered.status, 'ready'); assert.equal(recovered.available, true);
+  assert.deepEqual(recovered.connections, [{ ...key, status: 'ready', available: true, command: `ssh ${key.alias}` }]);
 });
 
 test('SSH discovery revalidates the route and refuses a revoked session before reading its lease', async t => {

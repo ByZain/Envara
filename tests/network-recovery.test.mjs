@@ -14,14 +14,14 @@ function clock() {
 }
 
 test('same-interface DHCP changes and offline-online hints trigger fresh recovery without startup probes', async () => {
-  const timers = clock(); let address = '192.0.2.10', online = true, calls = 0;
+  const timers = clock(), transitions = []; let address = '192.0.2.10', online = true;
   const monitor = createNetworkRecoveryMonitor({ timers, interfaces: () => interfaces(address), isOnline: () => online,
-    recover: async () => { calls++; return { ok: true }; } });
-  assert.equal(calls, 0);
-  monitor.check(); await flush(); assert.equal(calls, 0);
-  online = false; monitor.check(); await flush(); assert.equal(calls, 1);
-  address = '198.51.100.20'; online = true; monitor.check(); await flush(); assert.equal(calls, 2);
-  monitor.check(); await flush(); assert.equal(calls, 2);
+    recover: async ({ networkTransition }) => { transitions.push(networkTransition); return { ok: true }; } });
+  assert.deepEqual(transitions, []);
+  monitor.check(); await flush(); assert.deepEqual(transitions, []);
+  online = false; monitor.check(); await flush(); assert.deepEqual(transitions, [0]);
+  address = '198.51.100.20'; online = true; monitor.check(); await flush(); assert.deepEqual(transitions, [0, 1]);
+  monitor.check(); await flush(); assert.deepEqual(transitions, [0, 1]);
   monitor.close(); assert.equal(timers.intervals.size, 0);
 });
 
@@ -34,6 +34,7 @@ test('late DHCP failures retry and a real network event supersedes slow recovery
   powerMonitor.emit('resume'); await flush(); assert.equal(calls, 3);
   finish({ ok: false }); await flush(); assert.equal(calls, 3); assert.equal(timers.timeouts.size, 0);
   assert.deepEqual(options.map(({ retry }) => retry), [false, true, false]);
+  assert.deepEqual(options.map(({ networkTransition }) => networkTransition), [1, 1, 2]);
   assert.equal(options[1].signal.aborted, true);
   monitor.close(); assert.equal(powerMonitor.listenerCount('resume'), 0);
 });
@@ -80,6 +81,92 @@ function recoveryFixture(t, options = {}) {
   t.after(() => monitor.close());
   return { monitor, timers, powerMonitor, changes };
 }
+
+test('a reconnect survives unknown readings and a superseding VPN signature change', async t => {
+  let online = true, vpn = false;
+  const calls = [], reconnect = Promise.withResolvers();
+  const { monitor } = recoveryFixture(t, {
+    isOnline: () => {
+      if (online === null) throw new Error('fixture connectivity hint unavailable');
+      return online;
+    },
+    interfaces: () => {
+      const current = interfaces('192.0.2.10');
+      if (vpn) current.utun0 = [{ address: '198.51.100.5', family: 'IPv4', internal: false }];
+      return current;
+    },
+    recover: async options => {
+      calls.push(options);
+      if (options.networkTransition === 1 && !vpn) await reconnect.promise;
+      return { ok: true, checkedRouteCount: 1 };
+    },
+  });
+  online = null; monitor.check(); await flush();
+  online = true; monitor.check(); await flush();
+  online = false; monitor.check(); await flush();
+  online = null; monitor.check(); await flush();
+  online = true; monitor.check();
+  vpn = true; monitor.check(); await flush();
+  assert.equal(calls[4].signal.aborted, true);
+  reconnect.resolve();
+  monitor.retryNow(); await flush();
+  assert.deepEqual(calls.map(({ networkTransition }) => networkTransition), [0, 0, 0, 0, 1, 1, 1]);
+});
+
+test('manual recovery can observe a reconnect before the periodic poll', async t => {
+  let online = false;
+  const transitions = [];
+  const { monitor } = recoveryFixture(t, {
+    isOnline: () => online,
+    recover: async ({ networkTransition }) => { transitions.push(networkTransition); return { ok: true }; },
+  });
+  online = true;
+  monitor.retryNow(); await flush();
+  monitor.check(); await flush();
+  assert.deepEqual(transitions, [1]);
+});
+
+test('startup egress observes its delay, waits for online and runs only once after recovery settles', async t => {
+  let online = false, calls = 0, recoveries = 0;
+  const recovery = Promise.withResolvers();
+  const { monitor, timers } = recoveryFixture(t, {
+    isOnline: () => online, recover: () => { recoveries++; return recovery.promise; },
+  });
+  monitor.scheduleStartupEgress(() => { calls++; });
+  timers.advance(2499); await flush();
+  assert.equal(calls, 0);
+  timers.advance(1); await flush();
+  assert.equal(calls, 0);
+  online = true;
+  monitor.check(); await flush();
+  assert.equal(recoveries, 1);
+  assert.equal(calls, 0);
+  recovery.resolve({ ok: true, checkedRouteCount: 0 }); await flush();
+  assert.equal(calls, 1);
+  monitor.check(); monitor.scheduleStartupEgress(() => { calls++; });
+  timers.advance(5000); await flush();
+  assert.equal(calls, 1);
+  assert.equal(monitor.snapshot().phase, 'idle');
+});
+
+test('network change aborts active startup work and close clears a pending startup timer', async t => {
+  let address = '192.0.2.10', signal;
+  const active = recoveryFixture(t, { interfaces: () => interfaces(address) });
+  active.monitor.scheduleStartupEgress(options => {
+    signal = options.signal;
+    return new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+  });
+  active.timers.advance(2500); await flush();
+  assert.equal(signal.aborted, false);
+  address = '192.0.2.11'; active.monitor.check();
+  assert.equal(signal.aborted, true);
+
+  const pending = recoveryFixture(t);
+  pending.monitor.scheduleStartupEgress(() => assert.fail('startup ran after close'));
+  pending.monitor.close();
+  assert.equal(pending.timers.timeouts.size, 0);
+  pending.timers.advance(5000); await flush();
+});
 
 test('recovery status starts idle without a probe and exposes detached, bounded snapshots', async t => {
   let calls = 0;
@@ -199,6 +286,7 @@ test('manual checks from idle and recovered start fresh rounds instead of retryi
   timers.advance(5000);
   await monitor.retryNow({}); await flush();
   assert.deepEqual(calls.map(({ retry }) => retry), [false, false]);
+  assert.deepEqual(calls.map(({ networkTransition }) => networkTransition), [0, 0]);
   assert.equal(monitor.snapshot().attempt, 1);
   assert.equal(monitor.snapshot().checkedAt, iso(timers.nowMs()));
   assert.ok(monitor.snapshot().revision > first.revision);
@@ -296,7 +384,7 @@ test('manual recovery accepts only an empty plain request without accepting rout
   const accessor = Object.defineProperty({}, 'url', { get() { reads++; return 'https://fixture.invalid'; } });
   for (const request of [null, [], 'retry', 1, true, new Date(0), new (class Request {})(),
     { url: 'https://fixture.invalid' }, { retry: true }, { signal: new AbortController().signal },
-    { [Symbol('route')]: 'fixture' }, accessor]) {
+    { networkTransition: 1 }, { [Symbol('route')]: 'fixture' }, accessor]) {
     await assert.rejects(async () => monitor.retryNow(request), error => error.code === 'INVALID_NETWORK_RECOVERY_REQUEST');
   }
   assert.equal(calls, 0);

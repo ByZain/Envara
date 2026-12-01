@@ -2,7 +2,7 @@
 // The main process must independently verify the authorizer and obtain explicit
 // activation authorization before its injected spawn callback may create it.
 import { randomUUID } from 'node:crypto';
-import { pfRoutingAnchor } from '../native/macos-pf-routing/policy.mjs';
+import { pfRoutingAnchor, projectPFGenerationReclamation } from '../native/macos-pf-routing/policy.mjs';
 
 export const PF_NOTION_CHANNEL_LIFETIME_MS = 180000;
 /* A session-bound attached application keeps running until it is stopped, the
@@ -160,7 +160,8 @@ function validStorageResult(method, value) {
     return value.readOnly === true && typeof value.attachedApplicationActive === 'boolean' &&
       value.registrations.every(item => item && canonicalUUID(item.registrationId) && typeof item.identifier === 'string' && item.identifier.length <= 255 &&
         typeof item.bundle === 'string' && item.bundle.length <= 4095 && !/[\0\r\n]/.test(item.bundle) &&
-        Number.isSafeInteger(item.versions) && item.versions >= 0 && item.versions <= 64 && typeof item.retired === 'boolean' && safeCount(item.bytes)) &&
+        Number.isSafeInteger(item.versions) && item.versions >= 0 && item.versions <= 64 && typeof item.retired === 'boolean' && safeCount(item.bytes) &&
+        (!Object.hasOwn(item, 'reclamation') || projectPFGenerationReclamation(item.reclamation) !== null)) &&
       value.environments.every(item => item && canonicalUUID(item.environmentId) && safeCount(item.bytes));
   return value.registrations.every(item => item && canonicalUUID(item.registrationId) && storageOutcomes.has(item.outcome)) &&
     value.environments.every(item => item && canonicalUUID(item.environmentId) && storageOutcomes.has(item.outcome));
@@ -378,7 +379,8 @@ function publicResult(method, result, request = {}) {
   /* Rebuilt field by field from what validStorageResult admitted. */
   if (method === 'applicationStorage') return { ready: false, protected: false, productionReady: false, readOnly: true,
     attachedApplicationActive: result.attachedApplicationActive,
-    registrations: result.registrations.map(({ registrationId, identifier, bundle, versions, retired, bytes }) => ({ registrationId, identifier, bundle, versions, retired, bytes })),
+    registrations: result.registrations.map(({ registrationId, identifier, bundle, versions, retired, bytes, reclamation }) =>
+      ({ registrationId, identifier, bundle, versions, retired, bytes, ...(reclamation ? { reclamation: projectPFGenerationReclamation(reclamation) } : {}) })),
     environments: result.environments.map(({ environmentId, bytes }) => ({ environmentId, bytes })) };
   if (method === 'reclaimApplicationStorage') return { ready: false, protected: false, productionReady: false,
     registrations: result.registrations.map(({ registrationId, outcome }) => ({ registrationId, outcome })),
@@ -392,6 +394,8 @@ function publicResult(method, result, request = {}) {
   const value = Object.fromEntries(keys.filter(key => Object.hasOwn(result, key)).map(key => [key, result[key]]));
   const kind = cleanupKind(result, result.runId, result.environmentId);
   value.cleanupEvidence = kind ? structuredClone(result.cleanupEvidence) : null;
+  const reclamation = kind === 'normal' && projectPFGenerationReclamation(result.generationReclamation);
+  if (reclamation) value.generationReclamation = reclamation;
   value.cleanupComplete = kind != null;
   if (result.cleanupComplete === true && !kind) value.cleanupUncertain = true;
   const native = safeNativeFailure(result.failure?.native);

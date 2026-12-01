@@ -74,7 +74,11 @@ int envara_app_control_dispatch(const struct envara_app_control_context *input, 
         reason = !result ? "APPLICATION_DATA_DELETED" : error == EBUSY ? "APPLICATION_IN_USE" : error == ENOENT ? "APPLICATION_DATA_ABSENT" : "NATIVE_APP_OPERATION_REFUSED";
         goto done;
     }
-    if (envara_app_registry_open(&registry, ctx->fixture_registry_root, ctx->fixture_only, registration_command)) { error = errno; reason = "APP_REGISTRY_UNAVAILABLE"; goto done; }
+    if (envara_app_registry_open(&registry, ctx->fixture_registry_root, ctx->fixture_only, registration_command)) {
+        error = errno;
+        reason = (current || remove_registration) && error == ENOENT ? "APPLICATION_NOT_REGISTERED" : "APP_REGISTRY_UNAVAILABLE";
+        goto done;
+    }
     if (storage) {
         int copy = dup(output); FILE *out = copy < 0 ? NULL : fdopen(copy, "w");
         if (!out) { if (copy >= 0) close(copy); error = errno ? errno : EIO; reason = "NATIVE_APP_OPERATION_REFUSED"; goto done; }
@@ -104,7 +108,8 @@ int envara_app_control_dispatch(const struct envara_app_control_context *input, 
     if (remove_registration) {
         result = envara_app_registry_delete(&registry, argv[2]);
         error = result ? (errno ? errno : EIO) : 0;
-        reason = !result ? "APPLICATION_REGISTRATION_DELETED" : error == EBUSY ? "APPLICATION_IN_USE" : error == ENOENT ? "APPLICATION_NOT_REGISTERED" : "NATIVE_APP_OPERATION_REFUSED";
+        reason = !result ? "APPLICATION_REGISTRATION_DELETED" : error == EBUSY || error == EWOULDBLOCK ? "APPLICATION_IN_USE" :
+            error == ENOENT ? "APPLICATION_NOT_REGISTERED" : "NATIVE_APP_OPERATION_REFUSED";
         goto done;
     }
     if (registration_command) {

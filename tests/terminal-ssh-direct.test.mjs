@@ -9,6 +9,7 @@ import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { createSshDirectTransport, runSshDirect, runSshDirectCli } from '../electron/terminal-ssh-direct.mjs';
+import { openSshRouteSocket } from '../electron/terminal-ssh-route-socket.mjs';
 
 const alias = 'envara-abcdef123456';
 async function waitFor(predicate, timeout = 1500) {
@@ -263,6 +264,64 @@ test('CLI input accepts only a fixed alias and diagnostics contain no capability
   assert.equal(code, 1); assert.match(error.bytes().toString(), /SSH_DIRECT_CONFIGURATION/);
   for (const secret of [environment.ENVARA_SSH_DIRECT_TOKEN, root, 'never-contact.invalid', 'synthetic-private', alias])
     assert.equal(error.bytes().includes(secret), false);
+});
+
+test('an authorized direct refusal reaches the terminal with its reason and errno', async t => {
+  const f = await fixture(t, { connect: () => {
+    throw Object.assign(new Error('connect ECONNREFUSED fixture.invalid:2222'), { code: 'ECONNREFUSED' });
+  } });
+  const error = collector(), output = collector();
+  const code = await runSshDirectCli(['--alias', alias], {
+    ENVARA_SSH_DIRECT_SOCKET: f.transport.socket, ENVARA_SSH_DIRECT_TOKEN: f.transport.token,
+  }, { input: Readable.from([]), output: output.output, errorOutput: error.output });
+  assert.equal(code, 1);
+  assert.equal(output.bytes().length, 0);
+  assert.equal(error.bytes().toString(), 'Envara SSH [SSH_DIRECT_CONNECT]: The saved host refused the connection (ECONNREFUSED) on its saved route. No other route was used. Check the saved host and route, then retry.\n');
+  assert.equal(f.calls.length, 1);
+});
+
+test('the client deadline reports a timeout when it expires before the connector deadline', async t => {
+  let started, rejectConnect;
+  const connecting = new Promise(resolve => { started = resolve; });
+  const f = await fixture(t, { connectTimeoutMs: 12000, connect: () => new Promise((_, reject) => {
+    rejectConnect = reject;
+    started();
+  }) });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const error = collector();
+  const pending = runSshDirectCli(['--alias', alias], {
+    ENVARA_SSH_DIRECT_SOCKET: f.transport.socket, ENVARA_SSH_DIRECT_TOKEN: f.transport.token,
+  }, { input: Readable.from([]), output: collector().output, errorOutput: error.output });
+  await connecting;
+  try {
+    t.mock.timers.tick(10000);
+    assert.equal(await pending, 1);
+    assert.equal(error.bytes().toString(), 'Envara SSH [SSH_DIRECT_CONNECT]: The connection timed out on its saved route. No other route was used. Check the saved host and route, then retry.\n');
+  } finally {
+    rejectConnect(new Error('Owned fixture complete'));
+    t.mock.timers.reset();
+  }
+});
+
+test('a proxy rejection retains HTTP status in the main process and sends only its reason to the child', async t => {
+  const proxy = await fixture(t, { onConnection(socket) {
+    socket.once('data', () => socket.end('HTTP/1.1 403 Rejected\r\n\r\n'));
+  } });
+  const root = await directory(t);
+  const diagnostics = [];
+  const transport = await createSshDirectTransport({
+    directory: root, connections: [{ alias, host: '127.0.0.1', port: 2222 }], isActive: () => true,
+    openConnection: ({ target, signal }) => openSshRouteSocket({ target, signal, routeContext: {
+      route: { kind: 'environment', profileId: 'synthetic' }, isActive: () => true,
+      proxyUrl: `http://fixture:synthetic@127.0.0.1:${proxy.port}`,
+    } }),
+    onConnectFailure: diagnostic => diagnostics.push(diagnostic),
+  });
+  try {
+    assert.equal(await rawRequest(transport.socket, JSON.stringify({ version: 1, token: transport.token, alias }) + '\n'),
+      '{"ok":false,"reason":"proxy-rejected"}\n');
+    assert.deepEqual(diagnostics, [{ stage: 'route', reason: 'proxy-rejected', httpStatus: 403 }]);
+  } finally { await transport.dispose(); }
 });
 
 test('the real helper closes POSIX stdout at remote EOF and still forwards later stdin bytes', { timeout: 3000 }, async t => {

@@ -109,7 +109,8 @@
       "identity": null,
       "icon": "build/icon.png",
       "extendInfo": {
-        "NSAppleEventsUsageDescription": "Envara asks an attached application that is already running in its environment to open its window again. 用于让已在境舱中运行的附加软件重新打开窗口。"
+        "NSAppleEventsUsageDescription": "Envara asks an attached application that is already running in its environment to open its window again. 用于让已在境舱中运行的附加软件重新打开窗口。",
+        "NSLocalNetworkUsageDescription": "Envara connects to hosts on your local network, VPN or ZeroTier that you saved as SSH connections on the host network route. 用于连接你在「本机网络」线路下保存为 SSH 连接的局域网、VPN 或 ZeroTier 主机。"
       },
       "extraResources": [
         {

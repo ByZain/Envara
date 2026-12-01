@@ -7,12 +7,13 @@ import path from 'node:path';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { validateSshTarget } from './terminal-ssh-proxy.mjs';
+import { sshConnectDetails, sshConnectDiagnostic, sshConnectMessage } from './terminal-ssh-errors.mjs';
 
 const MAX_HANDSHAKE_BYTES = 512, MAX_CLIENTS = 16, MAX_RUNS = 4;
 const MAX_CONNECTION_BYTES = 1024 * 1024;
 const fail = (code = 'SSH_DIRECT_UNAVAILABLE') => Object.assign(new Error('The protected SSH direct transport is unavailable.'), { code });
 const allowedCodes = new Set(['SSH_DIRECT_CONFIGURATION', 'SSH_DIRECT_UNAVAILABLE', 'SSH_DIRECT_AUTHORIZATION',
-  'SSH_DIRECT_TIMEOUT', 'SSH_DIRECT_BUSY', 'SSH_DIRECT_CANCELLED', 'SSH_DIRECT_IO', 'SSH_DIRECT_CLEANUP_FAILED']);
+  'SSH_DIRECT_TIMEOUT', 'SSH_DIRECT_BUSY', 'SSH_DIRECT_CANCELLED', 'SSH_DIRECT_IO', 'SSH_DIRECT_CLEANUP_FAILED', 'SSH_DIRECT_CONNECT']);
 const aliasValid = value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,96}$/.test(value);
 const tokenValid = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const exact = (value, keys) => value && typeof value === 'object' && !Array.isArray(value) &&
@@ -47,7 +48,7 @@ function bounded(promise, milliseconds) {
   });
 }
 
-export async function createSshDirectTransport({ directory, connections, isActive, connect = net.connect, openConnection,
+export async function createSshDirectTransport({ directory, connections, isActive, connect = net.connect, openConnection, onConnectFailure,
   token = randomBytes(32).toString('hex'),
   connectTimeoutMs = 10000, handshakeTimeoutMs = 10000, cleanupTimeoutMs = 2000 } = {}) {
   const targets = new Map();
@@ -60,11 +61,12 @@ export async function createSshDirectTransport({ directory, connections, isActiv
     if (bytes + size > MAX_CONNECTION_BYTES) throw fail('SSH_DIRECT_CONFIGURATION');
     targets.set(record.alias, target);
     bytes += size;
-    return { target, size };
+    return target;
   };
   try {
     if (!Array.isArray(connections) || !tokenValid(token) || typeof isActive !== 'function' || typeof connect !== 'function'
         || openConnection !== undefined && typeof openConnection !== 'function' ||
+        onConnectFailure !== undefined && typeof onConnectFailure !== 'function' ||
         ![connectTimeoutMs, handshakeTimeoutMs, cleanupTimeoutMs].every(deadlineValid)) throw fail('SSH_DIRECT_CONFIGURATION');
     directoryIdentity = await checkedDirectory(directory);
     for (const record of connections) registerTarget(record);
@@ -92,20 +94,25 @@ export async function createSshDirectTransport({ directory, connections, isActiv
     state.abortController.abort();
     if (!state.opening && (!state.upstream || state.upstream.closed === true)) states.delete(state);
   };
+  const removeConnection = alias => {
+    const target = targets.get(alias);
+    if (!target) return;
+    targets.delete(alias);
+    bytes -= Buffer.byteLength(JSON.stringify({ alias, ...target })) + 1;
+    for (const state of states) if (state.alias === alias) stop(state);
+  };
   const addConnection = record => {
     if (closed || !server?.listening) throw fail();
-    const { target, size } = registerTarget(record), { alias } = record;
+    const target = registerTarget(record), { alias } = record;
     return () => {
-      if (targets.get(alias) !== target) return;
-      targets.delete(alias); bytes -= size;
-      for (const state of states) if (state.alias === alias) stop(state);
+      if (targets.get(alias) === target) removeConnection(alias);
     };
   };
-  const refuse = state => {
+  const refuse = (state, details) => {
     clearTimeout(state.handshakeTimer); clearTimeout(state.connectTimer); state.stopped = true;
     state.abortController.abort();
     state.upstream?.destroy();
-    if (!state.client.destroyed) state.client.end('{"ok":false}\n', () => state.client.destroy());
+    if (!state.client.destroyed) state.client.end(JSON.stringify({ ok: false, ...details }) + '\n', () => state.client.destroy());
   };
   const checkOwnedPath = async () => {
     if (!sameFile(directoryIdentity, await checkedDirectory(directory))) throw fail('SSH_DIRECT_CLEANUP_FAILED');
@@ -164,7 +171,17 @@ export async function createSshDirectTransport({ directory, connections, isActiv
             !timingSafeEqual(Buffer.from(frame.token, 'hex'), tokenBytes) || !active(frame.alias) ||
             [...states].filter(other => other.alias && !other.stopped).length >= MAX_RUNS) { refuse(state); return; }
         state.alias = frame.alias;
-        state.connectTimer = setTimeout(() => stop(state), connectTimeoutMs);
+        let established = false;
+        const connectFailed = diagnostic => {
+          if (state.stopped) return;
+          if (!active(state.alias) || established) { stop(state); return; }
+          const details = sshConnectDetails(diagnostic) ?? { reason: 'unknown' };
+          // The caller in the main process can keep the full diagnostic. The
+          // child receives only the reason and errno after alias authorization.
+          try { onConnectFailure?.(diagnostic); } catch { /* A diagnostic cannot block refusal. */ }
+          refuse(state, details);
+        };
+        state.connectTimer = setTimeout(() => connectFailed(sshConnectDiagnostic(undefined, { reason: 'timeout' })), connectTimeoutMs);
         const opening = Promise.resolve().then(() => {
           if (state.stopped || !active(state.alias)) throw fail('SSH_DIRECT_AUTHORIZATION');
           const target = targets.get(state.alias);
@@ -175,6 +192,7 @@ export async function createSshDirectTransport({ directory, connections, isActiv
           const onConnected = () => {
             clearTimeout(state.connectTimer);
             if (state.stopped || client.destroyed || !active(state.alias)) { stop(state); return; }
+            established = true;
             client.write('{"ok":true}\n');
             if (head.length) client.unshift(head);
             // Independent FINs and native pipe backpressure preserve both
@@ -182,16 +200,17 @@ export async function createSshDirectTransport({ directory, connections, isActiv
             client.pipe(upstream); upstream.pipe(client);
           };
           upstream.once('end', () => { state.upstreamEnded = true; });
-          upstream.once('error', () => stop(state));
+          upstream.once('error', error => connectFailed(sshConnectDiagnostic(error)));
           upstream.once('close', () => {
             state.upstreamClosed = true;
-            if (!state.upstreamEnded || !state.clientEnded) client.destroy();
+            if (!established) connectFailed(sshConnectDiagnostic(undefined, { reason: 'closed' }));
+            else if (!state.upstreamEnded || !state.clientEnded) client.destroy();
             if (state.clientClosed && !state.opening) states.delete(state);
           });
           if (state.stopped || closed || client.destroyed) { upstream.destroy(); return; }
           if (upstream.connecting === false && upstream.remoteAddress) onConnected();
           else upstream.once('connect', onConnected);
-        }).catch(() => stop(state)).finally(() => {
+        }).catch(error => connectFailed(error?.sshDiagnostic ?? sshConnectDiagnostic(error))).finally(() => {
           openings.delete(opening); state.opening = null;
           if (state.clientClosed && (!state.upstream || state.upstreamClosed || state.upstream.closed === true)) states.delete(state);
         });
@@ -211,7 +230,7 @@ export async function createSshDirectTransport({ directory, connections, isActiv
     sweep = setInterval(() => {
       for (const state of states) if (state.alias ? !active(state.alias) : ![...targets.keys()].some(active)) stop(state);
     }, 100); sweep.unref();
-    return { socket, token, addConnection, dispose };
+    return { socket, token, addConnection, removeConnection, dispose };
   } catch {
     const error = fail();
     // A failed bind never owns another process's existing path.
@@ -250,6 +269,10 @@ export async function runSshDirect({ alias, socket, token, input = process.stdin
       if (boundary > MAX_HANDSHAKE_BYTES) { finish(fail('SSH_DIRECT_AUTHORIZATION')); return; }
       let reply;
       try { reply = JSON.parse(buffer.subarray(0, boundary).toString('utf8')); } catch { finish(fail('SSH_DIRECT_AUTHORIZATION')); return; }
+      if (exact(reply, Object.hasOwn(reply ?? {}, 'errno') ? ['ok', 'reason', 'errno'] : ['ok', 'reason']) && reply.ok === false) {
+        const details = sshConnectDetails(reply);
+        if (details) { finish(Object.assign(fail('SSH_DIRECT_CONNECT'), { details })); return; }
+      }
       if (!exact(reply, ['ok']) || reply.ok !== true) { finish(fail('SSH_DIRECT_AUTHORIZATION')); return; }
       connected = true; clearTimeout(timer); channel.pause(); channel.off('data', onData);
       const head = buffer.subarray(boundary + 1); buffer = null;
@@ -288,7 +311,9 @@ export async function runSshDirectCli(argv = process.argv.slice(2), environment 
     return 0;
   } catch (error) {
     const code = allowedCodes.has(error?.code) ? error.code : 'SSH_DIRECT_UNAVAILABLE';
-    errorOutput.write(`Envara SSH [${code}]: The protected SSH direct transport is unavailable.\n`);
+    if (code === 'SSH_DIRECT_CONNECT') errorOutput.write(sshConnectMessage(error.details));
+    else if (code === 'SSH_DIRECT_TIMEOUT') errorOutput.write(sshConnectMessage({ reason: 'timeout' }));
+    else errorOutput.write(`Envara SSH [${code}]: The protected SSH direct transport is unavailable.\n`);
     return signalNumber || 1;
   } finally { process.off('SIGTERM', term); process.off('SIGINT', interrupt); }
 }
