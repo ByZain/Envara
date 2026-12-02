@@ -462,6 +462,31 @@ test('a link-browser preference saved before selecting a folder survives restart
   assert.equal(restored.linkBrowser('profile_a'), 'system');
 });
 
+test('direct-host rules are validated, persisted and merged with SSH host grants on running bridges', async t => {
+  const f = await fixture(t);
+  const granted = [];
+  const session = { sessionId: 'term_direct', profileId: 'profile_a', status: 'running', finished: false,
+    sshGrantedHosts: ['172.27.2.2'], bridge: { setGrantedHosts: hosts => granted.push(hosts) } };
+  f.service.sessions.set(session.sessionId, session);
+  t.after(() => f.service.sessions.delete(session.sessionId));
+  await assert.rejects(f.service.setDirectHosts({ id: 'profile_a', hosts: ['*.example.com'] }), { code: 'TERMINAL_DIRECT_HOST_INVALID' });
+  await assert.rejects(f.service.setDirectHosts({ id: 'profile_a', hosts: ['127.0.0.1'] }), { code: 'TERMINAL_DIRECT_HOST_INVALID' });
+  assert.deepEqual(granted, []);
+  const saved = await f.service.setDirectHosts({ id: 'profile_a', hosts: ['AIGW.Example.com', '10.2.0.0/16', '172.27.2.2'] });
+  assert.deepEqual(saved.profiles[0].directHosts, ['aigw.example.com', '10.2.0.0/16', '172.27.2.2']);
+  assert.deepEqual(granted.at(-1), ['172.27.2.2', 'aigw.example.com', '10.2.0.0/16']);
+  f.service.sessions.delete(session.sessionId);
+  await f.service.shutdown();
+  const restored = new TerminalService({ dataDir: f.service.dataDir, availableLocales: ['C'], resolveContext: async id => ({ id, timezone: 'UTC', proxy: null }),
+    claudeKeychain: { prepare: async () => ({ status: 'not-required', changed: false }) },
+    ptyFactory: (_shell, _args, options) => new FakePty(options), processControl: { capture: async pid => ({ pid }), close: async ({ pty }) => { pty.exit(); return { ok: true }; } } });
+  t.after(() => restored.shutdown().catch(() => {}));
+  await restored.ready;
+  assert.deepEqual(restored.directHosts('profile_a'), ['aigw.example.com', '10.2.0.0/16', '172.27.2.2']);
+  await restored.setDirectHosts({ id: 'profile_a', hosts: [] });
+  assert.deepEqual((await restored.snapshot({ id: 'profile_a' })).profiles[0].directHosts, []);
+});
+
 test('link-browser changes share the directory persistence queue across different environments', async t => {
   const f = await fixture(t);
   const persist = f.service.saveSettings.bind(f.service);

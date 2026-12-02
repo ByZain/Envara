@@ -600,3 +600,39 @@ test('host grants require session credentials and separate SOCKS credentials rem
   assert.deepEqual(socks.destinations, [{ host: '127.0.0.1', port: originPort, atyp: 1 }]);
   assert.deepEqual(originAuth, [undefined, undefined]);
 });
+
+test('host grant ranges match only IP literal destinations and revoke live tunnels when removed', { timeout: 5000 }, async (t) => {
+  const originPort = await listen(t, http.createServer((_request, response) => response.end('direct origin')));
+  const upstreamPort = await listen(t, http.createServer((_request, response) => response.end('environment proxy')));
+  const bridge = await createTerminalHostGrantBridge({ protocol: 'http', host: '127.0.0.1', port: upstreamPort });
+  t.after(() => bridge.close());
+  const lookup = t.mock.method(dns, 'lookup', (_host, options, callback) => {
+    if (options.all) callback(null, [{ address: '127.0.0.1', family: 4 }]);
+    else callback(null, '127.0.0.1', 4);
+  });
+  const request = async (host, expected) => {
+    const response = await proxyRequest(bridge, `http://${host}:${originPort}/`);
+    assert.equal(response.body.toString(), expected, host);
+  };
+  bridge.setGrantedHosts(['127.0.0.0/8']);
+  for (const host of ['127.0.0.1', '[::ffff:127.0.0.1]']) await request(host, 'direct origin');
+  // A DNS name is never resolved to decide whether a range applies.
+  await request('localhost', 'environment proxy');
+  bridge.setGrantedHosts(['10.0.0.0/8', 'example.test']);
+  await request('127.0.0.1', 'environment proxy');
+
+  let echoClosed;
+  const echoPort = await listen(t, net.createServer((socket) => { echoClosed = once(socket, 'close'); socket.pipe(socket); }));
+  bridge.setGrantedHosts(['127.0.0.0/24']);
+  const payload = Buffer.from('range');
+  const tunnel = await openTunnel(t, bridge, `127.0.0.1:${echoPort}`, payload);
+  assert.deepEqual(tunnel.head, payload);
+  const tunnelClosed = once(tunnel.socket, 'close');
+  bridge.setGrantedHosts(['127.0.0.1/32']);
+  const echoed = waitForBytes(tunnel.socket, bytes => bytes.length >= payload.length);
+  tunnel.socket.write(payload);
+  assert.deepEqual(await echoed, payload);
+  bridge.setGrantedHosts(['127.0.1.0/24']);
+  await Promise.all([echoClosed, tunnelClosed]);
+  assert.equal(lookup.mock.callCount(), 1);
+});

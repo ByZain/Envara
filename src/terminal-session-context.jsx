@@ -1,5 +1,5 @@
 import React from 'react';
-import { SlidersHorizontal, FolderOpen, Browsers, DownloadSimple } from '@phosphor-icons/react';
+import { SlidersHorizontal, FolderOpen, Browsers, DownloadSimple, ArrowsSplit } from '@phosphor-icons/react';
 import { TerminalToolbarHint } from './TerminalToolbarHint.jsx';
 import { TerminalDeviceIdentifierDetails } from './terminal-device-identifiers.mjs';
 import { terminalTimezonePresentation } from './network-flow-state.mjs';
@@ -10,7 +10,7 @@ const timezoneSources = { proxy: '代理出口检测', 'proxy-egress': '代理�
 
 export function TerminalSessionContext({ t, shown, contextOpen, selectedSession, selectedProfile, selectedMetadata,
   activeProfileId, hasLiveSession, networkDescription, pending, manageCurrentAccount,
-  onConfigureLinkBrowser, onExport, exportDisabled, onToggle, onDismiss }) {
+  onConfigureLinkBrowser, onConfigureDirectHosts, onExport, exportDisabled, onToggle, onDismiss }) {
   const sessionDirectory = selectedSession?.cwd || selectedMetadata?.cwd || null;
   const { timezone, source: timezoneSource } = terminalTimezonePresentation({ profile: selectedProfile, metadata: selectedMetadata, session: selectedSession, hasLiveSession });
   const timezoneLabel = timezone ? `${timezone} · ${t(timezoneSources[timezoneSource] || '来源未确认')}` : t('时区待确认');
@@ -39,6 +39,7 @@ export function TerminalSessionContext({ t, shown, contextOpen, selectedSession,
       <div className="terminal-context-actions">
         {selectedSession?.kind === CLAUDE_SESSION && <button type="button" className="terminal-text-button" disabled={!selectedSession.claudeAccountId || !!pending} onClick={manageCurrentAccount}>{t('管理登录档案')}</button>}
         {onConfigureLinkBrowser && <button className="terminal-text-button" disabled={!selectedProfile || !!pending} onClick={() => { onDismiss(); onConfigureLinkBrowser(activeProfileId); }}><Browsers size={14} />{t('链接浏览器')}</button>}
+        {onConfigureDirectHosts && <button className="terminal-text-button" disabled={!selectedProfile || !!pending} onClick={() => { onDismiss(); onConfigureDirectHosts(activeProfileId); }}><ArrowsSplit size={14} />{t('直连规则')}{selectedMetadata?.directHosts?.length ? ` · ${selectedMetadata.directHosts.length}` : ''}</button>}
         {onExport && <button className="terminal-text-button" disabled={!selectedProfile || exportDisabled || !!pending} onClick={() => { onDismiss(); onExport(activeProfileId); }}><DownloadSimple size={14} />{t('导出终端')}</button>}
       </div>
     </div>
