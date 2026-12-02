@@ -873,3 +873,20 @@ code, pre, kbd, .mono-value { font-family: var(--font-mono); }
 .workspace-tool-disclosure > summary { cursor: pointer; color: var(--text-secondary); font-size: 13px; font-weight: 500; overflow-wrap: anywhere; }
 .workspace-tool-disclosure > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; border-radius: 4px; }
 .workspace-tool-disclosure[open] > summary { margin-bottom: 16px; }
+
+/* Terminal direct-connection rules */
+.direct-hosts-modal { width: 540px; }
+.direct-hosts { display: flex; flex-direction: column; gap: var(--space-4); }
+.direct-hosts-notice { display: flex; align-items: flex-start; gap: var(--space-3); padding: var(--space-3) var(--space-4); border: 1px solid var(--warning-border); border-radius: var(--radius-control); background: var(--warning-bg); color: var(--warning); }
+.direct-hosts-notice svg { flex-shrink: 0; margin-top: 2px; }
+.direct-hosts-notice p { margin: 0; color: var(--text-secondary); font-size: var(--font-size-xs); line-height: 1.7; }
+.direct-hosts-entry { display: flex; gap: var(--space-2); align-items: stretch; }
+.direct-hosts-entry input { flex: 1 1 auto; min-width: 0; font-family: var(--font-mono); }
+.direct-hosts-entry .button { flex-shrink: 0; }
+.direct-hosts-list { list-style: none; margin: 0; padding: 0; border: 1px solid var(--border); border-radius: var(--radius-control); overflow: hidden; }
+.direct-hosts-list li { display: flex; align-items: center; gap: var(--space-3); min-height: 40px; padding: 2px var(--space-2) 2px var(--space-4); }
+.direct-hosts-list li + li { border-top: 1px solid var(--border); }
+.direct-hosts-list code { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; font-family: var(--font-mono); font-size: var(--font-size-sm); color: var(--text); }
+.direct-hosts-kind { flex-shrink: 0; font-size: var(--font-size-xs); color: var(--text-muted); }
+.direct-hosts-empty { margin: 0; padding: var(--space-4); border: 1px dashed var(--border); border-radius: var(--radius-control); color: var(--text-muted); font-size: var(--font-size-xs); text-align: center; }
+@media (max-width: 600px) { .direct-hosts-modal { width: auto; } }

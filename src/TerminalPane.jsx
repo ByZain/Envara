@@ -32,7 +32,7 @@ const savedTerminalErrors = {
   CLAUDE_ACCOUNT_NOT_FOUND: '此 Claude 登录档案已不存在，请重新选择。',
 };
 
-export function TerminalDock({ profiles = [], visible = true, onHide, openRequest = null, onError, onProfilesChange, onSelectProfile, standalone = false, workspace = false, selectedProfileId = null, refreshKey = 0, expanded = false, onToggleExpanded, onHeightChange, onResizeStart, minHeight = 320, maxHeight, screenReaderMode = false, onExport, onConfigureLinkBrowser, exportDisabled = false }) {
+export function TerminalDock({ profiles = [], visible = true, onHide, openRequest = null, onError, onProfilesChange, onSelectProfile, standalone = false, workspace = false, selectedProfileId = null, refreshKey = 0, expanded = false, onToggleExpanded, onHeightChange, onResizeStart, minHeight = 320, maxHeight, screenReaderMode = false, onExport, onConfigureLinkBrowser, onConfigureDirectHosts, exportDisabled = false }) {
   const { t } = useI18n();
   const desktopAvailable = api.isDesktop && typeof api.onTerminalEvent === 'function';
   const storeRef = useRef(new TerminalStreamStore());
@@ -645,7 +645,7 @@ export function TerminalDock({ profiles = [], visible = true, onHide, openReques
         <TerminalSessionContext t={t} shown={shown} contextOpen={contextOpen} selectedSession={selectedSession}
           selectedProfile={selectedProfile} selectedMetadata={selectedMetadata} activeProfileId={activeProfileId}
           hasLiveSession={hasLiveSession} networkDescription={networkDescription} pending={pending}
-          manageCurrentAccount={manageCurrentAccount} onConfigureLinkBrowser={onConfigureLinkBrowser} onExport={onExport} exportDisabled={exportDisabled}
+          manageCurrentAccount={manageCurrentAccount} onConfigureLinkBrowser={onConfigureLinkBrowser} onConfigureDirectHosts={onConfigureDirectHosts} onExport={onExport} exportDisabled={exportDisabled}
           onDismiss={() => setContextOpen(false)}
           onToggle={event => { event.preventDefault(); setContextOpen(value => !value); setSavedEntriesOpen(value => ({ ...value, [activeProfileId]: false })); setSavedEntryEditor(null); setNewSession(null); }} />
         {!standalone && <>

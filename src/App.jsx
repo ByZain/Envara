@@ -12,6 +12,7 @@ import { CacheMaintenance } from "./CacheMaintenance.jsx";
 import { RuntimeVerification } from "./RuntimeVerification.jsx";
 import { SshWorkspace } from "./TerminalSshConnections.jsx";
 import { TerminalWindowApp } from "./TerminalWindowApp.jsx";
+import { TerminalDirectHostsForm } from "./TerminalDirectHosts.jsx";
 import { networkApplicationChoices, chooseApplicationProfile, isApplicationAlreadyAttached, createdProfileFromSnapshot } from "./network-flow-state.mjs";
 import { preferredEngine } from "../shared/engine-choice.mjs";
 import { safeNotionTrial, notionTrialLocksConfiguration, applyNotionTrialOperationResult } from "./notion-trial-state.mjs";
@@ -657,6 +658,14 @@ function WorkspaceApp() {
     setTerminalRefresh(value => value + 1);
     closeModal();
   };
+  const saveTerminalDirectHosts = async (profile, hosts) => {
+    const result = await perform("setTerminalDirectHosts", { id: profile.id, hosts }, t("直连规则已保存"));
+    if (!result.ok) return;
+    const updates = result.result?.profiles ?? [];
+    setTerminalProfiles(current => [...current.filter(item => !updates.some(update => update.profileId === item.profileId)), ...updates.map(update => ({ ...(current.find(item => item.profileId === update.profileId) ?? {}), ...update }))]);
+    setTerminalRefresh(value => value + 1);
+    closeModal();
+  };
   const terminalContextProfiles = profiles.map(profile => {
     const proxy = proxies.find(item => item.id === profile.proxyId);
     const measured = profile.network?.ok ? profile.network : proxy?.network?.ok ? proxy.network : null;
@@ -912,6 +921,8 @@ function WorkspaceApp() {
       if (api.isDesktop && profile && !terminalActive(profile.id)) { setSelectedId(profile.id); setModal({ type: "exportData", scope: "terminal", profile }); }
     }} onConfigureLinkBrowser={profileId => {
       if (profiles.some(profile => profile.id === profileId)) { setSelectedId(profileId); setModal({ type: "terminalLinkBrowser" }); }
+    }} onConfigureDirectHosts={profileId => {
+      if (profiles.some(profile => profile.id === profileId)) { setSelectedId(profileId); setModal({ type: "terminalDirectHosts" }); }
     }} exportDisabled={!api.isDesktop || !selected || terminalActive(selected.id)} onHide={() => {
       setTerminalVisible(false);
       setTerminalExpanded(false);
@@ -930,7 +941,9 @@ function WorkspaceApp() {
       if (response.ok && !response.result?.canceled) { setModal(null); setToast({ type: "success", message: t("数据已导出") }); }
     }} />}{modal?.type === "importPassword" && <ImportPasswordForm session={modal.session} saving={pending[`importProfiles:${modal.session.importId}`]} onClose={closeModal} onSubmit={password => importProfiles({ importId: modal.session.importId, password })} />}{modal?.type === "migration" && migration && <MigrationForm migration={migration} onMigrate={migrate} onClose={closeModal} saving={pending["migrateLegacy:"]} />}{modal?.type === "moveGroup" && <GroupForm groups={groups} count={checkedIds.length} onSave={group => runBulk("group", group)} onClose={closeModal} saving={bulkRunning} />}{modal?.type === "terminalLinkBrowser" && selected && <Modal title={t("选择此环境的浏览器")} onClose={closeModal} className="attach-application-modal"><div className="modal-body">
       <LinkBrowserChoices candidates={terminalLinkBrowsers} chosen={linkBrowserChoice(terminalLinkBrowsers, selectedWorkspace?.browserProfileId)} disabled={!!pending[`setTerminalLinkBrowser:${selected?.id}`]} onChoose={value => void saveTerminalLinkBrowser(selected, value)} />
-    </div></Modal>}{modal?.type === "linkBrowser" && <Modal title={t("链接使用的浏览器")} onClose={closeModal} className="attach-application-modal"><div className="modal-body">
+    </div></Modal>}{modal?.type === "terminalDirectHosts" && selected && <Modal title={t("直连规则")} subtitle={selected.name} onClose={closeModal} className="direct-hosts-modal">
+      <TerminalDirectHostsForm hosts={selectedWorkspace?.directHosts ?? []} saving={!!pending[`setTerminalDirectHosts:${selected.id}`]} onClose={closeModal} onSave={hosts => void saveTerminalDirectHosts(selected, hosts)} />
+    </Modal>}{modal?.type === "linkBrowser" && <Modal title={t("链接使用的浏览器")} onClose={closeModal} className="attach-application-modal"><div className="modal-body">
       {(() => {
         const candidates = linkBrowsersFor(profiles.find(row => row.id === modal.application.profileId));
         return <LinkBrowserChoices candidates={candidates} chosen={linkBrowserChoice(candidates, modal.application.browserProfileId)} disabled={!!pending[`setApplicationLinkBrowser:${modal.application.id}`]}

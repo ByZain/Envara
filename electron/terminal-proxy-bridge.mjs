@@ -168,6 +168,7 @@ async function startProxyBridge(upstreamProxy, options, allowHostGrants) {
   const incomingSockets = new Set();
   const directStreams = new Map();
   let grantedHosts = new Set();
+  let grantedRanges = null;
   let activeRequests = 0;
   let closing = false;
   let closePromise;
@@ -191,14 +192,36 @@ async function startProxyBridge(upstreamProxy, options, allowHostGrants) {
   function grantFor(authentication, destination) {
     if (authentication !== 'session' || !destination.rawHost) return null;
     const key = endpointHostKey(destination.rawHost);
-    return grantedHosts.has(key) ? key : null;
+    return granted(key) ? key : null;
+  }
+
+  // Ranges only match destinations given as IP literals; a DNS name is never
+  // resolved here to decide whether it may bypass the proxy.
+  function granted(key) {
+    if (grantedHosts.has(key)) return true;
+    if (!grantedRanges) return false;
+    const family = key.startsWith('ipv4:') ? 'ipv4' : key.startsWith('ipv6:') ? 'ipv6' : null;
+    if (!family) return false;
+    try { return grantedRanges.check(key.slice(5), family); } catch { return false; }
   }
 
   function setGrantedHosts(hosts) {
     if (closing) return;
-    grantedHosts = new Set(hosts.map(endpointHostKey));
+    const ranges = hosts.filter(host => host.includes('/'));
+    grantedHosts = new Set(hosts.filter(host => !host.includes('/')).map(endpointHostKey));
+    grantedRanges = null;
+    if (ranges.length) {
+      grantedRanges = new net.BlockList();
+      for (const range of ranges) {
+        const slash = range.lastIndexOf('/');
+        const address = range.slice(0, slash), prefix = Number(range.slice(slash + 1));
+        const family = net.isIP(address) === 6 ? 'ipv6' : net.isIP(address) === 4 ? 'ipv4' : null;
+        if (!family || !Number.isInteger(prefix)) continue;
+        try { grantedRanges.addSubnet(address, prefix, family); } catch { /* An invalid range grants nothing. */ }
+      }
+    }
     for (const [key, streams] of directStreams) {
-      if (grantedHosts.has(key)) continue;
+      if (granted(key)) continue;
       directStreams.delete(key);
       for (const revoke of streams) revoke();
     }

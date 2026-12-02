@@ -7,7 +7,7 @@ const publicFailureCodes = new Set(['IMPORT_TARGET_NOT_EMPTY', 'IMPORT_TARGET_UN
 const dataMutations = new Set(['clearBrowserSiteCookies', 'saveWorkCombination', 'deleteWorkCombination', 'openWorkCombination',
   'createProfile', 'updateProfile', 'cloneProfile', 'deleteProfile', 'clearProfile', 'startProfile',
   'saveProxy', 'deleteProxy', 'saveGroup', 'deleteGroup', 'clearGroupProxy', 'bulkProfiles', 'migrateLegacy', 'saveSettings', 'installEngine',
-  'chooseWorkspaceDirectory', 'setTerminalLinkBrowser', 'openTerminal', 'duplicateTerminal', 'writeTerminal', 'createClaudeAccount',
+  'chooseWorkspaceDirectory', 'setTerminalLinkBrowser', 'setTerminalDirectHosts', 'openTerminal', 'duplicateTerminal', 'writeTerminal', 'createClaudeAccount',
   'reopenSavedTerminal', 'renameSavedTerminal', 'removeSavedTerminal', 'setSavedTerminalPinned', 'moveSavedTerminal', 'stageTerminalAttachments', 'commitTerminalAttachments',
   'renameClaudeAccount', 'deleteClaudeAccount', 'saveApplication', 'startApplication', 'runNotionTrial', 'deleteApplication', 'clearApplicationData',
   'deleteSignInData', 'setApplicationLinkBrowser', 'setupApplicationRouting', 'reclaimApplicationStorage',
