@@ -364,6 +364,105 @@ test('crash recovery restores the exact same private listener and emits only saf
   assert.equal(current.recoveryWire, null); assert.equal(current.wire, null);
 });
 
+test('a recoverable failure is marked recovering until the same listener runs again', async t => {
+  const events = []; let now = 0, operation;
+  const { manager, calls } = await fixture(t, {
+    nowMs: () => now,
+    onChange: event => { if (event) events.push(event); },
+    recheckRecoveredProxy: (_id, recovery, signal) => (operation = manager.ensure(node(), { recovery, signal })),
+  });
+  await manager.ensure(node());
+  calls[0].child.exitCode = 1; calls[0].child.emit('exit', 1);
+  assert.deepEqual(events.find(event => event.status === 'failed'),
+    { id: node().id, status: 'failed', error: 'PROXY_CORE_EXITED', recovering: true });
+  manager.pollRecovery(false);
+  now = 2000; manager.pollRecovery(true);
+  now = 4000; manager.pollRecovery(true);
+  await operation; await delay(5);
+  assert.ok(events.some(event => event.id === node().id && event.status === 'running'));
+  assert.equal(events.some(event => event.error === 'PROXY_CORE_RECOVERY_ABANDONED'), false);
+});
+
+test('forgetting, cancelling or closing a recovery does not abandon its route', async t => {
+  for (const action of ['forget', 'cancelled', 'close']) await t.test(action, async t => {
+    const events = [], rechecks = []; let now = 0;
+    const { manager, calls } = await fixture(t, {
+      nowMs: () => now,
+      onChange: event => { if (event) events.push(event); },
+      recheckRecoveredProxy: async id => { rechecks.push(id); throw Object.assign(new Error('fixture recovery cancelled'), { code: 'PROXY_CORE_CANCELLED' }); },
+    });
+    await manager.ensure(node());
+    calls[0].child.exitCode = 1; calls[0].child.emit('exit', 1);
+    events.length = 0;
+    if (action === 'forget') {
+      manager._forgetRecovery(node().id);
+      manager._forgetRecovery(node().id);
+    } else if (action === 'cancelled') {
+      manager.pollRecovery(false);
+      now = 2000; manager.pollRecovery(true);
+      now = 4000; manager.pollRecovery(true);
+      await delay(5);
+    } else await manager.close();
+    if (action === 'cancelled') { assert.deepEqual(rechecks, [node().id]); assert.equal(manager.recoveries.has(node().id), false); }
+    assert.deepEqual(events.filter(event => event.error === 'PROXY_CORE_RECOVERY_ABANDONED'), []);
+  });
+});
+
+test('release while recovering abandons the failed route exactly once', async t => {
+  const events = [];
+  const { manager, calls } = await fixture(t, {
+    onChange: event => { if (event) events.push(event); },
+    recheckRecoveredProxy: async () => ({ ok: false }),
+  });
+  await manager.ensure(node());
+  calls[0].child.exitCode = 1; calls[0].child.emit('exit', 1);
+  events.length = 0;
+  await manager.release(node().id);
+  const abandoned = events.filter(event => event.error === 'PROXY_CORE_RECOVERY_ABANDONED');
+  assert.deepEqual(abandoned, [{ id: node().id, status: 'failed', error: 'PROXY_CORE_RECOVERY_ABANDONED' }]);
+  assert.equal(abandoned[0].recovering, undefined);
+  await manager.release(node().id);
+  assert.equal(events.filter(event => event.error === 'PROXY_CORE_RECOVERY_ABANDONED').length, 1);
+});
+
+test('a settings digest change while recovering abandons the old route once', async t => {
+  const events = [];
+  const { manager, calls } = await fixture(t, {
+    onChange: event => { if (event) events.push(event); },
+    recheckRecoveredProxy: async () => ({ ok: false }),
+  });
+  await manager.ensure(node());
+  calls[0].child.exitCode = 1; calls[0].child.emit('exit', 1);
+  events.length = 0;
+  await manager.ensure(node({ port: 8443 }));
+  assert.deepEqual(events.filter(event => event.error === 'PROXY_CORE_RECOVERY_ABANDONED'),
+    [{ id: node().id, status: 'failed', error: 'PROXY_CORE_RECOVERY_ABANDONED' }]);
+});
+
+test('an automatic recovery that cannot retry leaves the failed route alone', async t => {
+  const events = []; let now = 0, operation;
+  const proxy = node({ host: '127.0.0.1' });
+  const { manager, calls } = await fixture(t, {
+    nowMs: () => now,
+    onChange: event => { if (event) events.push(event); },
+    recheckRecoveredProxy(id) {
+      const route = manager.routes.get(id);
+      if (route) route.recoveryWire = null;
+      operation = Promise.reject(Object.assign(new Error('fixture recovery refused'), { code: 'PROXY_CORE_RECOVERY_FAILED' }));
+      return operation;
+    },
+  });
+  await manager.ensure(proxy);
+  calls[0].child.exitCode = 1; calls[0].child.emit('exit', 1);
+  events.length = 0;
+  now = 2000; manager.pollRecovery(true);
+  now = 4000; manager.pollRecovery(true);
+  await assert.rejects(operation, code('PROXY_CORE_RECOVERY_FAILED'));
+  await delay(5);
+  assert.deepEqual(events.filter(event => event.error === 'PROXY_CORE_RECOVERY_ABANDONED'), []);
+  assert.equal(manager.routes.get(proxy.id).status, 'failed');
+});
+
 test('an occupied old listener rejects recovery without switching ports and keeps that target until explicit release', async t => {
   const occupied = net.createServer();
   await new Promise(resolve => occupied.listen(0, '127.0.0.1', resolve));
@@ -428,6 +527,38 @@ test('automatic route attempts are serialized and back off at most 60 seconds wh
   }
   assert.equal(calls.length, 3, 'a busy listener never spawns a core on another port');
   assert.equal(manager.routes.get(a.id).recoveryWire.port, firstPort);
+});
+
+test('a network transition makes a backed-off recovery due immediately', async t => {
+  const attempts = []; let now = 0, operation, recoveryPort;
+  const proxy = node({ host: '127.0.0.1' });
+  const { manager, calls } = await fixture(t, {
+    nowMs: () => now,
+    verifyRecoveryPort: async port => {
+      if (port === recoveryPort) throw new Error('fixture port busy');
+    },
+    recheckRecoveredProxy(id, recovery, signal) {
+      attempts.push(now);
+      operation = manager.ensure(proxy, { recovery, signal });
+      return operation;
+    },
+  });
+  recoveryPort = (await manager.ensure(proxy)).port;
+  calls[0].child.emit('exit', 1);
+  manager.pollRecovery(false);
+  const poll = value => { now = value; manager.pollRecovery(true); };
+  for (const value of [2000, 4000, 8000, 16000, 32000, 64000]) {
+    poll(value);
+    if (value === 2000) continue;
+    await assert.rejects(operation, code('PROXY_CORE_RECOVERY_FAILED'));
+  }
+  assert.equal(manager.recoverySnapshot(proxy).attempts, 5);
+  await manager.recoverNetwork({ networkTransition: 1 });
+  assert.equal(manager.recoverySnapshot(proxy).attempts, 0);
+  assert.equal(manager.recoveries.get(proxy.id).retryAt, now);
+  manager.pollRecovery(true);
+  await assert.rejects(operation, code('PROXY_CORE_RECOVERY_FAILED'));
+  assert.deepEqual(attempts, [4000, 8000, 16000, 32000, 64000, 64000]);
 });
 
 test('release or quit while an automatic restart is in progress cancels startup on the old wire', async t => {

@@ -211,6 +211,7 @@ export class TerminalService {
     // Failure generations catch a core exit while resolveContext is awaiting
     // its probe, before the starting session knows its managed proxy id.
     this.managedProxyFailures = new Map();
+    this.suspendedManagedProxies = new Set();
     this.closed = false;
     this.ready = this.initialize().catch(error => { throw storageFailure(error); });
   }
@@ -773,10 +774,17 @@ export class TerminalService {
       && !session.finishing && !session.sshRevocation && session.sshPrivateKeyProtection)
       .map(session => session.sshBinding?.restoreProxy?.(proxyId)));
   }
+  suspendManagedProxy(proxyId) {
+    if (typeof proxyId === 'string' && proxyId) this.suspendedManagedProxies.add(proxyId);
+  }
+  resumeManagedProxy(proxyId) {
+    if (typeof proxyId === 'string' && proxyId) this.suspendedManagedProxies.delete(proxyId);
+  }
   /** Called by the owned proxy core's failed event; never repairs/restarts it.
    * Ordinary terminals and sessions using other nodes keep their lifecycle. */
   async invalidateManagedProxy(proxyId) {
     if (typeof proxyId !== 'string' || !proxyId) return [];
+    this.suspendedManagedProxies.delete(proxyId);
     this.managedProxyFailures.set(proxyId, (this.managedProxyFailures.get(proxyId) ?? 0) + 1);
     const affected = [...this.sessions.values()].filter(session => session.kind === 'claude-code' && !session.finished
       && ['starting', 'running'].includes(session.status) && this.managedProxyId(session) === proxyId);
@@ -878,7 +886,8 @@ export class TerminalService {
     const proxyId = this.managedProxyId(session);
     const coreIdentity = session.launchContext?.managedRoute?.routeIdentity;
     if (session.status !== 'running' || session.finished || session.finishing || session.cleanupError || session.networkFailure || session.sshRevocation || !session.launchContext ||
-        proxyId && (session.managedProxyGeneration !== (this.managedProxyFailures.get(proxyId) ?? 0)
+        proxyId && (this.suspendedManagedProxies.has(proxyId)
+          || session.managedProxyGeneration !== (this.managedProxyFailures.get(proxyId) ?? 0)
           || coreIdentity && this.runningSshRoute && this.runningSshRoute(proxyId)?.managedRoute?.routeIdentity !== coreIdentity) ||
         [...this.sessions.values()].some(other => other.profileId === session.profileId && !other.finished && (other.status === 'closing' || other.cleanupError || other.finishing))) throw codeError('只能复制仍在运行的终端。', 'TERMINAL_NOT_RUNNING');
   }

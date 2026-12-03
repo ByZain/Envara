@@ -293,10 +293,21 @@ export class ProxyCoreManager {
     if (this.closed || route.controller.signal.aborted) throw cancelled();
     if (route.compatibilityFailed) throw fail('PROXY_CORE_START_FAILED', '代理兼容入口不可用，未切换线路。');
   }
-  _forgetRecovery(key) {
+  _forgetRecovery(key, { terminate = false } = {}) {
     const recovery = this.recoveries.get(key);
+    if (!recovery) return;
     this.recoveries.delete(key);
-    recovery?.controller.abort();
+    recovery.controller.abort();
+    if (terminate) this._abandonRecovery(key);
+  }
+  _abandonRecovery(key) {
+    if (this.closed || this.routes.get(key)?.status === 'running') return;
+    this._changed({ id: key, status: 'failed', error: 'PROXY_CORE_RECOVERY_ABANDONED' });
+  }
+  _reportFailure(route, error) {
+    this._trackRecovery(route);
+    this._changed({ id: route.key, status: 'failed', error,
+      ...(this.recoveryPending(route.key) ? { recovering: true } : {}) });
   }
   _trackRecovery(route) {
     if (!this.recheckRecoveredProxy || this.closed || this.recoveryPaused || !route.recoverable || !route.recoveryWire) return;
@@ -319,10 +330,20 @@ export class ProxyCoreManager {
     if (paused && this.automaticRecovery) this._forgetRecovery(this.automaticRecovery.key);
     if (!paused) for (const route of this.routes.values()) if (route.status === 'failed') this._trackRecovery(route);
   }
+  _expediteRecoveries() {
+    if (this.closed || this.recoveryPaused) return;
+    const now = this.nowMs();
+    for (const [key, recovery] of this.recoveries) {
+      if (recovery.retryAt == null) continue;
+      if (this.routes.get(key)?.status === 'running') continue;
+      recovery.retryAt = now; recovery.attempts = 0;
+    }
+  }
   pollRecovery(online, changed = false) {
     if (!this.recheckRecoveredProxy || this.closed || this.recoveryPaused) return;
     if (changed || !online) this.onlinePolls = 0;
     if (!online) return;
+    if (changed) this._expediteRecoveries();
     this.onlinePolls = Math.min(recoveryPollsRequired, this.onlinePolls + 1);
     if (this.automaticRecovery || this.onlinePolls < recoveryPollsRequired) return;
     const now = this.nowMs();
@@ -340,10 +361,12 @@ export class ProxyCoreManager {
     catch (error) { failure = error; }
     this.automaticRecovery = null;
     if (this.recoveries.get(key) !== recovery) return;
-    if (['PROXY_NOT_FOUND', 'PROXY_CORE_CANCELLED'].includes(failure?.code)) this._forgetRecovery(key);
+    if (failure?.code === 'PROXY_NOT_FOUND') this._forgetRecovery(key, { terminate: true });
+    else if (failure?.code === 'PROXY_CORE_CANCELLED') this._forgetRecovery(key);
     else {
       const route = this.routes.get(key);
-      if (route?.status === 'running') this.networkRecoveryFailures.delete(key);
+      const running = route?.status === 'running';
+      if (running) this.networkRecoveryFailures.delete(key);
       const retry = route?.status === 'failed' && route.recoveryWire ||
         route?.status === 'running' && route === recovery.restarted && failure?.code === 'NETWORK_CHANGED';
       recovery.retryAt = retry ? this.nowMs() + recoveryDelay(recovery.attempts) : null;
@@ -358,8 +381,7 @@ export class ProxyCoreManager {
     if (route.status !== 'running') return;
     route.recoveryWire = route.wire ? { ...route.wire } : null;
     route.wire = null; route.status = 'failed';
-    this._trackRecovery(route);
-    this._changed({ id: route.key, status: 'failed', error: 'PROXY_CORE_EXITED' });
+    this._reportFailure(route, 'PROXY_CORE_EXITED');
     route.cleanupPromise = (async () => { try { await this._stopChild(route); } finally { await this._discard(route); } })();
     route.cleanupPromise.catch(() => {});
   }
@@ -381,7 +403,7 @@ export class ProxyCoreManager {
       // specific core it just restarted after an interrupted measurement.
       if (recovery && (this.recoveries.get(key) !== recovery || expected?.digest !== digest ||
           !(expected.status === 'failed' && expected.recoveryWire || expected.status === 'running' && expected === recovery.restarted))) throw cancelled();
-      if (expected && expected.digest !== digest) this._forgetRecovery(key);
+      if (expected && expected.digest !== digest) this._forgetRecovery(key, { terminate: true });
       const hostIp = net.isIP(settings.host);
       const usesCompatibilityBridge = settings.protocol === 'http' || settings.protocol === 'https';
       let interfaceName = null;
@@ -431,8 +453,7 @@ export class ProxyCoreManager {
         catch (error) {
           if (recoveryWire && ownsGeneration()) {
             existing.recoveryWire = recoveryWire; existing.status = 'failed';
-            this._trackRecovery(existing);
-            this._changed({ id: key, status: 'failed', error: 'PROXY_CORE_RECOVERY_FAILED' });
+            this._reportFailure(existing, 'PROXY_CORE_RECOVERY_FAILED');
           }
           throw error;
         }
@@ -506,8 +527,7 @@ export class ProxyCoreManager {
               if (route.status === 'running') {
                 route.recoveryWire = { ...route.wire };
                 route.wire = null;
-                route.status = 'failed'; this._trackRecovery(route);
-                this._changed({ id: key, status: 'failed', error: 'PROXY_CORE_EXITED' });
+                route.status = 'failed'; this._reportFailure(route, 'PROXY_CORE_EXITED');
                 route.cleanupPromise = this._discard(route);
                 route.cleanupPromise.catch(() => {});
               }
@@ -545,8 +565,7 @@ export class ProxyCoreManager {
           await this._stopChild(route); await this._discard(route);
           if (!ownsGeneration()) throw cancelled();
           route.recoveryWire = { ...recoveryWire }; route.status = 'failed';
-          this._trackRecovery(route);
-          this._changed({ id: key, status: 'failed', error: 'PROXY_CORE_RECOVERY_FAILED' });
+          this._reportFailure(route, 'PROXY_CORE_RECOVERY_FAILED');
           if (interrupted) throw cancelled();
           throw fail('PROXY_CORE_RECOVERY_FAILED', '原代理入口暂时无法恢复，请关闭相关浏览器和终端会话后重试。');
         }
@@ -559,7 +578,9 @@ export class ProxyCoreManager {
   }
   /** Refresh only routes already owned by this process; no configuration writes. */
   async recoverNetwork({ retry = false, signal, networkTransition = 0 } = {}) {
+    const advanced = networkTransition > this.networkTransition;
     this.networkTransition = Math.max(this.networkTransition, networkTransition);
+    if (advanced) this._expediteRecoveries();
     // A superseding observation needs to see interrupted restarts after their
     // cleanup, when their old listener reservation is available for recovery.
     const previous = this.networkRecovery;
@@ -645,7 +666,7 @@ export class ProxyCoreManager {
   async release(proxyOrId) {
     const key = typeof proxyOrId === 'string' ? proxyOrId : this._key(proxyOrId, normalizeManagedProxySettings(proxyOrId));
     this.networkRecoveryFailures.delete(key);
-    this._forgetRecovery(key);
+    this._forgetRecovery(key, { terminate: true });
     this.generations.set(key, (this.generations.get(key) ?? 0) + 1);
     this.routes.get(key)?.controller.abort();
     return this._queue(key, async () => { const route = this.routes.get(key); if (route) await this._stop(route); });

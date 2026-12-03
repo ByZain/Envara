@@ -796,12 +796,20 @@ async function initializeDesktopServices({ checkOpen }) {
       onChange: event => {
         if (event?.id && event.status === 'failed') {
           service?.invalidateManagedProxy?.(event.id);
-          // Revoke matching dedicated Claude sessions immediately; the core's
-          // event delivery must not wait for slow child-process cleanup.
-          void terminal?.invalidateManagedProxy?.(event.id)?.catch(() => {});
+          if (event.recovering === true) {
+            // The owned listener is still reserved and will fail closed while
+            // the core recovers. Keep sessions alive but block duplication.
+            terminal?.suspendManagedProxy?.(event.id);
+            void terminal?.revokeManagedSshRoutes?.(event.id)?.catch(() => {});
+          } else {
+            // Revoke matching dedicated Claude sessions immediately; the core's
+            // event delivery must not wait for slow child-process cleanup.
+            void terminal?.invalidateManagedProxy?.(event.id)?.catch(() => {});
+          }
         } else if (event?.id && event.status === 'stopped') {
           void terminal?.revokeManagedSshRoutes(event.id)?.catch(() => {});
         } else if (event?.id && event.status === 'running') {
+          terminal?.resumeManagedProxy?.(event.id);
           void terminal?.restoreManagedSshRoutes(event.id)?.catch(() => {});
         }
         return publish();
