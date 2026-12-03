@@ -5,11 +5,9 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, realpath, writeFile } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { BrowserWindow } from 'electron';
-import { languages } from '../shared/interface-languages.mjs';
 import { translate } from '../src/i18n.mjs';
 
 const chineseNavigation = ['环境', '网络出口', '浏览器', '终端', 'SSH 连接', '附加软件', '运行监控'];
-const englishNavigation = ['Environments', 'Networks', 'Browsers', 'Terminals', 'SSH connections', 'Attached applications', 'Monitor'];
 const pageNames = ['environments', 'networks', 'browsers', 'terminals', 'ssh-connections', 'applications', 'monitor'];
 
 export async function runWorkspaceSmoke({ app, window, service, terminal, applications, shutdown }) {
@@ -30,8 +28,8 @@ export async function runWorkspaceSmoke({ app, window, service, terminal, applic
   };
   const navigation = () => evaluate("Array.from(document.querySelectorAll('.navigation .nav-item')).map(button => button.querySelector('span')?.textContent?.trim())");
   const ready = async (target = window) => waitFor(() => evaluate("Boolean(window.envara?.isDesktop && document.querySelector('.app-shell, .terminal-window-shell'))", target), 'desktop renderer');
-  const navigate = async (index, language = 'zh-CN') => {
-    const expected = (language === 'en' ? englishNavigation : chineseNavigation)[index];
+  const navigate = async index => {
+    const expected = chineseNavigation[index];
     await evaluate(`document.querySelectorAll('.navigation .nav-item')[${index}].click()`);
     await waitFor(() => evaluate(index === 3
       ? `document.querySelector('.terminal-workspace .navigation .nav-item[aria-current="page"] .nav-label')?.textContent?.trim() === ${JSON.stringify(expected)} && Boolean(document.querySelector('.terminal-dock.is-workspace.is-open:not([hidden])'))`
@@ -56,18 +54,6 @@ export async function runWorkspaceSmoke({ app, window, service, terminal, applic
     if (expectedHeading != null) assert.equal(actualHeading, expectedHeading, `Heading after native screenshot ${name}`);
     result.screenshotEvidence.push({ path: filename, expectedHeading, actualHeading, nativePresentation: true, pixels: pixels.getSize() });
   };
-  const switchLanguage = async language => {
-    await evaluate("document.querySelector('.settings-navigation').click()");
-    await waitFor(() => evaluate("Boolean(document.querySelector('.language-select:not(:disabled)'))"), `interactive language selector before ${language}`);
-    await evaluate(`(() => { const select = document.querySelector('.language-select'); if (!select || select.disabled) throw new Error('Language selector is not interactive'); select.value = ${JSON.stringify(language)}; select.dispatchEvent(new Event('change', { bubbles: true })); })()`);
-    await waitFor(async () => (await call('snapshot')).settings?.language === language, `persisted ${language} language preference`);
-    await waitFor(async () => JSON.stringify(await navigation()) === JSON.stringify(chineseNavigation.map(label => translate(label, language))), `${language} translated navigation`);
-    assert.equal(await evaluate('document.documentElement.lang'), language);
-    // The store snapshot and optimistic translation can arrive before the save
-    // IPC promise completes. A user cannot submit the disabled selector during
-    // that interval; keep each test change subject to the same UI boundary.
-    await waitFor(() => evaluate(`(() => { const select = document.querySelector('.language-select'); return Boolean(select && !select.disabled && select.value === ${JSON.stringify(language)}); })()`), `completed ${language} language selection`);
-  };
   try {
     assert.equal(process.env.ENVARA_WORKSPACE_SMOKE, '1', 'Harness requires an explicit development flag');
     assert.equal(app.isPackaged, false, 'Harness cannot run in a release');
@@ -77,28 +63,10 @@ export async function runWorkspaceSmoke({ app, window, service, terminal, applic
     const initial = await call('snapshot');
     assert.equal(initial.profiles.length, 0); assert.equal(initial.proxies.length, 0); assert.equal(initial.applications.length, 0);
     assert.equal(initial.settings.language, undefined);
-    await waitFor(() => evaluate("document.querySelectorAll('.language-welcome-card input[name=interface-language]').length === 9"), 'first-launch nine-language dialog');
-    assert.deepEqual(await evaluate("Array.from(document.querySelectorAll('.language-welcome-card input')).map(input => input.value)"), [...languages]);
-    await evaluate("document.querySelector('.language-welcome-card input[value=en]').click()");
-    await waitFor(() => evaluate("document.querySelector('.language-welcome-card h1')?.textContent === 'Welcome to Envara'"), 'English preview before confirmation');
-    assert.equal((await call('snapshot')).settings.language, undefined);
-    await capture('first-launch.png', window, 'Welcome to Envara', '.language-welcome-card h1');
-    await evaluate("document.querySelector('.language-welcome-card input[value=fr]').click()");
-    await waitFor(() => evaluate("document.documentElement.lang === 'fr'"), 'French first-launch preview');
-    assert.equal((await call('snapshot')).settings.language, undefined);
-    await evaluate("document.querySelector('.language-start-button').click()");
-    await waitFor(() => evaluate("!document.querySelector('.language-welcome-layer')"), 'confirmed first-launch language');
-    assert.equal((await call('snapshot')).settings.language, 'fr');
-    result.checks.push('First native launch offers nine languages; English/French preview is not persisted until confirmation succeeds through real IPC');
+    assert.equal(await evaluate('document.documentElement.lang'), 'zh-CN');
+    await capture('first-launch.png', window, '环境');
+    result.checks.push('First native launch starts directly in Simplified Chinese without a language dialog');
 
-    for (const language of languages) {
-      await switchLanguage(language);
-      assert.equal(await evaluate("document.querySelectorAll('.language-select option').length"), 9);
-    }
-    result.checks.push('All nine interface languages switch through real Settings IPC, with matching navigation and document language');
-
-    await switchLanguage('en');
-    await capture('settings-en.png', window, 'Settings');
     const reloaded = new Promise((resolve, reject) => {
       const contents = window.webContents;
       const finished = () => { contents.removeListener('did-fail-load', failed); resolve(); };
@@ -110,11 +78,9 @@ export async function runWorkspaceSmoke({ app, window, service, terminal, applic
       contents.once('did-finish-load', finished); contents.on('did-fail-load', failed);
     });
     window.webContents.reload(); await reloaded; await ready();
-    await waitFor(async () => JSON.stringify(await navigation()) === JSON.stringify(englishNavigation), 'English after renderer reload');
-    assert.equal((await call('snapshot')).settings.language, 'en');
-    assert.equal(await evaluate("Boolean(document.querySelector('.language-welcome-layer'))"), false);
-    result.checks.push('Language selector saves English through production IPC and restores it after renderer reload');
-    await switchLanguage('zh-CN');
+    await waitFor(async () => JSON.stringify(await navigation()) === JSON.stringify(chineseNavigation), 'Chinese navigation after renderer reload');
+    assert.equal(await evaluate('document.documentElement.lang'), 'zh-CN');
+    result.checks.push('Renderer reload keeps Simplified Chinese without onboarding');
 
     // Address conversion uses deterministic provider data in this UI harness;
     // the transport has separate authenticated socket and public-service checks.
@@ -138,22 +104,15 @@ export async function runWorkspaceSmoke({ app, window, service, terminal, applic
     await fillField('街道、地址或地点', 'Synthetic public landmark'); await clickText('查询地址', '.proxy-modal button');
     await waitFor(() => evaluate("document.querySelectorAll('.address-search-results > button').length === 1"), 'replacement address candidates');
     await evaluate("document.querySelector('.address-search-results > button').click()");
-    for (const language of languages) {
-      await call('saveSettings', { settings: { language } });
-      await waitFor(() => evaluate(`document.documentElement.lang === ${JSON.stringify(language)}`), `address form ${language}`);
-      await waitFor(() => evaluate(`Array.from(document.querySelectorAll('.proxy-modal button')).some(button => button.textContent.trim() === ${JSON.stringify(translate('查询地址', language))})`), `translated address action ${language}`);
-      assert.equal(await evaluate("document.querySelector('.proxy-modal').scrollWidth <= document.querySelector('.proxy-modal').clientWidth + 1"), true, `address dialog horizontal overflow in ${language}`);
-      await capture(`address-${language}.png`, window, translate('创建网络环境', language), '.proxy-modal h2');
-    }
-    await call('saveSettings', { settings: { language: 'zh-CN' } });
-    await waitFor(() => evaluate("document.documentElement.lang === 'zh-CN'"), 'Chinese address confirmation');
+    assert.equal(await evaluate("document.querySelector('.proxy-modal').scrollWidth <= document.querySelector('.proxy-modal').clientWidth + 1"), true, 'address dialog horizontal overflow');
+    await capture('address-zh-CN.png', window, translate('创建网络环境'), '.proxy-modal h2');
     await evaluate("document.querySelector('.location-confirmation input').click()");
     await clickText('保存网络环境', '.proxy-modal button');
     await waitFor(() => evaluate("!document.querySelector('.proxy-modal')"), 'confirmed address saved');
     const addressNetwork = (await call('snapshot')).proxies.find(item => item.name === 'Synthetic address network');
     assert.equal(addressNetwork.location.latitude, 14.58); assert.equal(addressNetwork.location.longitude, 120.98);
     assert.equal(addressNetwork.location.timezone, 'Asia/Manila'); assert.equal(addressNetwork.location.source, 'manual');
-    result.checks.push('Text address search returns candidates through verified-route IPC; selection requires confirmation, saves manual coordinates, and fits all nine interface languages');
+    result.checks.push('Text address search returns candidates through verified-route IPC; selection requires confirmation, saves manual coordinates, and the dialog fits');
 
     const created = await call('createProfile', { profile: { name: '境舱 · 本机验收' } });
     assert.equal(created.profiles.length, 1);
@@ -256,15 +215,7 @@ export async function runWorkspaceSmoke({ app, window, service, terminal, applic
     await accountButton('管理档案'); await accountButton('删除档案');
     await waitFor(() => evaluate("document.querySelector('.terminal-account-editor strong')?.textContent === '删除「团队档案」？'"), 'named deletion confirmation');
     await capture('claude-account-delete-confirmation-zh.png', window, '终端');
-    for (const language of languages) {
-      await call('saveSettings', { settings: { language } });
-      await waitFor(() => evaluate(`document.documentElement.lang === ${JSON.stringify(language)}`), `Claude account confirmation ${language}`);
-      await waitFor(() => evaluate(`Array.from(document.querySelectorAll('.terminal-account-editor button')).some(button => button.textContent.trim() === ${JSON.stringify(translate('确认删除档案', language))})`), `translated Claude deletion action ${language}`);
-      assert.equal(await evaluate("document.querySelector('.terminal-account-editor').scrollWidth <= document.querySelector('.terminal-account-editor').clientWidth + 1"), true, `Claude account confirmation overflow in ${language}`);
-      await capture(`claude-account-${language}.png`, window, translate('终端', language));
-    }
-    await call('saveSettings', { settings: { language: 'zh-CN' } });
-    await waitFor(() => evaluate("document.documentElement.lang === 'zh-CN'"), 'Chinese account confirmation');
+    assert.equal(await evaluate("document.querySelector('.terminal-account-editor').scrollWidth <= document.querySelector('.terminal-account-editor').clientWidth + 1"), true, 'Claude account confirmation overflow');
     await accountButton('取消');
     assert.equal((await call('listClaudeAccounts', { id: accountProfile.id })).accounts.some(item => item.id === managedAccount.id), true);
     await accountButton('删除档案'); await accountButton('确认删除档案');
@@ -297,12 +248,8 @@ export async function runWorkspaceSmoke({ app, window, service, terminal, applic
     assert.equal(opened.ok, true); assert.equal(opened.profileId, profile.id); assert.equal(opened.sessionId, duplicate.sessionId);
     independentWindow = BrowserWindow.fromId(opened.windowId); assert.ok(independentWindow); await ready(independentWindow);
     await waitFor(() => evaluate("Boolean(document.querySelector('.terminal-dock.is-standalone'))", independentWindow), 'standalone terminal renderer');
-    for (const language of ['ja', 'pt-BR', 'zh-CN']) {
-      await switchLanguage(language);
-      await waitFor(() => evaluate(`document.documentElement.lang === ${JSON.stringify(language)}`, independentWindow), 'independent window language synchronization');
-      assert.equal(await evaluate("Boolean(document.querySelector('.language-welcome-layer'))", independentWindow), false);
-    }
-    result.checks.push('An existing independent terminal follows Japanese, Portuguese and Chinese settings without showing first-run onboarding');
+    assert.equal(await evaluate('document.documentElement.lang', independentWindow), 'zh-CN');
+    result.checks.push('An existing independent terminal opens directly in Simplified Chinese without first-run onboarding');
     await capture('terminal-independent-zh.png', independentWindow, profile.name);
     const forbidden = await evaluate("window.envara.call('createProfile', {profile:{name:'forbidden'}}).then(() => ({allowed:true}), () => ({allowed:false}))", independentWindow);
     assert.equal(forbidden.allowed, false);
@@ -314,13 +261,13 @@ export async function runWorkspaceSmoke({ app, window, service, terminal, applic
     const retainedLabels = await evaluate("Array.from(document.querySelectorAll('.terminal-session-name')).map(tab => tab.textContent.trim())");
     assert.equal(retainedLabels.length, 2);
     assert.ok(retained.profiles[0].sessions.filter(item => item.status === 'running').every(item => typeof item.savedTerminalName === 'string' && item.savedTerminalName.length));
-    await switchLanguage('en'); await navigate(3, 'en'); await capture('terminal-en.png', window, 'Terminals');
-    assert.deepEqual(await navigation(), englishNavigation);
+    await navigate(3); await capture('terminal-zh.png', window, '终端');
+    assert.deepEqual(await navigation(), chineseNavigation);
     const dom = await evaluate("({lang:document.documentElement.lang, heading:document.querySelector('.terminal-workspace .navigation .nav-item[aria-current=page] .nav-label')?.textContent, terminalTabs:Array.from(document.querySelectorAll('.terminal-session-tab')).map(tab=>tab.textContent.trim())})");
-    assert.equal(dom.lang, 'en'); assert.equal(dom.heading, 'Terminals'); assert.deepEqual(dom.terminalTabs, retainedLabels);
-    assert.equal(await evaluate("document.querySelector('.terminal-session-tabs')?.getAttribute('aria-label')"), translate('终端会话', 'en'));
-    assert.equal(await evaluate(`Boolean(document.querySelector('.terminal-toolbar-actions button[aria-label=${JSON.stringify(translate('新建会话', 'en'))}]'))`), true);
-    result.checks.push('Active terminal controls switch to English while saved terminal names and both running processes are preserved');
+    assert.equal(dom.lang, 'zh-CN'); assert.equal(dom.heading, '终端'); assert.deepEqual(dom.terminalTabs, retainedLabels);
+    assert.equal(await evaluate("document.querySelector('.terminal-session-tabs')?.getAttribute('aria-label')"), translate('终端会话'));
+    assert.equal(await evaluate(`Boolean(document.querySelector('.terminal-toolbar-actions button[aria-label=${JSON.stringify(translate('新建会话'))}]'))`), true);
+    result.checks.push('Active terminal controls stay in Simplified Chinese while saved terminal names and both running processes are preserved');
     for (const sessionId of terminalIds) await call('closeTerminal', { sessionId });
     assert.equal((await call('terminalSnapshot', { id: profile.id })).profiles[0].sessions.some(item => ['running', 'starting', 'closing'].includes(item.status)), false);
     result.checks.push('Explicitly closing sessions ends both owned PTYs');

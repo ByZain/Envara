@@ -4,7 +4,6 @@ import { readFile } from 'node:fs/promises';
 import vm from 'node:vm';
 import { createDesktopStartup } from '../electron/desktop-startup.mjs';
 import { createOwnedQuitController, createWorkspaceWindowController } from '../electron/desktop-lifecycle.mjs';
-import { createInterfaceLanguageController } from '../src/interface-language-state.mjs';
 import { terminalViewSnapshot } from '../electron/terminal-view.mjs';
 import { registerDesktopIPC } from '../electron/desktop-ipc.mjs';
 import { shutdownDesktopServices } from '../electron/desktop-services.mjs';
@@ -15,7 +14,7 @@ const deferred = () => { let resolve, reject; const promise = new Promise((yes, 
 const turn = () => new Promise(resolve => setImmediate(resolve));
 const main = await readFile(new URL('../electron/main.mjs', import.meta.url), 'utf8');
 const preload = await readFile(new URL('../electron/preload.cjs', import.meta.url), 'utf8');
-const snapshot = () => ({ profiles: [], proxies: [], settings: { language: 'ja' }, system: { platform: 'darwin', appVersion: 'fixture' } });
+const snapshot = () => ({ profiles: [], proxies: [], settings: { language: 'zh-CN' }, system: { platform: 'darwin', appVersion: 'fixture' } });
 
 function shutdownFixture(overrides) {
   const context = { applications: null, diagnostics: null, terminal: null, terminalBrowserBroker: null,
@@ -65,24 +64,18 @@ function fixture({ initialize = async () => {}, diagnostics = null } = {}) {
     emit(value) { for (const callback of listeners.get('envara:snapshot') ?? []) callback({}, value); } };
 }
 
-test('the real IPC/preload keep both initial settings reads pending behind a visible loading window', async () => {
+test('the real IPC/preload keep the initial settings read pending behind a visible loading window', async () => {
   const hold = deferred(); const f = fixture({ initialize: async () => hold.promise });
-  const language = createInterfaceLanguageController({ api: f.api, preferences: ['en-US'] });
-  language.start();
   const workspace = f.api.call('snapshot');
   f.startup.start(); f.window.markReady(); await f.window.open(); await turn();
   assert.deepEqual(f.events, ['ipc-ready', 'window-create']);
   assert.equal(f.startup.phase, 'starting');
-  assert.equal(language.getState().phase, 'loading');
-  assert.equal(language.getState().error, null);
   assert.equal(f.calls.length, 0, 'Settings cannot be read from partly constructed services');
   await assert.rejects(f.api.call('startProfile', { id: 'fixture' }), error => error.code === 'APP_STARTING');
   assert.equal(f.calls.length, 0, 'A refused action must never be queued');
   hold.resolve();
-  assert.equal((await workspace).settings.language, 'ja'); await turn();
-  assert.equal(language.getState().phase, 'ready'); assert.equal(language.getState().language, 'ja');
-  assert.deepEqual(f.calls.map(item => item.method), ['snapshot', 'snapshot']);
-  language.stop();
+  assert.equal((await workspace).settings.language, 'zh-CN'); await turn();
+  assert.deepEqual(f.calls.map(item => item.method), ['snapshot']);
 });
 
 test('runtime evidence distinguishes a held terminal dispatch from snapshot enrichment without retaining input', async () => {
@@ -338,7 +331,7 @@ test('a failed quit invalidates older snapshots and locked actions even when the
   ]);
   response.resolve(); transfer.resolve(); await refused;
   assert.deepEqual(f.calls.map(item => item.method), ['snapshot'], 'The old action must never execute after cleanup failure');
-  assert.equal((await f.api.call('snapshot')).settings.language, 'ja');
+  assert.equal((await f.api.call('snapshot')).settings.language, 'zh-CN');
   assert.deepEqual(f.calls.map(item => item.method), ['snapshot', 'snapshot']);
 });
 
@@ -457,15 +450,6 @@ test('runtime diagnostics retain a swallowed cleanup failure while later owned c
     assert.equal(evidence.recent.find(item => item.stage === 'shutdown.terminal').status, 'failed');
     assert.doesNotMatch(JSON.stringify(evidence), /private fixture detail/);
   } finally { diagnostics.close(); }
-});
-
-test('the existing loading shell remains noninteractive until real settings arrive', async () => {
-  const [app, welcome] = await Promise.all([
-    readFile(new URL('../src/App.jsx', import.meta.url), 'utf8'), readFile(new URL('../src/LanguageWelcome.jsx', import.meta.url), 'utf8'),
-  ]);
-  assert.match(app, /const initializing = phase !== "ready"/);
-  assert.match(app, /inert=\{initializing \? true : undefined\}/);
-  assert.match(welcome, /if \(phase === 'loading'\).*role="status"/);
 });
 
 test('independent terminal saved-entry operations retain their bound environment scope', async () => {

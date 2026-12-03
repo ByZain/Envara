@@ -4,7 +4,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import { TerminalEntryStore } from '../electron/terminal-entry-store.mjs';
-import { WorkCombinations, workCombinationEntryHash } from '../electron/work-combinations.mjs';
+import { WorkCombinations, legacyBrowserHash, legacyWorkCombinationEntryHash, workCombinationEntryHash } from '../electron/work-combinations.mjs';
 
 const secret = 'SYNTHETIC_SECRET_DO_NOT_RETURN';
 async function fixture(t) {
@@ -19,13 +19,14 @@ async function fixture(t) {
     claudeAccounts: { get: async (id, accountId) => { if (!accounts.has(accountId)) throw new Error(secret); return { id: accountId }; } },
     resolveContext: async id => ({ id, proxyId: profiles.get(id)?.proxyId }),
     validateSavedTerminalContext: async (entry, context) => {
-      checks.push(entry.id); if (entry.networkRef.proxyId !== context.proxyId) throw new Error(secret);
+      checks.push(entry.id); if (entry.browserProfileId !== context.id) throw new Error(secret);
     },
     reserveSavedTerminalStart: async ({ id, entryId }) => { const key = `${id}:${entryId}`; reservations.add(key); return () => reservations.delete(key); },
     openSavedTerminalFresh: async args => { records.push({ kind: 'terminal', args }); return { profileId: args.id, sessionId: `session_${++nextSession}` }; },
   };
-  const options = { root, terminal, getProfile: async id => profiles.get(id), ensureBrowser: async id => { records.push({ kind: 'browser', id }); } };
-  const create = async () => { const combinations = new WorkCombinations(options); await combinations.ready; return combinations; };
+  const options = { root, terminal, getProfile: async id => profiles.get(id), ensureBrowser: async id => { records.push({ kind: 'browser', id }); },
+    listProxyIds: async () => ['proxy_a', 'proxy_b'] };
+  const create = async (patch = {}) => { const combinations = new WorkCombinations({ ...options, ...patch }); await combinations.ready; return combinations; };
   const combinations = await create();
   const add = async (name, patch = {}) => {
     const cwd = path.join(root, name); await mkdir(cwd);
@@ -107,11 +108,75 @@ test('a changed later entry is refused even when it changes after the complete p
   const f = await fixture(t), a = await f.add('a'), b = await f.add('b'), combo = await f.save([a, b]);
   const launch = f.terminal.openSavedTerminalFresh;
   f.terminal.openSavedTerminalFresh = async args => {
-    const result = await launch(args); f.entries.entries.get(b.id).networkRef.proxyId = 'changed_proxy'; return result;
+    const result = await launch(args); f.entries.entries.get(b.id).cwd = `${b.cwd}-changed`; return result;
   };
   const result = await f.open(combo);
   assert.equal(result.status, 'partial'); assert.equal(result.sessions.length, 1); assert.equal(result.error.code, 'WORK_COMBINATION_CONTEXT_CHANGED');
   assert.equal(f.records.length, 1);
+});
+
+test('combinations carry no egress hash and legacy entry hashes still open after an egress change', async t => {
+  const f = await fixture(t), entry = await f.add('egress');
+  assert.equal(workCombinationEntryHash({ ...entry, networkRef: { kind: 'managed', proxyId: 'proxy_other' } }),
+    workCombinationEntryHash(entry), 'a new entry hash ignores the saved network reference');
+  const fresh = await f.save([entry], true), legacy = await f.save([entry]);
+  f.combinations.combinations.get(legacy.id).entries[0].contextHash = legacyWorkCombinationEntryHash(entry);
+  assert.notEqual(f.combinations.combinations.get(legacy.id).entries[0].contextHash,
+    f.combinations.combinations.get(fresh.id).entries[0].contextHash);
+
+  f.profiles.get('environment_a').proxyId = 'proxy_b';
+  const freshResult = await f.open(fresh, 'fresh_egress');
+  assert.equal(freshResult.status, 'opened'); assert.equal(freshResult.browserOpened, true);
+  const legacyResult = await f.open(legacy, 'legacy_egress');
+  assert.equal(legacyResult.status, 'opened'); assert.equal(legacyResult.sessions.length, 1);
+});
+
+test('a legacy combination hash written on proxy A opens after the profile and entry move to proxy B and is migrated', async t => {
+  const f = await fixture(t), entry = await f.add('legacy-egress');
+  const filename = path.join(f.root, 'work-combinations.json'), combinationId = `workcombo_${'b'.repeat(32)}`;
+  const document = { schema: 'envara.work-combinations', version: 1, combinations: [{
+    id: combinationId, profileId: 'environment_a', name: 'Legacy egress',
+    entries: [{ entryId: entry.id, contextHash: legacyWorkCombinationEntryHash(entry) }],
+    browser: { profileId: 'environment_a', contextHash: legacyBrowserHash(f.profiles.get('environment_a')) },
+    createdAt: new Date().toISOString(),
+  }] };
+  await writeFile(filename, JSON.stringify(document), { mode: 0o600 });
+
+  f.profiles.get('environment_a').proxyId = 'proxy_b';
+  const reopened = await f.entries.upsert({ profileId: 'environment_a', name: 'legacy-egress', kind: 'shell', cwd: entry.cwd,
+    browserProfileId: 'environment_a', claudeAccountId: null, networkRef: { kind: 'managed', proxyId: 'proxy_b' } });
+  assert.equal(reopened.id, entry.id); assert.equal(reopened.networkRef.proxyId, 'proxy_b');
+
+  const combinations = await f.create();
+  const opened = await combinations.open({ id: 'environment_a', combinationId, requestId: 'legacy_migrate' });
+  assert.equal(opened.status, 'opened'); assert.equal(opened.browserOpened, true);
+  assert.deepEqual(opened.sessions.map(session => session.savedTerminalId), [entry.id]);
+  const migrated = JSON.parse(await readFile(filename, 'utf8')).combinations[0];
+  assert.equal(migrated.entries[0].contextHash, workCombinationEntryHash(entry));
+  assert.notEqual(migrated.entries[0].contextHash, legacyWorkCombinationEntryHash(entry));
+
+  // With proxy A no longer offered as a candidate only the migrated hashes can match.
+  const afterEgress = await f.create({ listProxyIds: async () => ['proxy_b'] });
+  const again = await afterEgress.open({ id: 'environment_a', combinationId, requestId: 'legacy_migrated' });
+  assert.equal(again.status, 'opened'); assert.equal(again.browserOpened, true);
+
+  f.entries.entries.get(entry.id).cwd = `${entry.cwd}-changed`;
+  const changed = await f.create({ listProxyIds: async () => ['proxy_b'] });
+  const refused = await changed.open({ id: 'environment_a', combinationId, requestId: 'legacy_changed' });
+  assert.equal(refused.status, 'failed'); assert.equal(refused.error.code, 'WORK_COMBINATION_CONTEXT_CHANGED');
+});
+
+test('a real change of cwd, kind, account or browser still changes the combination context', async t => {
+  for (const change of ['cwd', 'kind', 'account', 'browser-profile', 'browser-engine']) await t.test(change, async t => {
+    const f = await fixture(t), entry = await f.add('entry'), combo = await f.save([entry], change === 'browser-engine');
+    if (change === 'cwd') f.entries.entries.get(entry.id).cwd = `${entry.cwd}-changed`;
+    if (change === 'kind') f.entries.entries.get(entry.id).kind = 'claude-code';
+    if (change === 'account') f.entries.entries.get(entry.id).claudeAccountId = 'default';
+    if (change === 'browser-profile') f.entries.entries.get(entry.id).browserProfileId = 'environment_b';
+    if (change === 'browser-engine') f.profiles.get('environment_a').engine = 'camoufox';
+    const result = await f.open(combo);
+    assert.equal(result.status, 'failed'); assert.equal(result.error.code, 'WORK_COMBINATION_CONTEXT_CHANGED');
+  });
 });
 
 test('deleting a combination preserves terminal definitions and files; failed writes keep committed state', async t => {

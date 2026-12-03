@@ -12,8 +12,8 @@
 
 1. 从 [Releases](https://github.com/ink-scholar/Envara/releases/latest) 下载 **macOS Apple Silicon（arm64）** 的 DMG 或 ZIP；校验文件随版本提供。
 2. 打开 DMG，将 Envara 拖入“应用程序”；ZIP 解压后同样放入“应用程序”。当前制品没有 Apple Developer ID 签名或公证，首次打开可能受到 macOS 安全检查，请先核对下载来源与校验值。
-3. 首次启动时确认界面语言。支持简体中文、繁體中文、English、日本語、한국어、Español、Français、Deutsch 和 Português (Brasil)，默认推荐系统语言。
-4. 在左下角 **设置** 中选择浅色、深色或跟随系统；语言和外观选择会保存。
+3. 界面为简体中文，首次启动直接进入工作区，无需选择语言。
+4. 在左下角 **设置** 中选择浅色、深色或跟随系统；外观选择会保存。
 
 安装包自带桌面运行依赖，不需要另装 Node.js 或 Go。浏览器内核按需从应用内安装；附加软件的系统网络组件也由你明确选择安装。
 

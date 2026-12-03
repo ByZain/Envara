@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { _electron } from 'playwright-core';
 import electron from 'electron';
-import { languages, translate } from '../src/i18n.mjs';
+import { translate } from '../src/i18n.mjs';
 import { componentVersionSnapshot } from '../shared/component-versions.mjs';
 
 // Real hidden Electron renderer, synthetic snapshots and action callbacks only.
@@ -89,38 +89,38 @@ test('inline load callback rerenders read once, disclosure clicks do not update 
   assert.equal(await desktop.evaluate(({BrowserWindow}) => BrowserWindow.getAllWindows().some(view=>view.isVisible())), false);
 });
 
-test('nine languages and both appearances preserve long names, unknown values and bounded layouts', { skip: noDisplay }, async () => {
+test('both appearances preserve long names, unknown values and bounded layouts', { skip: noDisplay }, async () => {
   if (screenshots) await mkdir(screenshots, { recursive: true });
-  for (const language of languages) for (const theme of ['dark', 'light']) {
+  for (const theme of ['dark', 'light']) {
     await desktop.evaluate(({BrowserWindow}, width) => BrowserWindow.getAllWindows()[0].setContentSize(width, 1000), 1100);
-    await mount(fixture(), language, theme);
-    assert.equal(await page.getByRole('heading', { name: translate('组件版本', language), exact: true }).count(), 1);
+    await mount(fixture(), 'zh-CN', theme);
+    assert.equal(await page.getByRole('heading', { name: translate('组件版本', 'zh-CN'), exact: true }).count(), 1);
     const engine = page.locator('.component-version-card').nth(1); await engine.locator('summary').click();
     const cli = page.locator('.component-version-card').last(); await cli.locator('summary').click();
-    assert.equal(await engine.getByText(translate('未观测', language), { exact: true }).count(), 1);
+    assert.equal(await engine.getByText(translate('未观测', 'zh-CN'), { exact: true }).count(), 1);
     assert.equal(await cli.locator('li').count(), 1);
     assert.deepEqual(await page.evaluate(() => window.actions), []);
-    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true, `${language}/${theme} wide overflow`);
-    if (screenshots && ['zh-CN','en','de'].includes(language)) await page.screenshot({ path: path.join(screenshots, `${language}-${theme}.png`), fullPage: true });
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true, `${theme} wide overflow`);
+    if (screenshots && theme === 'dark') await page.screenshot({ path: path.join(screenshots, `zh-CN-${theme}.png`), fullPage: true });
     await desktop.evaluate(({BrowserWindow}, width) => BrowserWindow.getAllWindows()[0].setContentSize(width, 1000), 500);
-    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true, `${language}/${theme} narrow overflow`);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true, `${theme} narrow overflow`);
   }
 });
 
-test('wide windows adapt narrow component columns in nine languages and both appearances without hiding details or actions', { skip: noDisplay }, async () => {
+test('wide windows adapt narrow component columns in both appearances without hiding details or actions', { skip: noDisplay }, async () => {
   if (screenshots) await mkdir(screenshots, { recursive: true });
   await desktop.evaluate(({BrowserWindow}) => BrowserWindow.getAllWindows()[0].setContentSize(1100, 1000));
-  for (const language of languages) for (const theme of ['dark', 'light']) {
+  for (const theme of ['dark', 'light']) {
     const report = fixture();
     report.rows[1].version = '135.0-beta.24-build.with.long.version.metadata';
     report.rows[1].sessionsKnown = false;
-    await mount(report, language, theme, 320);
+    await mount(report, 'zh-CN', theme, 320);
     const engine = page.locator('.component-version-card').nth(1); await engine.locator('summary').click();
     const routing = page.locator('.component-version-card').nth(report.rows.findIndex(row => row.kind === 'routing')); await routing.locator('summary').click();
     const cli = page.locator('.component-version-card').last(); await cli.locator('summary').click();
-    assert.equal(await engine.getByText(translate('部分运行状态未知，请先确认任务已结束。', language), { exact: true }).isVisible(), true);
-    assert.equal(await engine.getByText(translate('安装或更新内核会重启浏览器服务；请先结束运行会话。', language), { exact: true }).isVisible(), true);
-    assert.equal(await engine.getByRole('button', { name: translate('手动更新内核', language), exact: true }).isDisabled(), true);
+    assert.equal(await engine.getByText(translate('部分运行状态未知，请先确认任务已结束。', 'zh-CN'), { exact: true }).isVisible(), true);
+    assert.equal(await engine.getByText(translate('安装或更新内核会重启浏览器服务；请先结束运行会话。', 'zh-CN'), { exact: true }).isVisible(), true);
+    assert.equal(await engine.getByRole('button', { name: translate('手动更新内核', 'zh-CN'), exact: true }).isDisabled(), true);
     const layout = await page.evaluate(() => {
       const panel = document.querySelector('.component-versions');
       const elements = [...panel.querySelectorAll('summary,.component-name,.component-version-value,.component-status,.component-version-detail,.component-version-fields,.component-version-actions,.button')].filter(node => node.getClientRects().length);
@@ -131,12 +131,12 @@ test('wide windows adapt narrow component columns in nine languages and both app
         fields: getComputedStyle(panel.querySelector('.component-version-card[open] .component-version-fields')).gridTemplateColumns.trim().split(/\s+/).length };
     });
     assert.equal(layout.viewport, 1100); assert.equal(layout.width, 320);
-    assert.equal(layout.overflow, false, `${language}/${theme} column overflow`);
-    assert.equal(layout.versionBelowName, true, `${language}/${theme} summary stacking`);
-    assert.equal(layout.fields, 1, `${language}/${theme} details use one column`);
-    await cli.getByRole('button', { name: translate('打开终端', language), exact: true }).click();
+    assert.equal(layout.overflow, false, `${theme} column overflow`);
+    assert.equal(layout.versionBelowName, true, `${theme} summary stacking`);
+    assert.equal(layout.fields, 1, `${theme} details use one column`);
+    await cli.getByRole('button', { name: translate('打开终端', 'zh-CN'), exact: true }).click();
     assert.deepEqual(await page.evaluate(() => window.actions), [['terminal', 'first']]);
-    if (screenshots && ['zh-CN','en','de'].includes(language)) await page.screenshot({ path: path.join(screenshots, `${language}-${theme}-column.png`), fullPage: true });
+    if (screenshots && theme === 'dark') await page.screenshot({ path: path.join(screenshots, `zh-CN-${theme}-column.png`), fullPage: true });
   }
 });
 

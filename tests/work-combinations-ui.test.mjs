@@ -6,8 +6,6 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { _electron } from 'playwright-core';
-import { languages } from '../shared/interface-languages.mjs';
-import { workCombinationEnglish, workCombinationTranslations } from '../src/work-combinations-translations.mjs';
 
 const noDisplay = process.platform === 'linux' && !process.env.DISPLAY;
 const comboId = `workcombo_${'a'.repeat(32)}`;
@@ -16,23 +14,11 @@ const entries = [0, 1].map(index => ({ id: `savedterm_${String(index).repeat(32)
 const combination = { id: comboId, profileId: 'environment_a', name: 'Synthetic daily work', entryIds: entries.map(entry => entry.id), includeBrowser: true };
 let directory, desktop, page;
 
-test('work combination messages cover all interface languages with matching interpolation fields', () => {
-  const fields = text => [...text.matchAll(/\{([^}]+)\}/g)].map(match => match[1]).sort();
-  for (const language of languages.filter(language => language !== 'zh-CN')) {
-    const dictionary = language === 'en' ? workCombinationEnglish : workCombinationTranslations[language];
-    assert.deepEqual(Object.keys(dictionary), Object.keys(workCombinationEnglish));
-    for (const [source, value] of Object.entries(dictionary)) {
-      assert.equal(typeof value, 'string'); assert.ok(value.trim()); assert.deepEqual(fields(value), fields(source), `${language}: ${source}`);
-    }
-  }
-});
-
 before(async () => {
   if (noDisplay) return;
   directory = await mkdtemp(path.join(tmpdir(), 'envara-work-combinations-ui-'));
   const component = fileURLToPath(new URL('../src/WorkCombinations.jsx', import.meta.url));
   const i18n = fileURLToPath(new URL('../src/i18n.mjs', import.meta.url));
-  const translations = fileURLToPath(new URL('../src/work-combinations-translations.mjs', import.meta.url));
   const output = await build({ stdin: { loader: 'jsx', resolveDir: path.dirname(component), contents: `
 import React, { useLayoutEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
@@ -79,13 +65,8 @@ window.workReady = true;
       builder.onResolve({ filter: /^\.\/(client\.js|i18n\.jsx)$/ }, args => ({ path: args.path, namespace: 'work-fixture' }));
       builder.onLoad({ filter: /.*/, namespace: 'work-fixture' }, args => ({ contents: args.path.endsWith('client.js')
         ? 'export const api = { isDesktop: true, call: (...args) => window.workApi(...args) };'
-        : `import { translate } from ${JSON.stringify(i18n)}; import { workCombinationEnglish, workCombinationTranslations } from ${JSON.stringify(translations)};
-export const useI18n = () => ({ t: (text, vars = {}) => {
-  const language = window.workFixture.language || 'zh-CN';
-  const dictionary = language === 'en' ? workCombinationEnglish : workCombinationTranslations[language];
-  let result = dictionary?.[text] || translate(text, language, vars);
-  for (const [key, value] of Object.entries(vars)) result = result.replaceAll('{' + key + '}', String(value)); return result;
-} });`, resolveDir: path.dirname(component), loader: 'js' }));
+        : `import { translate } from ${JSON.stringify(i18n)};
+export const useI18n = () => ({ language: 'zh-CN', t: (text, vars = {}) => translate(text, 'zh-CN', vars) });`, resolveDir: path.dirname(component), loader: 'js' }));
     } }],
   });
   await writeFile(path.join(directory, 'renderer.js'), output.outputFiles[0].text);
@@ -163,17 +144,17 @@ test('late list and launch responses cannot overwrite a different environment or
   assert.equal(await page.getByRole('status').count(), 0);
 });
 
-test('work combination controls stay bounded across nine languages and both appearances', { skip: noDisplay }, async () => {
+test('work combination controls stay bounded in both appearances', { skip: noDisplay }, async () => {
   // The desktop has an intentional 900px minimum; exercise a narrow 320px
   // workspace column inside it without changing the production body rules.
   await desktop.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(900, 850));
-  for (const language of languages) for (const theme of ['dark', 'light']) {
-    await mount({ language, theme, combinations: [{ ...combination, name: 'Synthetic long work combination '.repeat(6) }] });
+  for (const theme of ['dark', 'light']) {
+    await mount({ theme, combinations: [{ ...combination, name: 'Synthetic long work combination '.repeat(6) }] });
     await page.locator('.work-combinations-body > button').click();
     await page.locator('.work-combination-form input:not([type="checkbox"])').fill('Synthetic set');
     await page.locator('.work-combination-choices input').first().check();
-    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, `${language}/${theme}: no horizontal overflow`);
-    assert.equal(await page.locator('#root').evaluate(element => element.scrollWidth <= element.clientWidth), true, `${language}/${theme}: the narrow column contains its contents`);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, `${theme}: no horizontal overflow`);
+    assert.equal(await page.locator('#root').evaluate(element => element.scrollWidth <= element.clientWidth), true, `${theme}: the narrow column contains its contents`);
     for (const locator of [page.locator('.work-combination-form button[type="submit"]'), page.locator('.work-combination-browser input')]) {
       await locator.scrollIntoViewIfNeeded(); await locator.focus();
       assert.equal(await locator.evaluate(element => document.activeElement === element), true);

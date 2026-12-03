@@ -7,7 +7,6 @@ import path from 'node:path';
 import test from 'node:test';
 import { EnvaraService } from '../electron/service.mjs';
 import { EnvaraStore } from '../electron/store.mjs';
-import { languages } from '../shared/interface-languages.mjs';
 
 class FakeRuntime {
   constructor({ installed = true, startError = null, startGate = null } = {}) {
@@ -107,25 +106,23 @@ test('legacy confirmed node blocks region changes but preserves manual pin acros
   assert.deepEqual(runtime.starts[1].profile.geolocation, runtime.starts[0].profile.geolocation);
 });
 
-test('all interface languages persist without altering an existing browser environment', async (t) => {
+test('the Simplified Chinese interface language persists without altering an existing browser environment', async (t) => {
   const { directory, service, runtime } = await fixture(t);
   assert.equal((await service.snapshot()).settings.language, undefined);
   const profile = await create(service, { locale: 'ja-JP', timezone: 'Asia/Tokyo' });
-  for (const language of languages) {
-    await service.saveSettings({ settings: { closeBrowsersOnExit: true, language } });
-    const snapshot = await service.snapshot();
-    assert.equal(snapshot.settings.language, language);
-    const unchanged = snapshot.profiles.find(row => row.id === profile.id);
-    assert.equal(unchanged.locale, 'ja-JP'); assert.equal(unchanged.timezone, 'Asia/Tokyo');
-  }
+  await service.saveSettings({ settings: { closeBrowsersOnExit: true, language: 'zh-CN' } });
+  const saved = await service.snapshot();
+  assert.equal(saved.settings.language, 'zh-CN');
+  const unchanged = saved.profiles.find(row => row.id === profile.id);
+  assert.equal(unchanged.locale, 'ja-JP'); assert.equal(unchanged.timezone, 'Asia/Tokyo');
   const restarted = new EnvaraService(directory, runtime, { platform: 'darwin' });
   await restarted.ready;
-  assert.equal((await restarted.snapshot()).settings.language, languages.at(-1));
+  assert.equal((await restarted.snapshot()).settings.language, 'zh-CN');
   await restarted.shutdown();
   for (const language of ['en-US', 'ar', '__proto__', '', {}, ['en']]) {
     await assert.rejects(service.saveSettings({ settings: { closeBrowsersOnExit: true, language } }), { code: 'VALIDATION_ERROR' });
   }
-  assert.equal((await service.snapshot()).settings.language, languages.at(-1));
+  assert.equal((await service.snapshot()).settings.language, 'zh-CN');
 });
 
 test('empty first run persists defaults with private permissions and survives restart', async (t) => {

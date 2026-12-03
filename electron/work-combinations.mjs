@@ -8,6 +8,10 @@ const MAX_BYTES = 256 * 1024;
 export const WORK_COMBINATION_LIMIT = 128;
 export const WORK_COMBINATION_ENTRY_LIMIT = 8;
 const REQUEST_LIMIT = 128;
+// Legacy hashes embedded whatever egress was selected when the combination was
+// saved, so a match must consider every proxy the workspace still knows about.
+// The bound keeps a single validation to at most 33 network candidates.
+const LEGACY_PROXY_LIMIT = 16;
 const messages = {
   WORK_COMBINATION_INVALID: '工作组合参数无效。',
   WORK_COMBINATION_NOT_FOUND: '此工作组合已不存在。',
@@ -42,17 +46,40 @@ const validTime = value => typeof value === 'string' && Number.isFinite(Date.par
 
 // Only already-authorized main-process metadata enters this digest. Runtime
 // credentials, names, pinning, timestamps, output and commands are excluded.
-export function workCombinationEntryHash(entry) {
+const entryIdentity = entry => {
   if (!entry || !validId(entry.profileId) || !['shell', 'claude-code'].includes(entry.kind) || typeof entry.cwd !== 'string' ||
-      !path.isAbsolute(entry.cwd) || path.resolve(entry.cwd) !== entry.cwd || !entry.networkRef) throw invalid();
-  return digest([entry.profileId, entry.kind, entry.cwd, entry.browserProfileId ?? null, entry.claudeAccountId ?? null,
-    entry.networkRef.kind, entry.networkRef.proxyId ?? null]);
+      !path.isAbsolute(entry.cwd) || path.resolve(entry.cwd) !== entry.cwd) throw invalid();
+  return [entry.profileId, entry.kind, entry.cwd, entry.browserProfileId ?? null, entry.claudeAccountId ?? null];
+};
+// Every launch resolves and verifies the environment's current network again,
+// so a saved network reference is only a record and is not part of this identity.
+export function workCombinationEntryHash(entry) {
+  return digest(entryIdentity(entry));
 }
+// Retained only to accept combinations saved before egress left the identity.
+export function legacyWorkCombinationEntryHash(entry) {
+  if (!entry?.networkRef) throw invalid();
+  return digest([...entryIdentity(entry), entry.networkRef.kind, entry.networkRef.proxyId ?? null]);
+}
+const legacyNetworkRefs = proxyIds => [{ kind: 'direct', proxyId: null },
+  ...proxyIds.flatMap(proxyId => [{ kind: 'managed', proxyId }, { kind: 'proxy', proxyId }])];
+const legacyEntryHashes = (entry, proxyIds) => new Set(legacyNetworkRefs(proxyIds).flatMap(networkRef => {
+  try { return [legacyWorkCombinationEntryHash({ ...entry, networkRef })]; } catch { return []; }
+}));
+const browserIdentity = profile => {
+  if (!profile || !validId(profile.id) || typeof profile.engine !== 'string' || !profile.engine) throw failure('WORK_COMBINATION_PROFILE_UNAVAILABLE');
+  return [profile.id, profile.engine];
+};
 function browserHash(profile) {
-  if (!profile || !validId(profile.id) || typeof profile.engine !== 'string' || !profile.engine ||
-      profile.proxyId != null && !validId(profile.proxyId)) throw failure('WORK_COMBINATION_PROFILE_UNAVAILABLE');
-  return digest([profile.id, profile.engine, profile.proxyId ?? null]);
+  return digest(browserIdentity(profile));
 }
+export function legacyBrowserHash(profile) {
+  if (profile?.proxyId != null && !validId(profile.proxyId)) throw failure('WORK_COMBINATION_PROFILE_UNAVAILABLE');
+  return digest([...browserIdentity(profile), profile.proxyId ?? null]);
+}
+const legacyBrowserHashes = (profile, proxyIds) => new Set([null, ...proxyIds].flatMap(proxyId => {
+  try { return [legacyBrowserHash({ ...profile, proxyId })]; } catch { return []; }
+}));
 function storedCombination(value) {
   if (!exact(value, ['id', 'profileId', 'name', 'entries', 'browser', 'createdAt']) || !validTime(value.createdAt) ||
       !Array.isArray(value.entries) || !value.entries.length || value.entries.length > WORK_COMBINATION_ENTRY_LIMIT ||
@@ -70,11 +97,11 @@ const publicCombination = value => ({ id: value.id, profileId: value.profileId, 
   entryIds: value.entries.map(entry => entry.entryId), includeBrowser: value.browser !== null, createdAt: value.createdAt });
 
 export class WorkCombinations {
-  constructor({ root, terminal, getProfile, ensureBrowser } = {}) {
+  constructor({ root, terminal, getProfile, ensureBrowser, listProxyIds = async () => [] } = {}) {
     if (typeof root !== 'string' || !path.isAbsolute(root) || path.resolve(root) !== root || /[\x00-\x1f\x7f]/.test(root)) throw failure('WORK_COMBINATION_UNSAFE_PATH');
-    if (!terminal || typeof getProfile !== 'function' || typeof ensureBrowser !== 'function') throw invalid();
+    if (!terminal || typeof getProfile !== 'function' || typeof ensureBrowser !== 'function' || typeof listProxyIds !== 'function') throw invalid();
     this.root = root; this.filename = path.join(root, 'work-combinations.json');
-    this.terminal = terminal; this.getProfile = getProfile; this.ensureBrowser = ensureBrowser;
+    this.terminal = terminal; this.getProfile = getProfile; this.ensureBrowser = ensureBrowser; this.listProxyIds = listProxyIds;
     this.combinations = new Map(); this.requests = new Map(); this.queue = Promise.resolve();
     this.ready = this.initialize();
   }
@@ -143,6 +170,17 @@ export class WorkCombinations {
     if (!profile || profile.id !== id) throw failure('WORK_COMBINATION_PROFILE_UNAVAILABLE');
     return profile;
   }
+  async savedProxyIds() {
+    let values;
+    try { values = await this.listProxyIds(); } catch { return []; }
+    if (!Array.isArray(values)) return [];
+    const ids = [];
+    for (const value of values) {
+      if (ids.length >= LEGACY_PROXY_LIMIT) break;
+      if (validId(value) && !ids.includes(value)) ids.push(value);
+    }
+    return ids;
+  }
   async list(args) {
     if (!exact(args, ['id'])) throw invalid(); const id = checkedId(args.id);
     await this.ready;
@@ -190,15 +228,20 @@ export class WorkCombinations {
       return { removed };
     });
   }
-  async preflight(value) {
+  async preflight(value, proxyIds) {
     const profile = await this.profile(value.profileId);
-    if (value.browser && browserHash(profile) !== value.browser.contextHash) throw failure('WORK_COMBINATION_CONTEXT_CHANGED');
-    const entries = [];
+    if (value.browser && value.browser.contextHash !== browserHash(profile) &&
+        !legacyBrowserHashes(profile, proxyIds).has(value.browser.contextHash)) throw failure('WORK_COMBINATION_CONTEXT_CHANGED');
+    const entries = [], migrated = new Set();
     for (const item of value.entries) {
       let entry;
       try { entry = await this.terminal.savedTerminal(value.profileId, item.entryId); }
       catch { throw failure('WORK_COMBINATION_ENTRY_UNAVAILABLE'); }
-      if (entry.profileId !== value.profileId || workCombinationEntryHash(entry) !== item.contextHash) throw failure('WORK_COMBINATION_CONTEXT_CHANGED');
+      if (entry.profileId !== value.profileId) throw failure('WORK_COMBINATION_CONTEXT_CHANGED');
+      if (item.contextHash !== workCombinationEntryHash(entry)) {
+        if (!legacyEntryHashes(entry, proxyIds).has(item.contextHash)) throw failure('WORK_COMBINATION_CONTEXT_CHANGED');
+        migrated.add(item.entryId);
+      }
       try {
         if (await realpath(entry.cwd) !== entry.cwd || !(await stat(entry.cwd)).isDirectory()) throw new Error();
         await access(entry.cwd, constants.R_OK | constants.X_OK);
@@ -212,7 +255,22 @@ export class WorkCombinations {
       try { await this.terminal.validateSavedTerminalContext(entry, context); }
       catch { throw failure('WORK_COMBINATION_CONTEXT_CHANGED'); }
     }
-    return entries;
+    return { entries, migrated };
+  }
+  // Only reached after the whole combination opened, so the rewrite shares the
+  // same serialized, atomic write as save and remove.
+  async migrateLegacyContext(combinationId, entries, migrated, browserProfile, migrateBrowser) {
+    const stored = this.combinations.get(combinationId);
+    if (!stored) return;
+    const next = new Map(this.combinations);
+    next.set(combinationId, {
+      ...stored,
+      entries: stored.entries.map((item, index) => migrated.has(item.entryId)
+        ? { ...item, contextHash: workCombinationEntryHash(entries[index]) } : item),
+      browser: stored.browser && migrateBrowser ? { ...stored.browser, contextHash: browserHash(browserProfile) } : stored.browser,
+    });
+    try { await this.persist(next); this.combinations = next; }
+    catch { /* The opened sessions stay valid; a later open retries the migration. */ }
   }
   open(args) {
     if (!exact(args, ['id', 'combinationId', 'requestId'])) throw invalid();
@@ -230,10 +288,14 @@ export class WorkCombinations {
       try {
         const value = this.combinations.get(combinationId);
         if (value?.profileId !== id) throw failure('WORK_COMBINATION_NOT_FOUND');
-        const entries = await this.preflight(value);
+        const proxyIds = await this.savedProxyIds();
+        const { entries, migrated } = await this.preflight(value, proxyIds);
         for (const entry of entries) releases.push(await this.terminal.reserveSavedTerminalStart({ id, entryId: entry.id }));
+        let browserProfile = null, migrateBrowser = false;
         if (value.browser) {
-          if (browserHash(await this.profile(id)) !== value.browser.contextHash) throw failure('WORK_COMBINATION_CONTEXT_CHANGED');
+          browserProfile = await this.profile(id);
+          migrateBrowser = value.browser.contextHash !== browserHash(browserProfile);
+          if (migrateBrowser && !legacyBrowserHashes(browserProfile, proxyIds).has(value.browser.contextHash)) throw failure('WORK_COMBINATION_CONTEXT_CHANGED');
           await this.ensureBrowser(id); result.browserOpened = true;
         }
         for (const entry of entries) {
@@ -246,6 +308,7 @@ export class WorkCombinations {
           result.sessions.push({ profileId: id, sessionId: opened.sessionId, savedTerminalId: entry.id });
         }
         result.status = 'opened';
+        if (migrated.size || migrateBrowser) await this.migrateLegacyContext(combinationId, entries, migrated, browserProfile, migrateBrowser);
       } catch (error) {
         result.status = result.sessions.length || result.browserOpened ? 'partial' : 'failed'; result.error = safeError(error);
       } finally { for (const release of releases.reverse()) release?.(); }

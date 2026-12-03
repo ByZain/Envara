@@ -19,11 +19,11 @@ import { Modal } from './src/workspace-ui.jsx';
 import { I18nProvider, useI18n } from './src/i18n.jsx';
 
 const listeners = new Set();
-let current = { profiles: [], proxies: [], settings: { language: 'en', closeBrowsersOnExit: true },
+let current = { profiles: [], proxies: [], settings: { closeBrowsersOnExit: true },
   system: { platform: 'darwin', appVersion: '0.5.0' } };
-const fixture = window.fixture = { calls: [], submitted: 0, renders: 0, translationChanges: 0 };
-fixture.emit = (language = current.settings.language) => {
-  current = { ...current, settings: { ...current.settings, language }, profiles: [...current.profiles],
+const fixture = window.fixture = { calls: [], submitted: 0, renders: 0 };
+fixture.emit = () => {
+  current = { ...current, settings: { ...current.settings }, profiles: [...current.profiles],
     events: [{ type: 'fixture-refresh', revision: fixture.renders }] };
   listeners.forEach(listener => listener(current));
 };
@@ -42,10 +42,8 @@ function Fixture() {
   const [name, setName] = useState('');
   useEffect(() => api.subscribe(() => setRevision(value => value + 1)), []);
   useLayoutEffect(() => {
-    if (fixture.t && fixture.t !== i18n.t) fixture.translationChanges++;
     Object.assign(fixture, { t: i18n.t, language: i18n.language, saving: i18n.saving, error: i18n.error,
       revision, renders: fixture.renders + 1, ready: true,
-      changeLanguage: value => i18n.setLanguage(value).catch(() => false),
       replaceCallback: () => setRevision(value => value + 1), hide: () => setVisible(false) });
   });
   return visible && <Modal title="网络出口" onClose={() => fixture.calls.push({ revision, label: i18n.t('网络出口') })}>
@@ -104,7 +102,7 @@ test('background snapshots retain draft focus and expanded controls without subm
   await page.locator('#name').fill('Proxy draft');
   await page.locator('#advanced summary').click();
   await page.locator('#protocol').click();
-  const before = await page.evaluate(() => ({ renders: fixture.renders, translations: fixture.translationChanges }));
+  const before = await page.evaluate(() => ({ renders: fixture.renders }));
   for (let count = 0; count < 5; count++) {
     await page.evaluate(() => fixture.emit());
     await frames(page);
@@ -112,7 +110,6 @@ test('background snapshots retain draft focus and expanded controls without subm
   }
   assert.equal(await page.locator('#name').inputValue(), 'Proxy draft');
   assert.equal(await page.locator('#advanced').getAttribute('open'), '');
-  assert.equal(await page.evaluate(() => fixture.translationChanges), before.translations);
   assert.ok(await page.evaluate(value => fixture.renders > value, before.renders), 'snapshot updates must really rerender the provider and parent');
   assert.equal(await focus(page), 'protocol');
   assert.equal(await page.evaluate(() => fixture.submitted), 0);
@@ -128,7 +125,7 @@ test('background snapshots retain draft focus and expanded controls without subm
   assert.deepEqual(await page.locator('#name').evaluate(input => [document.activeElement === input, input.selectionStart, input.selectionEnd]), [true, 2, 6]);
 });
 
-test('callback and language changes keep focus; Escape uses the current callback and unmount restores the opener', {
+test('callback changes keep focus; Escape uses the current callback and unmount restores the opener', {
   skip: !browserPath, timeout: 30000,
 }, async t => {
   const page = await fixture(t);
@@ -137,26 +134,12 @@ test('callback and language changes keep focus; Escape uses the current callback
   await frames(page);
   assert.equal(await focus(page), 'protocol');
   await page.keyboard.press('Escape');
-  assert.deepEqual(await page.evaluate(() => fixture.calls), [{ revision: 1, label: translate('网络出口', 'en') }]);
-
-  const baseline = await page.evaluate(() => fixture.translationChanges);
-  await page.evaluate(() => { void fixture.changeLanguage('en'); });
-  await page.waitForFunction(() => fixture.saving);
-  assert.equal(await page.evaluate(() => fixture.translationChanges), baseline, 'saving alone must not recreate t');
-  await page.evaluate(() => fixture.failSave());
-  await page.waitForFunction(() => !fixture.saving && fixture.error);
-  assert.equal(await page.evaluate(() => fixture.translationChanges), baseline, 'save errors must not recreate t');
-  assert.equal(await focus(page), 'protocol');
-
-  await page.evaluate(() => fixture.emit('ja'));
-  await page.waitForFunction(() => fixture.language === 'ja');
-  await frames(page);
-  assert.equal(await page.locator('#modal-title').textContent(), translate('网络出口', 'ja'));
-  assert.equal(await page.evaluate(() => document.documentElement.lang), 'ja');
-  assert.equal(await page.evaluate(() => fixture.translationChanges), baseline + 1);
+  assert.deepEqual(await page.evaluate(() => fixture.calls), [{ revision: 1, label: translate('网络出口') }]);
+  assert.equal(await page.locator('#modal-title').textContent(), translate('网络出口'));
+  assert.equal(await page.evaluate(() => document.documentElement.lang), 'zh-CN');
   assert.equal(await focus(page), 'protocol');
   await page.keyboard.press('Escape');
-  assert.deepEqual(await page.evaluate(() => fixture.calls.at(-1)), { revision: 2, label: translate('网络出口', 'ja') });
+  assert.deepEqual(await page.evaluate(() => fixture.calls.at(-1)), { revision: 1, label: translate('网络出口') });
 
   await page.evaluate(() => fixture.hide());
   await frames(page);

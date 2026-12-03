@@ -4,7 +4,6 @@ import { readFile } from 'node:fs/promises';
 import { runInNewContext } from 'node:vm';
 import { initialBrowserDeviceFields, selectBrowserDeviceProfile, changeBrowserDeviceEngine, browserDimensionValue, validBrowserDimension } from '../src/browser-device-form.mjs';
 import { BROWSER_DEVICE_PROFILES } from '../shared/browser-device-profile.mjs';
-import { translationCatalog, translate } from '../src/i18n.mjs';
 
 test('new browsers leave device and dimensions to their provider on every host', () => {
   for (const platform of ['darwin', 'win32', 'linux']) {
@@ -186,18 +185,4 @@ test('device form wires explicit changes, readonly fixed summaries and persisted
   const terminalContext = await readFile(new URL('../src/terminal-session-context.jsx', import.meta.url), 'utf8');
   assert.match(terminalContext, /selectedSession\?\.language \?\? selectedMetadata\?\.language/);
   assert.match(terminalContext, /languageLabel && <div><dt>\{t\('有效语言'\)\}<\/dt><dd className=\{sessionLanguage\.fallback \? 'is-fallback' : ''\}>\{languageLabel\}<\/dd>/);
-});
-
-test('device and effective-language copy is available in all nine languages', () => {
-  const keys = ['设备档案', '自定义（保留当前配置）', '选择档案会填写平台与屏幕；切换网络不改变设备。', '平台', '屏幕', '逻辑处理器', '内存规格', '浏览器语言与 Envara 界面语言独立；网站可能自行选择语言。', '当前内核暂不支持固定设备档案。', '有效语言', '{requested} → {effective}（系统未提供所选语言）', ...BROWSER_DEVICE_PROFILES.map(item => item.label), '内核自动生成', '保留当前配置', '自动（由内核决定）', '未填写的设备参数由内核处理；已填写的自定义值会保留。', '设备模板（可选）'];
-  for (const [language, catalog] of Object.entries(translationCatalog)) {
-    assert.equal(typeof catalog['Camoufox 自动管理设备指纹，无需设置内存。固定模板会固定外层窗口尺寸。'], 'string', language);
-    assert.equal(typeof catalog['现有 Camoufox 身份与所选模板的平台不一致或无法确认。请保留自定义配置，或新建环境后选择模板。'], 'string', language);
-    assert.equal(typeof catalog['拦截已知第三方追踪；个别网站可能需要调整防护设置。'], 'string', language);
-    assert.equal(Object.hasOwn(catalog, '拦截已知的第三方追踪：内置规则加 EasyPrivacy 名单，不影响登录和网站功能。'), false, language);
-    for (const key of keys) assert.equal(typeof catalog[key], 'string', `${language}: ${key}`);
-    for (const key of ['浏览器设备档案无效。', '此浏览器内核暂不支持固定设备档案，请保留现有配置。', '设备档案与平台或硬件参数不一致。请先切换为自定义配置。', '固定设备档案须与本机平台一致。跨平台配置请使用自定义。']) assert.equal(typeof catalog[key], 'string', `${language}: ${key}`);
-    assert.ok(translate(keys[10], language, { requested: 'ms-MY', effective: 'en-US' }).includes('ms-MY'));
-    assert.ok(translate(keys[10], language, { requested: 'ms-MY', effective: 'en-US' }).includes('en-US'));
-  }
 });

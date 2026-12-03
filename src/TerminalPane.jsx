@@ -27,7 +27,8 @@ const savedTerminalErrors = {
   TERMINAL_ENTRY_STORAGE_FAILED: '无法保存终端记录，请重试。',
   TERMINAL_ENTRY_LIMIT: '最多保存 512 个终端入口。',
   TERMINAL_ENTRY_BUSY: '此终端仍在启动或清理，请稍后重试。',
-  TERMINAL_ENTRY_CONTEXT_CHANGED: '此终端的网络或浏览器配置已改变，请新建终端确认配置。',
+  TERMINAL_ENTRY_CONTEXT_CHANGED: '此终端关联的浏览器已改变，请新建终端确认配置。',
+  TERMINAL_NETWORK_UNAVAILABLE: '所选网络当前不可用，请检查网络出口后重试。',
   TERMINAL_ENTRY_DIRECTORY_UNAVAILABLE: '此终端的工作目录已改变，请重新选择。',
   CLAUDE_ACCOUNT_NOT_FOUND: '此 Claude 登录档案已不存在，请重新选择。',
 };

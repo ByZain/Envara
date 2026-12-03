@@ -819,3 +819,38 @@ test('a terminal receives its link channel, and the channel token is masked like
   assert.equal(shown.includes('a1b2c3d4'.repeat(8)), false);
   assert.match(shown, /ENVARA_LINK_TOKEN=\[redacted\]/);
 });
+
+test('reopening a saved terminal after an egress change uses the current network and rewrites its reference', async t => {
+  const route = { id: 'profile_a', name: 'Route A', timezone: 'UTC', timezoneSource: 'manual', proxyId: 'proxy_a', managedProxy: true,
+    proxy: { protocol: 'http', host: '127.0.0.1', port: 45670, username: 'fixture', password: 'fixture-secret' } };
+  let current = route;
+  const f = await fixture(t, { resolveContext: async id => structuredClone({ ...current, id }) });
+  await f.service.setDirectory({ id: 'profile_a', path: f.cwd });
+  const first = await f.service.create({ id: 'profile_a' });
+  const entryId = first.savedTerminalId;
+  const saved = async () => (await f.service.snapshot({ id: 'profile_a' })).profiles[0].savedTerminals.find(entry => entry.id === entryId);
+  assert.deepEqual((await saved()).networkRef, { kind: 'managed', proxyId: 'proxy_a' });
+  await f.service.close({ sessionId: first.sessionId });
+
+  current = { ...route, proxyId: 'proxy_b', proxy: { ...route.proxy, port: 45671 } };
+  const changed = await f.service.reopenSavedTerminal({ id: 'profile_a', entryId });
+  assert.notEqual(changed.sessionId, first.sessionId);
+  assert.deepEqual((await saved()).networkRef, { kind: 'managed', proxyId: 'proxy_b' });
+  await f.service.close({ sessionId: changed.sessionId });
+
+  current = { id: 'profile_a', name: 'Direct', timezone: 'UTC', timezoneSource: 'manual', proxy: null };
+  const direct = await f.service.reopenSavedTerminal({ id: 'profile_a', entryId });
+  assert.notEqual(direct.sessionId, changed.sessionId);
+  assert.deepEqual((await saved()).networkRef, { kind: 'direct', proxyId: null });
+});
+
+test('a managed context without an available route fails with a clear network error', async t => {
+  const f = await fixture(t, { resolveContext: async id => ({ id, name: 'Unavailable', timezone: 'UTC', timezoneSource: 'manual',
+    proxyId: null, managedProxy: true, proxy: null }) });
+  await f.service.setDirectory({ id: 'profile_a', path: f.cwd });
+  await assert.rejects(f.service.create({ id: 'profile_a' }), error => {
+    assert.equal(error.code, 'TERMINAL_NETWORK_UNAVAILABLE');
+    assert.equal(error.message, '所选网络当前不可用，请检查网络出口后重试。');
+    return true;
+  });
+});
