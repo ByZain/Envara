@@ -8,9 +8,6 @@
   <a href="https://github.com/ink-scholar/Envara/releases"><img src="https://img.shields.io/github/v/release/ink-scholar/Envara?color=475569" alt="最新版本" /></a>
 </p>
 <p align="center">
-  <strong>简体中文</strong> · <a href="docs/readme/zh-TW.md">繁體中文</a> · <a href="docs/readme/en.md">English</a> · <a href="docs/readme/ja.md">日本語</a> · <a href="docs/readme/ko.md">한국어</a> · <a href="docs/readme/es.md">Español</a> · <a href="docs/readme/fr.md">Français</a> · <a href="docs/readme/de.md">Deutsch</a> · <a href="docs/readme/pt-BR.md">Português (Brasil)</a>
-</p>
-<p align="center">
   <a href="https://github.com/ink-scholar/Envara/releases/latest">下载 macOS 版</a> · <a href="docs/user-guide.md">使用指南</a> · <a href="docs/capability-matrix.md">全部功能</a> · <a href="docs/SUPPORT.md">支持项目</a>
 </p>
 
@@ -31,7 +28,7 @@ Envara 境舱是开源的本地桌面工作台。为不同项目、账号或地�
 | 🤖 Claude Code | 环境内安装与更新、命名登录档案、绑定环境浏览器，账号资料按档案保存 |
 | 🔗 链接与自动化 | 链接交给指定浏览器，提供 REST / MCP / Playwright 浏览器接口 |
 | 📦 加密迁移 | 分别导出浏览器、所选终端档案或单个应用；密码加密，导入新环境 |
-| 🗂️ 工作区管理 | 环境分组、搜索、复制与运行状态；三栏布局、可折叠导航、九种语言，支持浅色 / 深色 / 跟随系统 |
+| 🗂️ 工作区管理 | 环境分组、搜索、复制与运行状态；三栏布局、可折叠导航，支持浅色 / 深色 / 跟随系统 |
 
 ## 在熟悉的工具里继续工作
 

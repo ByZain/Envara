@@ -7,7 +7,6 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
 import { _electron } from 'playwright-core';
 import electron from 'electron';
-import { cacheMaintenanceEnglish, cacheMaintenanceTranslations } from '../src/cache-maintenance-translations.mjs';
 
 const noDisplay = process.platform === 'linux' && !process.env.DISPLAY;
 const project = fileURLToPath(new URL('../', import.meta.url));
@@ -31,12 +30,8 @@ window.render();` }, bundle: true, write: false, platform: 'browser', format: 'i
     define: { 'process.env.NODE_ENV': '"test"' }, plugins: [{ name: 'cache-fixture-i18n', setup(builder) {
       builder.onResolve({ filter: /^\.\/i18n.jsx$/ }, () => ({ path: 'i18n', namespace: 'cache-fixture' }));
       builder.onLoad({ filter: /.*/, namespace: 'cache-fixture' }, () => ({ resolveDir: project, contents: `
-import { cacheMaintenanceEnglish, cacheMaintenanceTranslations } from './src/cache-maintenance-translations.mjs';
-export const useI18n=()=>({language:window.language,t:(source,vars={})=>{
- const catalogs={en:cacheMaintenanceEnglish,...cacheMaintenanceTranslations};
- const text=catalogs[window.language]?.[source]??source;
- return text.replace(/\\{(\\w+)\\}/g,(_,key)=>vars[key]??'{'+key+'}');
-}});` }));
+import { translate } from './src/i18n.mjs';
+export const useI18n=()=>({language:'zh-CN',t:(source,vars={})=>translate(source,'zh-CN',vars)});` }));
     } }],
   });
   await writeFile(path.join(directory, 'fixture.js'), output.outputFiles[0].text);
@@ -50,15 +45,6 @@ export const useI18n=()=>({language:window.language,t:(source,vars={})=>{
   await page.locator('summary').click();
 });
 after(async () => { await desktop?.close(); if (directory) await rm(directory, { recursive: true, force: true }); });
-
-test('nine-language cache catalogs cover every source key and retain interpolation variables', () => {
-  const keys = Object.keys(cacheMaintenanceEnglish);
-  assert.equal(keys.length, 23);
-  for (const catalog of [cacheMaintenanceEnglish, ...Object.values(cacheMaintenanceTranslations)]) {
-    assert.deepEqual(Object.keys(catalog), keys);
-    for (const key of keys) { assert.ok(catalog[key]); assert.deepEqual(catalog[key].match(/\{\w+\}/g), key.match(/\{\w+\}/g)); }
-  }
-});
 
 test('cache cleanup requires explicit selection and sends IDs only; refreshed inventory invalidates selection', { skip: noDisplay }, async () => {
   assert.deepEqual(await page.evaluate(() => window.calls), []);
@@ -109,17 +95,14 @@ test('pending work disables all actions and checkboxes; unavailable maintenance 
   assert.equal(await page.getByRole('checkbox').first().isDisabled(), true);
 });
 
-test('nine languages retain usable wrapped controls in both themes at narrow width', { skip: noDisplay }, async () => {
+test('cache controls stay usable in both themes at narrow width', { skip: noDisplay }, async () => {
   await page.setViewportSize({ width: 520, height: 1200 });
-  for (const language of ['zh-CN', 'en', 'zh-TW', 'ja', 'ko', 'es', 'fr', 'de', 'pt-BR']) {
-    for (const theme of ['light', 'dark']) {
-      await page.evaluate(({ language, theme }) => { window.language = language; document.documentElement.dataset.theme = theme; window.render(); }, { language, theme });
-      const title = language === 'zh-CN' ? '缓存维护' : (language === 'en' ? cacheMaintenanceEnglish : cacheMaintenanceTranslations[language])['缓存维护'];
-      await page.waitForFunction(title => document.querySelector('summary').textContent === title, title);
-      const layout = await page.evaluate(() => ({ page: document.documentElement.scrollWidth, viewport: window.innerWidth,
-        badButtons: [...document.querySelectorAll('button')].filter(button => button.scrollWidth > button.clientWidth + 2 || button.getBoundingClientRect().width > window.innerWidth).length }));
-      assert.equal(layout.badButtons, 0, `${language}/${theme} button overflow`);
-      assert.ok(layout.page <= layout.viewport + 2, `${language}/${theme} page overflow`);
-    }
+  for (const theme of ['light', 'dark']) {
+    await page.evaluate(theme => { document.documentElement.dataset.theme = theme; window.render(); }, theme);
+    await page.waitForFunction(() => document.querySelector('summary').textContent === '缓存维护');
+    const layout = await page.evaluate(() => ({ page: document.documentElement.scrollWidth, viewport: window.innerWidth,
+      badButtons: [...document.querySelectorAll('button')].filter(button => button.scrollWidth > button.clientWidth + 2 || button.getBoundingClientRect().width > window.innerWidth).length }));
+    assert.equal(layout.badButtons, 0, `${theme} button overflow`);
+    assert.ok(layout.page <= layout.viewport + 2, `${theme} page overflow`);
   }
 });

@@ -1,12 +1,13 @@
 import React from "react";
-import { GlobeHemisphereWest, DownloadSimple, Play, Stop, PencilSimple, ArrowSquareOut, WarningCircle, Browsers } from "@phosphor-icons/react";
+import { GlobeHemisphereWest, DownloadSimple, Play, Stop, PencilSimple, ArrowSquareOut, ArrowsClockwise, WarningCircle, Browsers } from "@phosphor-icons/react";
 import { api } from "./client.js";
 import { savedNetworkPresentation } from "./network-flow-state.mjs";
 import { browserSessionControls } from "./browser-session-state.mjs";
 import { browserExportActive } from "./environment-transfer-ui.mjs";
 import { Status, Button, IconButton } from "./workspace-ui.jsx";
 import { allows, platforms } from "./workspace-profile.mjs";
-import { profileDimensions, networkPlace, bytes } from "./workspace-display.mjs";
+import { profileDimensions, networkPlace, bytes, relativeTime } from "./workspace-display.mjs";
+import { useI18n } from "./i18n.jsx";
 
 export function BrowserDetail({
   profile,
@@ -24,10 +25,14 @@ export function BrowserDetail({
   editingDisabled,
   t
 }) {
+  const { language } = useI18n();
   if (!profile) return <div className="detail-empty"><Browsers size={32} /><h2>{t("选择一个环境")}</h2></div>;
   const networkPresentation = savedNetworkPresentation(profile, proxy);
   const controls = browserSessionControls(profile, runtime, { pending, busy });
   const { running, starting } = controls;
+  // Retained values from the last successful measurement, shown only as such.
+  const staleEgress = profile.networkStale && proxy?.lastNetwork?.ok === true && proxy.lastNetwork.ip ? proxy.lastNetwork : null;
+  const staleTimezone = profile.networkStale && !!(profile.observed?.timezone || profile.resolvedTimezone);
   const actionHandler = { focus: onFocus, install: onInstall, start: onStart }[controls.action];
   const ActionIcon = { focus: ArrowSquareOut, install: DownloadSimple, start: Play }[controls.action];
   return <>
@@ -37,19 +42,21 @@ export function BrowserDetail({
       })} /> : <div className="preview-placeholder"><Browsers size={34} weight="duotone" /><strong>{t(running ? "会话正在运行" : starting ? "正在启动浏览器" : "浏览器待启动")}</strong></div>}</div>
     <div className="session-controls"><Button className="primary session-primary" icon={ActionIcon} disabled={controls.primaryDisabled || !actionHandler} onClick={actionHandler}>{t(controls.detailLabel)}</Button><IconButton icon={Stop} label="停止浏览器" disabled={controls.stopDisabled || !onStop} onClick={onStop} /></div>
     {profile.lastError && <div className="detail-error"><WarningCircle size={17} /><span>{t(profile.lastError)}</span></div>}
+    {profile.networkRestartRequired && running && <div className="detail-error network-notice"><ArrowsClockwise size={17} /><span>{t("网络出口已变化，重启浏览器后时区、语言和地理位置才会更新。")}</span></div>}
     {profile.networkLastError && <div className="detail-error network-warning"><GlobeHemisphereWest size={17} /><span>{t(profile.networkLastError)}</span></div>}
     <dl className="detail-properties">
       <div><dt>{t("网络出口")}</dt><dd>{proxy?.name || t("本机网络")}</dd></div>
       <div><dt>{t("指纹平台")}</dt><dd>{allows(runtime, "platform") ? platforms[profile.platform] || t("内核默认") : t("本机平台")}</dd></div>
       <div><dt>{t("屏幕尺寸")}</dt><dd>{t(profileDimensions(profile))}</dd></div>
-      <div><dt>{t("时区")}</dt><dd>{networkPresentation.failed ? networkPresentation.timezone || t("跟随网络出口") : profile.observed?.timezone || networkPresentation.timezone || t("跟随网络出口")}{networkPresentation.savedOnly && <small>{t("已保存配置")}</small>}</dd></div>
+      <div><dt>{t("时区")}</dt><dd>{staleTimezone ? <>{profile.observed?.timezone || profile.resolvedTimezone}<small>{t("上次检测")}</small></> : <>{networkPresentation.failed ? networkPresentation.timezone || t("跟随网络出口") : profile.observed?.timezone || networkPresentation.timezone || t("跟随网络出口")}{networkPresentation.savedOnly && <small>{t("已保存配置")}</small>}</>}</dd></div>
       <div><dt>{t("语言")}</dt><dd>{profile.observed?.language || profile.locale || t("跟随网络出口")}</dd></div>
       <div><dt>{t("隐私防护")}</dt><dd>{t({
             standard: "标准",
             strict: "严格",
             off: "停用"
           }[profile.privacy?.mode || "standard"])}{profile.privacy?.mode !== "off" && profile.privacyProtection?.enabled && <small>{t(profile.privacyProtection.blockedWebSockets === null ? "HTTP(S) 已拦截 {count} 次" : "本次已拦截 {count} 个追踪请求", { count: profile.privacyProtection.blockedRequests ?? 0 })}</small>}{profile.privacyProtection?.enabled && profile.privacyProtection.blockedWebSockets === null && <small>{t("WS/WSS 防护已启用，次数不可读取。")}</small>}</dd></div>
-      {profile.network?.ok && <div><dt>{t("实际出口")}</dt><dd>{profile.network.ip}<small>{networkPlace(profile.network)}</small></dd></div>}
+      {profile.network?.ok ? <div><dt>{t("实际出口")}</dt><dd>{profile.network.ip}<small>{networkPlace(profile.network)}</small></dd></div>
+        : staleEgress && <div className="is-stale"><dt>{t("实际出口")}</dt><dd>{staleEgress.ip}<small>{networkPlace(staleEgress)}</small><small className="stale-note">{t("上次检测")}{staleEgress.checkedAt ? ` · ${relativeTime(staleEgress.checkedAt, language, t)}` : ""} · {t("网络中断，恢复后自动更新")}</small></dd></div>}
       <div><dt>{t("资源占用")}</dt><dd>{profile.cpuPercent == null ? "—" : `${Number(profile.cpuPercent).toFixed(0)}% CPU`} · {bytes(profile.memoryBytes)}</dd></div>
       <div><dt>{t("浏览数据")}</dt><dd>{bytes(profile.dataBytes)}</dd></div>
     </dl>

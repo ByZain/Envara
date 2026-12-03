@@ -6,7 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { _electron } from 'playwright-core';
-import { languages, translate } from '../src/i18n.mjs';
+import { translate } from '../src/i18n.mjs';
 
 // Actual TerminalDock and xterm in a hidden, disposable renderer. The fake
 // backend owns only JSON state: it cannot create a PTY, shell, SSH or browser.
@@ -498,18 +498,17 @@ test('keyboard copy dismisses an unsubmitted saved-entry editor and focuses the 
   assert.equal(await page.evaluate(() => window.compactFixture.snapshot.profiles[0].savedTerminals[0].name), saved.name);
 });
 
-test('copy controls and session tabs remain usable across nine languages and narrow desktop layouts', { skip: noDisplay }, async () => {
-  assert.deepEqual([...languages], ['zh-CN', 'zh-TW', 'en', 'ja', 'ko', 'es', 'fr', 'de', 'pt-BR']);
-  for (const language of languages) for (const theme of ['dark', 'light']) {
+test('copy controls and session tabs remain usable in narrow desktop layouts', { skip: noDisplay }, async () => {
+  for (const theme of ['dark', 'light']) {
     for (const [windowApp, width] of [[false, 900], [false, 1120], [true, 640]]) {
-      await setSize(width, 720); await mount({ language, theme, windowApp });
-      const copy = page.locator('.terminal-toolbar-actions').getByRole('button', { name: translate('复制会话', language), exact: true });
-      const tabs = page.getByRole('tablist', { name: translate('终端会话', language), exact: true }).getByRole('tab');
+      await setSize(width, 720); await mount({ language: 'zh-CN', theme, windowApp });
+      const copy = page.locator('.terminal-toolbar-actions').getByRole('button', { name: translate('复制会话'), exact: true });
+      const tabs = page.getByRole('tablist', { name: translate('终端会话'), exact: true }).getByRole('tab');
       assert.equal(await copy.isVisible(), true);
       assert.equal(await copy.isDisabled(), false);
-      assert.equal(await copy.evaluate(element => element.scrollWidth <= element.clientWidth), true, `${language}/${width}: copy label fits`);
-      assert.equal(await copy.evaluate(element => { const box = element.getBoundingClientRect(); const hit = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2); return element === hit || element.contains(hit); }), true, `${language}/${width}: copy remains hittable`);
-      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true, `${language}/${width}: no horizontal page overflow`);
+      assert.equal(await copy.evaluate(element => element.scrollWidth <= element.clientWidth), true, `${width}: copy label fits`);
+      assert.equal(await copy.evaluate(element => { const box = element.getBoundingClientRect(); const hit = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2); return element === hit || element.contains(hit); }), true, `${width}: copy remains hittable`);
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true, `${width}: no horizontal page overflow`);
       await tabs.first().click(); await frames();
       assert.equal(await tabs.first().getAttribute('aria-selected'), 'true');
       await tabs.last().click(); await frames();
@@ -764,17 +763,16 @@ test('account association preserves backend usage guards and never merges the sa
   await assertNoCommandOrSpawn();
 });
 
-test('account association stays bounded and keyboard accessible in nine languages and both terminal windows', { skip: noDisplay }, async () => {
-  for (const language of languages) for (const standalone of [false, true]) {
+test('account association stays bounded and keyboard accessible in both terminal windows', { skip: noDisplay }, async () => {
+  for (const standalone of [false, true]) {
     await setSize(standalone ? 640 : 1120, 720);
     const accountName = 'Synthetic long profile name '.repeat(5);
-    const fixture = accountAssociationFixture({ language, standalone, accountName });
+    const fixture = accountAssociationFixture({ standalone, accountName });
     fixture.snapshot.profiles[0].sessions[0].savedTerminalName = 'Synthetic long terminal name '.repeat(6);
-    await mount(fixture); await manageAssociatedAccount({ language });
-    const countLabel = translate('使用此档案的终端（{count}）', language, { count: 2 });
+    await mount(fixture); await manageAssociatedAccount();
+    const countLabel = translate('使用此档案的终端（{count}）', 'zh-CN', { count: 2 });
     assert.equal(await page.locator('.terminal-account-sessions').getAttribute('aria-label'), countLabel);
-    if (language !== 'zh-CN') assert.notEqual(countLabel, '使用此档案的终端（2）', 'the new count label uses the selected language');
-    if (language === 'zh-CN' && !standalone) {
+    if (!standalone) {
       const artifacts = fileURLToPath(new URL('../test-artifacts/terminal-compact-ui/', import.meta.url));
       await mkdir(artifacts, { recursive: true });
       await page.screenshot({ path: path.join(artifacts, 'account-association.png') });
@@ -786,7 +784,7 @@ test('account association stays bounded and keyboard accessible in nine language
         return box.left >= panel.left && box.right <= panel.right + 1 && button.scrollWidth <= button.clientWidth + 1;
       });
     });
-    assert.equal(bounded, true, `${language}/${standalone}: account association rows remain bounded`);
+    assert.equal(bounded, true, `${standalone}: account association rows remain bounded`);
     const target = page.locator('.terminal-account-session').first();
     assert.match(await target.getAttribute('title'), /^Synthetic long terminal name/);
     await target.focus(); await page.keyboard.press('Enter'); await frames();

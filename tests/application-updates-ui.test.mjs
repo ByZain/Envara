@@ -7,8 +7,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
 import { _electron } from 'playwright-core';
 import electron from 'electron';
-import { languages, translate } from '../src/i18n.mjs';
-import { applicationUpdatesEnglish, applicationUpdatesTranslations } from '../src/application-updates-translations.mjs';
+import { translate } from '../src/i18n.mjs';
 
 const noDisplay = process.platform === 'linux' && !process.env.DISPLAY;
 const project = fileURLToPath(new URL('../', import.meta.url));
@@ -164,14 +163,6 @@ test('an installation reply revoked by shutdown reads authoritative status inste
   assert.equal(await page.getByRole('button').count(), 0);
 });
 
-test('updater translations cover every locale with matching placeholders', () => {
-  const keys = Object.keys(applicationUpdatesEnglish), placeholders = text => [...text.matchAll(/\{\w+\}/g)].map(item => item[0]).sort();
-  for (const [language, entries] of Object.entries(applicationUpdatesTranslations)) {
-    assert.deepEqual(Object.keys(entries), keys, language);
-    for (const key of keys) { assert.ok(entries[key]); assert.deepEqual(placeholders(entries[key]), placeholders(key), `${language} ${key}`); }
-  }
-});
-
 test('previous install receipts are independent from current download and install authority', { skip: noDisplay }, async () => {
   for (const [status, label] of [['installed', '上次更新已完成：9.9.9'], ['failed', '上次更新未完成：9.9.9'], ['pending', '上次更新结果尚未确认：9.9.9']]) {
     await mount({ ...idle, lastResult: { status, version: '9.9.9', error: 'PRIVATE_RECEIPT_ERROR' } });
@@ -202,15 +193,15 @@ test('missing release assets can be checked again and native install errors give
   assert.equal(await page.getByRole('button', { name: '安装并重启', exact: true }).count(), 0);
 });
 
-for (const language of languages) for (const theme of ['dark', 'light']) test(`updater ${language} ${theme} confirmation is readable and contained`, { skip: noDisplay }, async () => {
-  await mount(ready, language, theme);
-  await page.getByRole('button', { name: translate('安装并重启', language), exact: true }).click();
-  await page.getByRole('button', { name: translate('确认安装并重启', language), exact: true }).waitFor();
+for (const theme of ['dark', 'light']) test(`updater ${theme} confirmation is readable and contained`, { skip: noDisplay }, async () => {
+  await mount(ready, 'zh-CN', theme);
+  await page.getByRole('button', { name: translate('安装并重启', 'zh-CN'), exact: true }).click();
+  await page.getByRole('button', { name: translate('确认安装并重启', 'zh-CN'), exact: true }).waitFor();
   const overflow = await page.evaluate(() => [...document.querySelectorAll('.application-updates,.application-updates-heading,.application-update-confirm')]
     .filter(el => el.scrollWidth > el.clientWidth + 2).map(el => el.className));
-  assert.deepEqual(overflow, []); assert.equal(await page.evaluate(() => document.documentElement.lang), language); assert.deepEqual(errors, []);
-  if (['zh-CN', 'en', 'de'].includes(language)) {
+  assert.deepEqual(overflow, []); assert.equal(await page.evaluate(() => document.documentElement.lang), 'zh-CN'); assert.deepEqual(errors, []);
+  if (theme === 'dark') {
     const target = path.join(project, 'test-artifacts/application-updates-ui'); await mkdir(target, { recursive: true });
-    await page.screenshot({ path: path.join(target, `${language}-${theme}.png`) });
+    await page.screenshot({ path: path.join(target, `zh-CN-${theme}.png`) });
   }
 });

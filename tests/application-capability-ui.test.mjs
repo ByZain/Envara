@@ -7,7 +7,6 @@ import { build } from 'esbuild';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { supportsAttachedApplication, canDeleteApplicationData } from '../src/application-capability.mjs';
-import { translationCatalog } from '../src/i18n.mjs';
 
 let ApplicationsWorkspace, ApplicationDataPanel;
 before(async () => {
@@ -32,13 +31,11 @@ const renderApp = (value, extra) => renderToStaticMarkup(React.createElement(App
 const action = (html, text) => [...html.matchAll(/<button\b([^>]*)>([\s\S]*?)<\/button>/g)].find(match => match[2].endsWith(text))?.[1];
 const readiness = html => /<div class="routing-readiness"[^>]*>([\s\S]*?)<\/div>/.exec(html)?.[1];
 
-test('preview routing renders its repeated desktop requirement only once in every interface language', () => {
-  for (const [language, catalog] of Object.entries(translationCatalog)) {
-    const html = renderApp(app, { desktop: false, routing: { ready: false, message: '本地软件需要桌面应用。' }, t: key => catalog[key] ?? key });
-    const notice = readiness(html);
-    assert.ok(notice, language); assert.match(notice, /<strong>/, language);
-    assert.doesNotMatch(notice, /<span>/, language);
-  }
+test('preview routing renders its repeated desktop requirement only once', () => {
+  const html = renderApp(app, { desktop: false, routing: { ready: false, message: '本地软件需要桌面应用。' }, t: key => key });
+  const notice = readiness(html);
+  assert.ok(notice); assert.match(notice, /<strong>/);
+  assert.doesNotMatch(notice, /<span>/);
 });
 
 test('routing deduplicates only the same notice and retains detailed failures, fallback guidance and installation actions', () => {
@@ -117,13 +114,4 @@ test('file picker, next/save and existing app rows all use the same platform-awa
   assert.match(attachForm, /step !== "application" && error/);
   assert.match(source, /删除「\{value1\}」的应用数据？/);
   assert.match(source, /登录信息、设置与本地内容，无法恢复。软件本身和外部项目文件不受影响。/);
-});
-
-test('capability and application-data explanations are available in all nine languages', () => {
-  const keys = ['重试清理', '下一步', '未选择', '应用数据', '未生成应用数据', '没有应用数据', '暂不支持此软件的网络隔离', '暂不支持此软件的网络隔离。',
-    '此软件尚未生成境舱应用数据。', '应用数据没有全部清除，请退出这个软件后重试。', '删除「{value1}」的应用数据？',
-    '将删除此境舱内该软件的登录信息、设置与本地内容，无法恢复。软件本身和外部项目文件不受影响。',
-    '独立数据目录不等于系统沙箱；软件的硬件信息、系统定位与钥匙串不会被替换。'];
-  for (const [language, catalog] of Object.entries(translationCatalog))
-    for (const key of keys) assert.equal(typeof catalog[key], 'string', `${language}: ${key}`);
 });

@@ -8,7 +8,6 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
 import { _electron } from 'playwright-core';
 import electron from 'electron';
-import { languages } from '../shared/interface-languages.mjs';
 import { translate } from '../src/i18n.mjs';
 
 const noDisplay = process.platform === 'linux' && !process.env.DISPLAY;
@@ -84,14 +83,14 @@ test('production observation script runs in a real disposable Chromium document 
   assert.ok(proxyRequests.includes('ipwho.is:443'), 'the fixed browser fetch used the owned rejecting proxy');
 });
 
-test('runtime controls adapt to their container in nine languages without changing the check or workspace', { skip: noDisplay }, async () => {
+test('runtime controls adapt to their container without changing the check or workspace', { skip: noDisplay }, async () => {
   const before = await page.evaluate(() => window.calls.length);
-  for (const language of languages) for (const width of [320, 680]) {
-    await page.evaluate(({ language, width }) => {
-      window.language = language; document.querySelector('#root').style.width = `${width}px`; window.mount();
-    }, { language, width });
-    await page.waitForFunction(language => document.documentElement.lang === language, language);
-    await page.getByRole('button', { name: translate('核验当前运行状态', language), exact: true }).waitFor();
+  for (const width of [320, 680]) {
+    await page.evaluate(width => {
+      document.querySelector('#root').style.width = `${width}px`; window.mount();
+    }, width);
+    await page.waitForFunction(() => document.documentElement.lang === 'zh-CN');
+    await page.getByRole('button', { name: translate('核验当前运行状态'), exact: true }).waitFor();
     const layout = await page.locator('.runtime-verification').evaluate(element => {
       const bounds = element.getBoundingClientRect(), heading = element.querySelector('.runtime-verification-heading');
       return { direction: getComputedStyle(heading).flexDirection, viewport: innerWidth, overflow: element.scrollWidth > element.clientWidth + 1,
@@ -99,11 +98,11 @@ test('runtime controls adapt to their container in nine languages without changi
           const rect = control.getBoundingClientRect(); return rect.left >= bounds.left && rect.right <= bounds.right && control.scrollWidth <= control.clientWidth + 1;
         }) };
     });
-    assert.equal(layout.direction, width === 320 ? 'column' : 'row', `${language}: follows the container rather than the wide window`);
-    assert.ok(layout.viewport > 760); assert.equal(layout.overflow, false, language); assert.equal(layout.controlsInside, true, language);
+    assert.equal(layout.direction, width === 320 ? 'column' : 'row', `${width}: follows the container rather than the wide window`);
+    assert.ok(layout.viewport > 760); assert.equal(layout.overflow, false, String(width)); assert.equal(layout.controlsInside, true, String(width));
     const summary = page.locator('.runtime-verification-instructions > summary');
     await summary.focus(); assert.equal(await summary.evaluate(element => document.activeElement === element), true);
-    assert.equal(await summary.textContent(), translate('使用说明', language));
+    assert.equal(await summary.textContent(), translate('使用说明'));
   }
-  assert.equal(await page.evaluate(() => window.calls.length), before, 'layout and language changes do not start any backend operation');
+  assert.equal(await page.evaluate(() => window.calls.length), before, 'layout changes do not start any backend operation');
 });

@@ -73,10 +73,10 @@ function terminalEntryNetwork(context) {
   const proxyId = context?.proxyId ?? context?.managedRoute?.proxyId ?? null;
   if (proxyId != null) validId(proxyId);
   const managed = context?.managedProxy === true || Boolean(context?.managedRoute);
-  if (managed && (!proxy || !proxyId)) throw codeError('此终端的网络或浏览器配置已改变，请新建终端确认配置。', 'TERMINAL_ENTRY_CONTEXT_CHANGED');
+  if (managed && (!proxy || !proxyId)) throw codeError('所选网络当前不可用，请检查网络出口后重试。', 'TERMINAL_NETWORK_UNAVAILABLE');
   return { kind: proxy ? managed ? 'managed' : 'proxy' : 'direct', proxyId: proxy ? proxyId : null };
 }
-const entryContextChanged = () => codeError('此终端的网络或浏览器配置已改变，请新建终端确认配置。', 'TERMINAL_ENTRY_CONTEXT_CHANGED');
+const entryContextChanged = () => codeError('此终端关联的浏览器已改变，请新建终端确认配置。', 'TERMINAL_ENTRY_CONTEXT_CHANGED');
 const samePrivateProxy = (first, second) => JSON.stringify(checkedProxy(first)) === JSON.stringify(checkedProxy(second));
 
 function proxyURL(proxy) {
@@ -511,7 +511,6 @@ export class TerminalService {
   }
   async validateSavedTerminalContext(entry, context) {
     const actual = terminalEntryNetwork(context);
-    if (actual.kind !== entry.networkRef.kind || actual.proxyId !== entry.networkRef.proxyId) throw entryContextChanged();
     const browser = entry.kind === 'claude-code' ? entry.profileId : this.linkBrowser(entry.profileId) ?? entry.profileId;
     if (browser !== entry.browserProfileId) throw entryContextChanged();
     if (browser === 'system') {

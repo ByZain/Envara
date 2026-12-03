@@ -27,6 +27,7 @@ export function createDesktopWorkspaceTools({ dataDir, appVersion, platform, arc
     const terminal = getTerminal();
     combinations ??= createCombinations({ root: terminal.root, terminal,
       getProfile: async id => (await getService().snapshot()).profiles.find(profile => profile.id === id),
+      listProxyIds: async () => (await getService().snapshot()).proxies.map(proxy => proxy.id),
       ensureBrowser: id => getService().call('startProfile', { id }),
     });
     await combinations.ready;

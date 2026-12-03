@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import { NEW_CLAUDE_ACCOUNT, validClaudeAccountChoice, claudeAccountLabel, reconcileClaudeAccountChoice, claudeSessionForRequest, claudeInstallPresentation, claudeErrorMessage, validClaudeInstallationChoice, claudeInstallationOptions } from '../src/claude-account-choice.mjs';
 import { terminalSessionOptions } from '../src/terminal-session-choice.mjs';
 import { TerminalStreamStore } from '../src/terminal-state.mjs';
-import { translate, translationCatalog } from '../src/i18n.mjs';
 
 test('installation source is explicit only for a first install and cannot reuse another environment status', () => {
   const missing = { profileId: 'ph', status: 'ready', installed: false };
@@ -16,11 +15,6 @@ test('installation source is explicit only for a first install and cannot reuse 
   assert.throws(() => claudeInstallationOptions(missing, 'us', 'download'));
   assert.equal(claudeErrorMessage('CLAUDE_CODE_LOCAL_INSTALL_UNAVAILABLE'), '本机未找到可用的 Claude 原生安装，请选择下载独立安装。');
   assert.equal(claudeErrorMessage('未找到可复制的本机 Claude Code 官方原生安装，请检查本机安装或选择下载新版本。', 'CLAUDE_CODE_LOCAL_INSTALL_UNAVAILABLE'), '本机未找到可用的 Claude 原生安装，请选择下载独立安装。');
-});
-
-test('first-install choices and recovery copy exist in every interface language', () => {
-  const keys = ['下载独立安装（推荐）', '从本机 Claude 初始化', '只复制程序，登录档案仍独立。', '正在检查 Claude 安装…', '无法读取 Claude 安装状态，请重试。', '本机未找到可用的 Claude 原生安装，请选择下载独立安装。', '首次可下载或从本机初始化，之后复用境舱安装。'];
-  for (const [language, catalog] of Object.entries(translationCatalog)) for (const key of keys) assert.equal(typeof catalog[key], 'string', `${language}: ${key}`);
 });
 
 test('account choices remain bound to the loaded environment and require a real saved record or a new name', () => {
@@ -77,17 +71,10 @@ test('installer progress follows ordered events and cannot regress to a stale sn
   assert.equal(store.getSession('install').status, 'running');
 });
 
-test('Claude cleanup failures have fixed actionable copy in all nine interface languages', () => {
+test('Claude cleanup failures have fixed actionable copy', () => {
   const installation = 'Claude 安装临时文件清理未完成，请重试关闭会话。';
   assert.equal(claudeErrorMessage('CLAUDE_CODE_INSTALLATION_CLEANUP_FAILED'), installation);
   assert.equal(claudeErrorMessage('internal cleanup detail', 'CLAUDE_CODE_INSTALLATION_CLEANUP_FAILED'), installation);
-  for (const [language, catalog] of Object.entries(translationCatalog)) {
-    for (const key of [installation, 'Claude 会话临时文件清理未完成，请重试关闭会话。']) {
-      assert.equal(typeof catalog[key], 'string', `${language}: ${key}`);
-      assert(catalog[key].trim());
-      if (language !== 'zh-CN') assert.notEqual(catalog[key], key, language);
-    }
-  }
 });
 
 test('Keychain failures explain recovery without displaying native details', () => {
@@ -110,21 +97,4 @@ test('Keychain failures explain recovery without displaying native details', () 
     assert.equal(claudeErrorMessage(code), unavailable, code);
   }
   assert.equal(claudeErrorMessage('Unrelated failure'), 'Unrelated failure');
-});
-
-test('all Keychain recovery messages are translated in all nine interface languages', () => {
-  const codes = ['INVALID_ARGUMENT', 'UNSAFE_PATH', 'BUSY', 'MISSING', 'LOCKED', 'UNAVAILABLE',
-    'EXISTING_SELECTION', 'PREPARATION_FAILED', 'HOST_CHANGED', 'HOST_CHECK_FAILED', 'CLEANUP_FAILED', 'RESOURCE_INVALID',
-    'PROTOCOL_ERROR', 'TIMEOUT', 'FUTURE_FAILURE'].map(suffix => `CLAUDE_KEYCHAIN_${suffix}`);
-  assert.equal(Object.keys(translationCatalog).length, 9);
-  for (const code of codes) {
-    const message = claudeErrorMessage('private native detail', code);
-    for (const [language, catalog] of Object.entries(translationCatalog)) {
-      assert.equal(typeof catalog[message], 'string', `${language}: ${code}`);
-      assert(catalog[message].trim(), `${language}: ${code}`);
-      assert(!catalog[message].includes('CLAUDE_KEYCHAIN_'), `${language}: ${code}`);
-      assert.equal(translate(message, language), catalog[message], `${language}: secondary ${code}`);
-      if (language !== 'zh-CN') assert.notEqual(catalog[message], message, `${language}: ${code}`);
-    }
-  }
 });

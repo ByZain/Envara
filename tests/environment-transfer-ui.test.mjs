@@ -4,7 +4,6 @@ import { readFile } from 'node:fs/promises';
 import { runInNewContext } from 'node:vm';
 import { browserExportActive, environmentTransferModalPending, importedDataLabel, cancelEnvironmentImportModal } from '../src/environment-transfer-ui.mjs';
 import { discardPendingEnvironmentImport } from '../electron/environment-import-lifecycle.mjs';
-import { translationCatalog } from '../src/i18n.mjs';
 
 test('only an active browser or its own start/stop blocks the browser export state', () => {
   for (const status of ['starting', 'running', 'stopping', 'closing']) assert.equal(browserExportActive({ id: 'browser_1', status }), true, status);
@@ -58,10 +57,9 @@ test('import password and mapping views retain their exact pending reservation u
   for (const modal of [null, { type: 'editProfile' }, { type: 'exportData' }, { type: 'importPassword' }]) assert.equal(environmentTransferModalPending(modal, new Set()), false);
 });
 
-test('decrypted manifest scope determines the displayed category and all categories are translated', () => {
+test('decrypted manifest scope determines the displayed category', () => {
   for (const [scope, label] of [['browser', '浏览器'], ['terminal', '终端'], ['application', '附加软件'], ['environment', '环境'], [undefined, '环境'], [null, '环境'], ['unknown', '导入数据']]) {
     assert.equal(importedDataLabel(scope), label);
-    for (const [language, catalog] of Object.entries(translationCatalog)) assert.equal(typeof catalog[label], 'string', `${language}/${label}`);
   }
 });
 

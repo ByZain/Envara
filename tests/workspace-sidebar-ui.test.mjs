@@ -6,7 +6,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
 import { _electron } from 'playwright-core';
-import { languages, translate } from '../src/i18n.mjs';
+import { translate } from '../src/i18n.mjs';
 
 // Actual sidebar/navigation state and CSS in a disposable hidden renderer.
 // Production main, IPC, accounts, terminals and personal browsers are not used.
@@ -195,8 +195,9 @@ test('denied localStorage reads and writes preserve interactive navigation witho
   }
 });
 
-test('all nine languages keep icon hit targets and three columns within wide and narrow desktop layouts in both themes', { skip: noDisplay }, async () => {
-  for (const language of languages) for (const theme of ['light', 'dark']) {
+test('icon hit targets and three columns stay within wide and narrow desktop layouts in both themes', { skip: noDisplay }, async () => {
+  const language = 'zh-CN';
+  for (const theme of ['light', 'dark']) {
     await mount({ language, theme });
     assert.deepEqual(await page.locator('.sidebar .nav-item').evaluateAll(items => items.map(item => item.getAttribute('aria-label'))), labels.map(label => translate(label, language)));
     const ssh = page.getByRole('button', { name: translate('SSH 连接', language), exact: true });

@@ -7,7 +7,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
 import { _electron } from 'playwright-core';
 import electron from 'electron';
-import { languages, translate } from '../src/i18n.mjs';
+import { translate } from '../src/i18n.mjs';
 import { componentVersionSnapshot } from '../shared/component-versions.mjs';
 
 const noDisplay = process.platform === 'linux' && !process.env.DISPLAY;
@@ -138,8 +138,9 @@ test('workspace saves a work combination and opens its returned session in the t
   assert.equal(await page.locator('.app-shell.terminal-workspace').count(), 1); await healthy();
 });
 
-test('settings fills the workspace and adapts every language to wide and narrow windows', { skip: noDisplay }, async () => {
-  for (const language of languages) for (const theme of ['dark', 'light']) {
+test('settings fills the workspace and adapts to wide and narrow windows', { skip: noDisplay }, async () => {
+  const language = 'zh-CN';
+  for (const theme of ['dark', 'light']) {
     const value = snapshot(language, theme);
     value.system.dataDir = '/synthetic/' + 'long-workspace-directory-'.repeat(8);
     await page.evaluate(value => window.mountWorkspaceTools(value), value);
@@ -177,10 +178,11 @@ test('settings fills the workspace and adapts every language to wide and narrow 
   }
 });
 
-test('settings shows verified PF installation without a runtime warning in nine languages and both appearances', { skip: noDisplay }, async () => {
+test('settings shows verified PF installation without a runtime warning in both appearances', { skip: noDisplay }, async () => {
   const output = path.join(project, 'test-artifacts/pf-component-ui');
   await mkdir(output, { recursive: true });
-  for (const language of languages) for (const theme of ['dark', 'light']) {
+  const language = 'zh-CN';
+  for (const theme of ['dark', 'light']) {
     await mount(language, theme, pfComponents());
     await nav('设置', language);
     const routing = page.locator('.component-version-card').filter({ hasText: 'Envara · PF' });
@@ -284,15 +286,16 @@ test('settings exports support data, explains component impact and preserves rec
   await noHorizontalOverflow('settings lifecycle'); await healthy();
 });
 
-for (const language of languages) for (const theme of ['dark', 'light']) test(`workspace tools preserve ${language} ${theme} settings and environment layout`, { skip: noDisplay }, async () => {
-  await page.setViewportSize({ width: language === 'de' ? 1040 : 1280, height: 900 });
+for (const theme of ['dark', 'light']) test(`workspace tools preserve ${theme} settings and environment layout`, { skip: noDisplay }, async () => {
+  const language = 'zh-CN';
+  await page.setViewportSize({ width: 1280, height: 900 });
   await mount(language, theme);
   await page.locator('.work-combinations > summary').click();
   await page.getByRole('button', { name: translate('保存工作组合', language), exact: true }).click();
   await noHorizontalOverflow(`${language} ${theme} environment`);
   assert.equal(await page.locator('.detail-panel').count(), 1);
   const output = path.join(project, 'test-artifacts/workspace-tools-ui');
-  if (['zh-CN', 'en', 'de'].includes(language)) { await mkdir(output, { recursive: true }); await page.screenshot({ path: path.join(output, `${language}-${theme}-environment.png`) }); }
+  if (theme === 'dark') { await mkdir(output, { recursive: true }); await page.screenshot({ path: path.join(output, `zh-CN-${theme}-environment.png`) }); }
   await nav('设置', language); await page.locator('.component-version-card').first().waitFor();
   await page.locator('.component-version-card').filter({ hasText: 'CloakBrowser' }).locator('summary').click();
   await page.locator('.cache-maintenance > summary').click();
@@ -301,6 +304,6 @@ for (const language of languages) for (const theme of ['dark', 'light']) test(`w
   await noHorizontalOverflow(`${language} ${theme} settings`);
   assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), theme);
   assert.equal(await page.evaluate(() => document.documentElement.lang), language);
-  if (['zh-CN', 'en', 'de'].includes(language)) { await page.locator('.component-versions').scrollIntoViewIfNeeded(); await page.screenshot({ path: path.join(output, `${language}-${theme}-settings.png`) }); }
+  if (theme === 'dark') { await page.locator('.component-versions').scrollIntoViewIfNeeded(); await page.screenshot({ path: path.join(output, `zh-CN-${theme}-settings.png`) }); }
   await healthy();
 });

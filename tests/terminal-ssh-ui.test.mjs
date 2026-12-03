@@ -6,7 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { _electron } from 'playwright-core';
-import { languages, translate, translationCatalog } from '../src/i18n.mjs';
+import { translate } from '../src/i18n.mjs';
 
 // Real renderer/components, mocked IPC only: no shell, SSH, key picker,
 // environment data or production Electron main process is started.
@@ -144,8 +144,6 @@ after(async () => {
       await page.screenshot({ path: path.join(screenshotRoot, 'zh-CN-saved-password.png') });
       await workspace.getByRole('button', { name: '忘记密码', exact: true }).click();
       await page.screenshot({ path: path.join(screenshotRoot, 'zh-CN-forget-password.png') });
-      await open({ language: 'de' });
-      await page.screenshot({ path: path.join(screenshotRoot, 'de-add-connection.png') });
     }
   } finally {
     try { await desktop?.close(); }
@@ -232,7 +230,8 @@ test('saved-host authorization refusals stay localized without exposing raw diag
     ['SSH_HOST_CONFIRMATION_REQUIRED', '请核对并确认主机指纹。'],
     ['SSH_HOST_KEY_CONFIRMATION_REQUIRED', '请核对并确认主机指纹。'],
   ];
-  for (const language of languages) for (const [code, message] of failures) {
+  const language = 'zh-CN';
+  for (const [code, message] of failures) {
     const dialog = await open({ language, prepareFailure: { code } });
     await dialog.getByLabel(translate('主机', language), { exact: true }).fill('unavailable-fixture.invalid');
     await dialog.getByLabel(translate('用户名', language), { exact: true }).fill('fixture');
@@ -303,13 +302,9 @@ test('browser preview shows the dedicated SSH page without requesting desktop au
   assert.deepEqual(await permittedCalls(), []);
 });
 
-test('all nine languages show the new setup, discovery, empty state and standard command', { skip: noDisplay }, async () => {
-  for (const language of languages) {
-    for (const message of ['连接固定使用所选线路，失败不会切换。', '连接线路', '主机指纹（首次探测，尚未确认）', '我已核对并信任此主机指纹', '我已核对密钥并信任此主机指纹', '密码由系统加密保存在本机，重启后仍可使用。', '使用说明', '连接详情', '先结束此环境的终端会话，再修改连接。', '暂无已保存主机', '添加连接', '搜索 SSH 主机', '选择环境', '选择一个环境', '选择主机以查看连接详情。', 'SSH 连接需要境舱桌面应用。', '未找到匹配的主机']) {
-      assert.ok(Object.hasOwn(translationCatalog[language], message), `${language}: missing ${message}`);
-      assert.equal(typeof translationCatalog[language][message], 'string');
-      assert.ok(translationCatalog[language][message].trim(), `${language}: empty ${message}`);
-    }
+test('the SSH setup, discovery, empty state and standard command render', { skip: noDisplay }, async () => {
+  const language = 'zh-CN';
+  {
     let dialog = await open({ language });
     assert.equal(await dialog.getByLabel(translate('连接线路', language), { exact: true }).getByRole('option', { name: translate('本机网络', language), exact: true }).count(), 1, language);
     assert.equal(await dialog.getByText(translate('暂无已保存主机', language), { exact: true }).isVisible(), true, language);
@@ -738,12 +733,9 @@ test('an active terminal discards a late host-preparation authorization instead 
   assert.equal(await permittedCalls().then(methods => methods.includes('saveTerminalSshConnection')), false);
 });
 
-test('all nine languages translate password selection, privacy, trust and locked connection state', { skip: noDisplay }, async () => {
-  for (const language of languages) {
-    for (const message of ['密码由系统加密保存在本机，重启后仍可使用。', '密码使用系统加密保存在本机，不会写入命令或提供给 Claude。结束会话、线路停止或退出应用会关闭连接，但不会删除已保存的密码。', '密码已保存', '已保存的密码暂不可用', '此连接尚未保存密码。重新提供一次后，重启应用仍可使用。', '已保存的密码暂不可用，请检查系统凭据存储或重新提供密码。', '系统密码存储不可用，密码未保存。请检查后重试。', '忘记密码', '确认忘记', '仅删除此连接保存的密码，连接配置和主机指纹会保留。', '无法忘记密码，请重试。', '仅移除此环境的连接配置及已保存的密码。']) {
-      assert.ok(Object.hasOwn(translationCatalog[language], message), `${language}: missing ${message}`);
-      assert.ok(translationCatalog[language][message].trim(), `${language}: empty ${message}`);
-    }
+test('password selection, privacy, trust and locked connection state render', { skip: noDisplay }, async () => {
+  const language = 'zh-CN';
+  {
     const dialog = await open({ language, connections: [passwordConnection], create: false });
     assert.equal(await dialog.getByText(translate('需先提供密码，不会切换线路。', language), { exact: true }).count(), 1, language);
     await dialog.getByRole('button', { name: translate('添加连接', language), exact: true }).click();

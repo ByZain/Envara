@@ -6,7 +6,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
 import { _electron } from 'playwright-core';
-import { languages, translate } from '../src/i18n.mjs';
+import { translate } from '../src/i18n.mjs';
 
 // Real independent-window and SSH UI, synthetic metadata and a stub dock.
 // No Envara main, PTY, host trust files, credentials or external connections.
@@ -120,8 +120,9 @@ test('independent SSH tabs retain the existing dock, initial request and in-use 
   assert.deepEqual(errors, []);
 });
 
-test('nine-language independent headers stay compact and the dock fills the remaining height in both themes', { skip: noDisplay }, async () => {
-  for (const language of Object.keys(languages)) for (const theme of ['light', 'dark']) {
+test('independent headers stay compact and the dock fills the remaining height in both themes', { skip: noDisplay }, async () => {
+  const language = 'zh-CN';
+  for (const theme of ['light', 'dark']) {
     const name = `${language} · ${'Demonstration workspace '.repeat(15)}`;
     await mount({ language, theme, name });
     for (const width of [640, 1120]) {

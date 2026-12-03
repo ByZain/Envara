@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { ProxyCompatibilityDetails, proxyCompatibilityPresentation } from '../src/proxy-compatibility.mjs';
-import { languages, translationCatalog, translate } from '../src/i18n.mjs';
+import { translate } from '../src/i18n.mjs';
 
 const snapshot = overrides => ({ enabled: true, recoveredConnections: 2, failedConnections: 1, lastErrorCode: null, lastUpstreamStatus: null, ...overrides });
 const render = (compatibility, language = 'zh-CN') => renderToStaticMarkup(React.createElement(ProxyCompatibilityDetails, {
@@ -63,19 +63,16 @@ test('only safe counters and integer HTTP status codes are displayed without coe
   for (const status of [100, 407, 429, 599]) assert.ok(render(snapshot({ lastUpstreamStatus: status })).includes(`代理响应：${status}`));
 });
 
-test('the actual diagnostics component renders its complete translated copy in all nine languages', () => {
+test('the actual diagnostics component renders its complete source copy', () => {
   const keys = ['连接诊断', '兼容恢复 {recovered} 次 · 未完成 {failed} 次', '代理响应：{status}', ...Object.values(errors), '兼容连接未完成，请检查线路后重试。'];
-  assert.equal(languages.length, 9);
-  for (const language of languages) {
-    for (const key of keys) assert.ok(Object.hasOwn(translationCatalog[language], key), `${language}: ${key}`);
-    for (const code of [...Object.keys(errors), 'UNKNOWN']) {
-      const html = render(snapshot({ lastErrorCode: code, lastUpstreamStatus: 407 }), language);
-      assert.ok(html.includes(translate('连接诊断', language)));
-      const message = errors[code] || '兼容连接未完成，请检查线路后重试。';
-      const escaped = renderToStaticMarkup(React.createElement('span', null, translate(message, language))).replace(/^<span>|<\/span>$/g, '');
-      assert.ok(html.includes(escaped), `${language}: ${code}`);
-      assert.ok(html.includes('407'));
-      assert.doesNotMatch(html, /\{recovered\}|\{failed\}|\{status\}/);
-    }
+  for (const key of keys) assert.equal(typeof translate(key), 'string', key);
+  for (const code of [...Object.keys(errors), 'UNKNOWN']) {
+    const html = render(snapshot({ lastErrorCode: code, lastUpstreamStatus: 407 }));
+    assert.ok(html.includes(translate('连接诊断')));
+    const message = errors[code] || '兼容连接未完成，请检查线路后重试。';
+    const escaped = renderToStaticMarkup(React.createElement('span', null, translate(message))).replace(/^<span>|<\/span>$/g, '');
+    assert.ok(html.includes(escaped), code);
+    assert.ok(html.includes('407'));
+    assert.doesNotMatch(html, /\{recovered\}|\{failed\}|\{status\}/);
   }
 });

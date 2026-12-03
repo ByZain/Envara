@@ -19,8 +19,7 @@ import { safeNotionTrial, notionTrialLocksConfiguration, applyNotionTrialOperati
 import { useI18n } from "./i18n.jsx";
 import { useAppearance } from "./appearance.jsx";
 import { linkBrowsersFor as linkBrowsersOf, linkBrowserChoice } from "./link-browser.mjs";
-import { LanguageWelcome } from "./LanguageWelcome.jsx";
-import { languageOptions, localeForInterfaceLanguage } from "../shared/interface-languages.mjs";
+import { localeForInterfaceLanguage } from "../shared/interface-languages.mjs";
 import { BrowserWorkspace } from "./BrowserWorkspace.jsx";
 import { ApplicationsWorkspace, ContextDetail, EnvironmentOverview, MonitorWorkspace } from "./workspace-pages.jsx";
 import { supportsAttachedApplication } from "./application-capability.mjs";
@@ -50,10 +49,8 @@ const initialSnapshot = {
 
 export function App() {
   const route = new URLSearchParams(window.location.search);
-  const { phase } = useI18n();
   if (route.get("view") === "terminal") return <TerminalWindowApp profileId={route.get("profileId")} sessionId={route.get("sessionId")} />;
-  const initializing = phase !== "ready";
-  return <><div className="workspace-content" inert={initializing ? true : undefined} aria-hidden={initializing ? true : undefined}><WorkspaceApp /></div><LanguageWelcome /></>;
+  return <div className="workspace-content"><WorkspaceApp /></div>;
 }
 
 // An automatic recovery stores a newer egress result on the proxy itself;
@@ -70,10 +67,7 @@ function WorkspaceApp() {
   const [sidebarCollapsed, setSidebarCollapsed] = useSidebarPreference();
   const {
     t,
-    language,
-    setLanguage,
-    saving: savingLanguage,
-    phase: languagePhase
+    language
   } = useI18n();
   const [snapshot, setSnapshot] = useState(initialSnapshot),
     [loading, setLoading] = useState(true),
@@ -179,7 +173,6 @@ function WorkspaceApp() {
   }, [toast]);
   useEffect(() => {
     const onKey = event => {
-      if (languagePhase !== "ready") return;
       if ((event.metaKey || event.ctrlKey) && event.key === "k" && !modal && !event.target?.closest?.(".terminal-dock")) {
         event.preventDefault();
         setPage("profiles");
@@ -190,7 +183,7 @@ function WorkspaceApp() {
     };
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
-  }, [modal, languagePhase]);
+  }, [modal]);
   const closeModal = useCallback(async () => {
     if (pendingRef.current.has("attachApplication:")) return;
     if (environmentTransferModalPending(modalRef.current, pendingRef.current)) return;
@@ -834,7 +827,7 @@ function WorkspaceApp() {
       })} onShowApplicationWindow={application => perform("showApplicationWindow", { id: application.id })} onInstall={() => perform("setupApplicationRouting", { activate: true })} pending={pending} t={t} desktop={api.isDesktop} />}
       {page === "proxies" && <div className="page-content">{!api.isDesktop && <div className="section-note"><ShieldCheck size={18} /><span>{t("真实出口识别需要境舱桌面应用。")}</span></div>}{proxies.length ? <div className="proxy-table"><div className="proxy-grid table-head"><span>{t("网络出口")}</span><span>{t("服务器")}</span><span>{t("实际出口")}</span><span>{t("操作")}</span></div>{proxies.map(proxy => <div className="proxy-grid proxy-row" key={proxy.id}><div className="proxy-name"><div className="proxy-icon"><GlobeHemisphereWest size={20} /></div><div><strong>{proxy.name}</strong><small>{t("关联环境：{count}", { count: profiles.filter(profile => profile.proxyId === proxy.id).length })}{snapshot.groups?.some(group => group.proxyId === proxy.id) && t(" · 绑定分组：{count}", {
                     count: snapshot.groups.filter(group => group.proxyId === proxy.id).length
-                  })}</small>{proxy.location?.confirmed && proxy.location.mode === "ip" && proxy.location.referenceLocation && <small title={t("仅供参考，可手动调整。")}>{t("附近地址")}: {proxy.location.referenceLocation.label}</small>}</div></div><div className="proxy-server"><span className="server-address">{proxy.host}:{proxy.port}</span><span className="protocol-tag">{protocolLabel(proxy.protocol)}</span></div><NetworkResult compact showDiagnostics={false} network={proxyTests[proxy.id]?.checking ? null : latestNetwork(proxyTests[proxy.id], proxy.network)} checking={proxyTests[proxy.id]?.checking} runtime={proxy.runtime} /><div className="row-actions"><Button onClick={() => checkProxy(proxy)} disabled={!api.isDesktop || proxyTests[proxy.id]?.checking} title={api.isDesktop ? t("识别实际网络出口") : t("出口识别需要桌面应用")}>{t("识别")}</Button><IconButton icon={PencilSimple} label={t("编辑网络出口")} onClick={() => setModal({
+                  })}</small>{proxy.location?.confirmed && proxy.location.mode === "ip" && proxy.location.referenceLocation && <small title={t("仅供参考，可手动调整。")}>{t("附近地址")}: {proxy.location.referenceLocation.label}</small>}</div></div><div className="proxy-server"><span className="server-address">{proxy.host}:{proxy.port}</span><span className="protocol-tag">{protocolLabel(proxy.protocol)}</span></div><NetworkResult compact showDiagnostics={false} network={proxyTests[proxy.id]?.checking ? null : latestNetwork(proxyTests[proxy.id], proxy.network)} checking={proxyTests[proxy.id]?.checking} runtime={proxy.runtime} lastNetwork={proxy.lastNetwork} /><div className="row-actions"><Button onClick={() => checkProxy(proxy)} disabled={!api.isDesktop || proxyTests[proxy.id]?.checking} title={api.isDesktop ? t("识别实际网络出口") : t("出口识别需要桌面应用")}>{t("识别")}</Button><IconButton icon={PencilSimple} label={t("编辑网络出口")} onClick={() => setModal({
                 type: "editProxy",
                 proxy
               })} /><IconButton icon={Trash} label={t("删除网络出口")} onClick={() => setModal({
@@ -857,7 +850,7 @@ function WorkspaceApp() {
           <div className="settings-column">
             <section className="settings-section">
         <div className="section-heading first"><h2>{t("偏好设置")}</h2></div>
-        <div className="settings-card settings-rows"><div className="settings-row"><div><strong>{t("界面外观")}</strong></div><select className="appearance-select" value={appearance} disabled={savingAppearance} onChange={event => void setAppearance(event.target.value).catch(() => setToast({ type: "error", message: t("无法保存外观，请重试。") }))} aria-label={t("界面外观")}><option value="system">{t("跟随系统")}</option><option value="light">{t("浅色")}</option><option value="dark">{t("深色")}</option></select></div><div className="settings-row"><div><strong>{t("界面语言")}</strong></div><select className="language-select" value={language} disabled={savingLanguage} onChange={event => void setLanguage(event.target.value).catch(() => setToast({ type: "error", message: t("无法保存语言，请重试。") }))} aria-label={t("界面语言")}>{languageOptions.map(option => <option key={option.code} value={option.code} lang={option.code}>{option.nativeName}</option>)}</select></div><div className="settings-row"><div><strong>{t("退出时关闭浏览器")}</strong></div><input type="checkbox" className="row-checkbox" aria-label={t("退出时关闭浏览器")} checked={snapshot.settings?.closeBrowsersOnExit !== false} onChange={event => perform("saveSettings", {
+        <div className="settings-card settings-rows"><div className="settings-row"><div><strong>{t("界面外观")}</strong></div><select className="appearance-select" value={appearance} disabled={savingAppearance} onChange={event => void setAppearance(event.target.value).catch(() => setToast({ type: "error", message: t("无法保存外观，请重试。") }))} aria-label={t("界面外观")}><option value="system">{t("跟随系统")}</option><option value="light">{t("浅色")}</option><option value="dark">{t("深色")}</option></select></div><div className="settings-row"><div><strong>{t("退出时关闭浏览器")}</strong></div><input type="checkbox" className="row-checkbox" aria-label={t("退出时关闭浏览器")} checked={snapshot.settings?.closeBrowsersOnExit !== false} onChange={event => perform("saveSettings", {
               settings: {
                 ...snapshot.settings,
                 closeBrowsersOnExit: event.target.checked

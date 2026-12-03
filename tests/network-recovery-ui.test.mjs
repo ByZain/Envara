@@ -6,7 +6,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
 import { _electron } from 'playwright-core';
-import { languages, translate } from '../src/i18n.mjs';
+import { translate } from '../src/i18n.mjs';
 
 // Exercise the production WorkspaceApp in an owned Electron renderer. Network
 // events and IPC replies are controlled fixtures; host networking is unchanged.
@@ -215,23 +215,24 @@ test('diagnostics preserve earlier failures and keep unobserved stages distinct 
 });
 
 test('a refused manual retry stays actionable without changing saved data', { skip: noDisplay }, async () => {
-  const value = { ...withRecovery('waiting', 10), settings: { ...snapshot().settings, language: 'en' } };
+  const value = { ...withRecovery('waiting', 10), settings: { ...snapshot().settings, language: 'zh-CN' } };
   await open(value);
   await page.evaluate(() => { window.networkRetryFailure = true; });
   try {
-    const button = page.getByRole('button', { name: translate('立即重试', 'en'), exact: true });
+    const button = page.getByRole('button', { name: translate('立即重试'), exact: true });
     await button.click();
-    await page.getByText(translate('无法开始网络重检，请重试。', 'en'), { exact: true }).waitFor();
+    await page.getByText(translate('无法开始网络重检，请重试。'), { exact: true }).waitFor();
     assert.equal(await button.isEnabled(), true);
     assert.deepEqual(await page.evaluate(() => window.networkFixture), value);
   } finally { await page.evaluate(() => { window.networkRetryFailure = false; }); }
 });
 
-test('network diagnostics and recovery remain readable across nine languages and both themes', { skip: noDisplay }, async () => {
+test('network diagnostics and recovery remain readable in both themes', { skip: noDisplay }, async () => {
   const artifacts = path.join(project, 'test-artifacts/network-status-ui');
   await mkdir(artifacts, { recursive: true });
-  for (const language of languages) for (const theme of ['dark', 'light']) {
-    await desktop.browserWindow(page).then(window => window.evaluate((win, size) => win.setSize(size.width, size.height), { width: language === 'de' ? 960 : 1280, height: 900 }));
+  for (const theme of ['dark', 'light']) {
+    const language = 'zh-CN';
+    await desktop.browserWindow(page).then(window => window.evaluate((win, size) => win.setSize(size.width, size.height), { width: 1280, height: 900 }));
     const value = { ...withRecovery('waiting', 8), proxies: [{ ...proxy, network: { ok: false, scope: 'egress', errorCode: 'NETWORK_TIMEOUT', diagnostics: { version: 1, attempts: [diagnostics.attempts[0], { ...diagnostics.attempts[0], source: 'ipapi.co' }] } } }],
       settings: { ...snapshot().settings, language, appearance: theme } };
     const row = await open(value);
@@ -240,11 +241,11 @@ test('network diagnostics and recovery remain readable across nine languages and
     await retry.waitFor();
     await row.getByText(translate('连接超时', language), { exact: true }).first().waitFor();
     await row.locator('.network-diagnostics > summary').click();
-    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true, `${language}/${theme}: page fits`);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true, `${theme}: page fits`);
     for (const target of [retry, row.locator('.network-diagnostic-content')]) {
-      assert.equal(await target.evaluate(element => element.scrollWidth <= element.clientWidth + 1), true, `${language}/${theme}: content fits`);
+      assert.equal(await target.evaluate(element => element.scrollWidth <= element.clientWidth + 1), true, `${theme}: content fits`);
     }
-    assert.equal(await retry.evaluate(element => { const box = element.getBoundingClientRect(); const hit = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2); return element === hit || element.contains(hit); }), true, `${language}/${theme}: retry remains clickable`);
-    if (language === 'zh-CN' || language === 'en') await page.screenshot({ path: path.join(artifacts, `${language}-${theme}.png`) });
+    assert.equal(await retry.evaluate(element => { const box = element.getBoundingClientRect(); const hit = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2); return element === hit || element.contains(hit); }), true, `${theme}: retry remains clickable`);
+    await page.screenshot({ path: path.join(artifacts, `${language}-${theme}.png`) });
   }
 });

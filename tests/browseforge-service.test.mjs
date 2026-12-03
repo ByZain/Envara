@@ -607,11 +607,57 @@ test('confirmed node launch refuses a failed fresh egress even when the legacy p
   await service.resolveWorkspaceContext(profile.id);
   networkProbe.transport = async () => { throw new Error('offline fixture'); };
   await assert.rejects(service.resolveWorkspaceContext(profile.id, { force: true }), { code: 'NETWORK_LOCATION_NOT_VERIFIED' });
+  await assert.rejects(service.call('startProfile', { id: profile.id }), { code: 'NETWORK_LOCATION_NOT_VERIFIED' });
   assert.equal(client.sessions.length, 0); assert.equal((await service.snapshot()).profiles[0].network.ok, false);
   assert.equal(service.workspaceContexts.get(profile.id).geolocation, null);
   const failed = (await service.snapshot()).profiles[0];
-  assert.equal(failed.resolvedTimezone, null); assert.equal(failed.timezoneSource, null);
+  assert.equal(failed.resolvedTimezone, preview.network.timezone); assert.equal(failed.timezoneSource, 'proxy-egress');
+  assert.equal(failed.networkStale, true); assert.ok(failed.lastMeasuredAt);
   assert.equal(failed.selectedLocation.timezone, preview.network.timezone, 'saved selection remains available for editing without becoming a verified runtime result');
+});
+
+test('a stale fixed-timezone launch never reuses the retained measured locale or geolocation', async (t) => {
+  let online = true;
+  const measured = { ...networkGeo, country: 'Japan', country_code: 'JP', region: 'Tokyo', city: 'Tokyo', latitude: 35.6, longitude: 139.7, timezone: { id: 'Asia/Tokyo' } };
+  const networkProbe = new ProxyNetworkProbe({ transport: async () => { if (!online) throw new Error('fixture offline'); return structuredClone(measured); } });
+  const { service } = await fixture(t, { networkProbe });
+  const proxy = await savedProxy(service);
+  const profile = await create(service, { proxyId: proxy.id, timezone: 'America/New_York', locale: '' });
+  const fresh = await service.resolveWorkspaceContext(profile.id);
+  assert.equal(fresh.timezone, 'America/New_York'); assert.equal(fresh.locale, 'ja-JP');
+  assert.deepEqual(fresh.geolocation, { latitude: 35.6, longitude: 139.7, accuracy: 50000 });
+
+  online = false;
+  const stale = await service.resolveWorkspaceContext(profile.id, { force: true });
+  assert.equal(stale.stale, true);
+  assert.equal(stale.timezone, 'America/New_York'); assert.equal(stale.timezoneSource, 'manual');
+  assert.equal(stale.locale, null, 'the retained measured locale never becomes a launch value');
+  assert.equal(stale.geolocation, null);
+  assert.equal(stale.network.ok, false);
+
+  // Retained values remain available only for display in the stored context.
+  const displayed = (await service.snapshot()).profiles[0];
+  assert.equal(displayed.resolvedTimezone, 'America/New_York');
+  assert.equal(displayed.resolvedLocale, 'ja-JP');
+  assert.deepEqual(displayed.geolocation, { latitude: 35.6, longitude: 139.7, accuracy: 50000 });
+  assert.equal(displayed.networkStale, true);
+});
+
+test('a network change does not mark a direct profile context stale', async (t) => {
+  const networkProbe = new ProxyNetworkProbe({ transport: async () => structuredClone(networkGeo) });
+  const { service } = await fixture(t, { networkProbe });
+  const profile = await create(service, { proxyId: null, timezone: '', locale: '' });
+  const resolved = await service.resolveWorkspaceContext(profile.id);
+  assert.equal(resolved.stale, false); assert.equal(resolved.network.ok, true);
+  const context = service.workspaceContexts.get(profile.id);
+  assert.equal(context.proxied, false);
+
+  await service.recoverNetwork();
+  const afterChange = service.workspaceContexts.get(profile.id);
+  assert.equal(afterChange.proxied, false);
+  assert.equal(afterChange.stale, false);
+  assert.equal(afterChange.network, null);
+  assert.equal((await service.snapshot()).profiles[0].networkStale, false);
 });
 
 test('same node moving to another region blocks resolve and browser launch while same-region IP rotation preserves confirmation', async (t) => {
@@ -634,7 +680,8 @@ test('same node moving to another region blocks resolve and browser launch while
       await assert.rejects(service.resolveWorkspaceContext(profile.id), { code: 'NETWORK_LOCATION_RECONFIRM_REQUIRED' });
       await assert.rejects(service.call('startProfile', { id: profile.id }), { code: 'NETWORK_LOCATION_RECONFIRM_REQUIRED' });
       assert.equal(client.sessions.length, 0);
-      assert.equal(service.workspaceContexts.get(profile.id).geolocation, null);
+      assert.deepEqual(service.workspaceContexts.get(profile.id).geolocation, first.geolocation);
+      assert.equal((await service.snapshot()).profiles[0].networkStale, true);
       assert.match(service.workspaceContexts.get(profile.id).networkLastError, /重新检测并确认/);
       assert.deepEqual((await service.store.read()).proxies[0], original);
     }
@@ -952,7 +999,7 @@ test('AnyTLS location preview uses an owned authenticated route and releases onl
   assert.equal(managed.releases.length, 2); assert.equal(managed.wires.size, 1); assert.equal(managed.wires.has(saved.id), true);
 });
 
-test('managed core death cannot refill a resolved timezone from the saved network selection', async (t) => {
+test('managed core death retains the last measured context as stale instead of refilling it from the saved selection', async (t) => {
   const managed = managedProxyFixture();
   const originalProbe = managed.networkProbe.probe.bind(managed.networkProbe);
   managed.networkProbe.probe = async (...args) => ({ ...(await originalProbe(...args)), scope: 'egress', countryCode: 'JP', country: 'Japan', geolocation: { latitude: 35.6, longitude: 139.7, accuracy: 50000 } });
@@ -961,12 +1008,82 @@ test('managed core death cannot refill a resolved timezone from the saved networ
   const preview = await service.call('previewProxyNetwork', { proxy: draft });
   const selected = (await service.call('saveProxy', { proxy: { ...draft, location: { mode: 'ip', confirmed: true } }, locationPreviewToken: preview.locationPreviewToken })).proxies[0];
   const profile = await create(service, { proxyId: selected.id, timezone: 'America/New_York' });
-  await service.resolveWorkspaceContext(profile.id);
+  const measured = await service.resolveWorkspaceContext(profile.id);
   assert.equal((await service.snapshot()).profiles[0].resolvedTimezone, 'Asia/Tokyo');
   service.invalidateManagedProxy(selected.id);
   const failed = (await service.snapshot()).profiles[0];
-  assert.equal(failed.resolvedTimezone, null); assert.equal(failed.timezoneSource, null); assert.equal(failed.geolocation, null);
+  assert.equal(failed.resolvedTimezone, measured.timezone); assert.equal(failed.timezoneSource, measured.timezoneSource);
+  assert.deepEqual(failed.geolocation, measured.geolocation); assert.equal(failed.resolvedLocale, measured.locale);
+  assert.equal(failed.networkStale, true); assert.equal(failed.lastMeasuredAt, measured.lastMeasuredAt);
   assert.equal(failed.selectedLocation.timezone, 'Asia/Tokyo'); assert.equal(failed.network.ok, false);
+  const last = (await service.snapshot()).proxies.find(row => row.id === selected.id).lastNetwork;
+  assert.equal(last.ok, true); assert.equal(last.timezone, 'Asia/Tokyo'); assert.ok(last.checkedAt);
+  const recoveredNetwork = await service.recheckRecoveredProxy(selected.id, {});
+  const recovered = (await service.snapshot()).profiles[0];
+  assert.equal(recovered.network.ok, true); assert.equal(recovered.networkStale, false);
+  assert.equal(recovered.lastMeasuredAt, recoveredNetwork.checkedAt);
+  assert.equal(recovered.resolvedTimezone, 'Asia/Tokyo');
+});
+
+test('a successful recovery refresh reapplies the measured egress and updates lastMeasuredAt', async (t) => {
+  let clock = 1000;
+  let measured = { ...networkGeo, ip: '8.8.8.8', timezone: { id: 'America/New_York' } };
+  const networkProbe = new ProxyNetworkProbe({ nowMs: () => clock, transport: async () => structuredClone(measured) });
+  const { service } = await fixture(t, { networkProbe });
+  const proxy = await savedProxy(service);
+  const profile = await create(service, { proxyId: proxy.id, timezone: '', locale: '' });
+  const initial = await service.resolveWorkspaceContext(profile.id);
+  assert.equal(initial.timezone, 'America/New_York'); assert.equal(initial.stale, false);
+  measured = { ...networkGeo, ip: '1.1.1.1', country: 'Japan', country_code: 'JP', region: 'Tokyo', city: 'Tokyo', timezone: { id: 'Asia/Tokyo' } };
+  clock = 5000;
+  assert.deepEqual(await service.recoverNetwork(), { ok: true, checkedRouteCount: 1 });
+  const refreshed = (await service.snapshot()).profiles[0];
+  assert.equal(refreshed.resolvedTimezone, 'Asia/Tokyo');
+  assert.equal(refreshed.resolvedLocale, 'ja-JP');
+  assert.equal(refreshed.network.ip, '1.1.1.1');
+  assert.equal(refreshed.networkStale, false);
+  assert.ok(refreshed.lastMeasuredAt > initial.lastMeasuredAt);
+});
+
+test('proxies expose lastNetwork only while the current egress is not ok and release clears it', async (t) => {
+  let online = true;
+  const networkProbe = new ProxyNetworkProbe({ transport: async () => { if (!online) throw new Error('fixture offline'); return structuredClone(networkGeo); } });
+  const { service } = await fixture(t, { networkProbe });
+  const proxy = await savedProxy(service);
+  await service.checkProxy({ id: proxy.id });
+  let row = (await service.snapshot()).proxies.find(item => item.id === proxy.id);
+  assert.equal(row.network.ok, true); assert.equal(row.lastNetwork, null);
+  online = false;
+  await service.checkProxy({ id: proxy.id });
+  row = (await service.snapshot()).proxies.find(item => item.id === proxy.id);
+  assert.equal(row.network.ok, false);
+  assert.equal(row.lastNetwork.ok, true); assert.equal(row.lastNetwork.ip, networkGeo.ip); assert.ok(row.lastNetwork.checkedAt);
+  await service.releaseProxy(proxy);
+  row = (await service.snapshot()).proxies.find(item => item.id === proxy.id);
+  assert.equal(row.network, null); assert.equal(row.lastNetwork, null);
+});
+
+test('a running browser requires a restart when a recovery refresh changes its launch values', async (t) => {
+  let clock = 1000;
+  let measured = { ...networkGeo, ip: '8.8.8.8', timezone: { id: 'America/New_York' } };
+  const networkProbe = new ProxyNetworkProbe({ nowMs: () => clock, transport: async () => structuredClone(measured) });
+  const { service } = await fixture(t, { networkProbe });
+  const proxy = await savedProxy(service);
+  const profile = await create(service, { proxyId: proxy.id, timezone: '', locale: '' });
+  await service.call('startProfile', { id: profile.id });
+  assert.equal((await service.snapshot()).profiles[0].networkRestartRequired, false);
+  measured = { ...networkGeo, ip: '1.1.1.1', country: 'Japan', country_code: 'JP', region: 'Tokyo', city: 'Tokyo', timezone: { id: 'Asia/Tokyo' } };
+  clock = 5000;
+  await service.recoverNetwork();
+  const changed = (await service.snapshot()).profiles[0];
+  assert.equal(changed.resolvedTimezone, 'Asia/Tokyo');
+  assert.equal(changed.networkRestartRequired, true);
+  measured = { ...networkGeo, ip: '8.8.8.8', timezone: { id: 'America/New_York' } };
+  clock = 9000;
+  await service.recoverNetwork();
+  const matched = (await service.snapshot()).profiles[0];
+  assert.equal(matched.resolvedTimezone, 'America/New_York');
+  assert.equal(matched.networkRestartRequired, false);
 });
 
 test('AnyTLS raw configuration and stable profile bindings survive reopen without native wire credentials', async (t) => {
@@ -1530,13 +1647,16 @@ test('AnyTLS runtime failure invalidates only affected wire/geolocation contexts
   await service.resolveWorkspaceContext(unrelated.id);
   assert.equal((await service.snapshot()).profiles.find((row) => row.id === affected.id).geolocation.latitude, 35.6);
   const original = structuredClone(managed.wires.get(first.id));
+  const measured = (await service.snapshot()).profiles.find((row) => row.id === affected.id);
   service.invalidateManagedProxy(first.id);
   const failed = await service.snapshot();
   assert.equal(failed.profiles.find((row) => row.id === affected.id).network.ok, false);
   assert.equal(failed.profiles.find((row) => row.id === affected.id).network.ip, null);
-  assert.equal(failed.profiles.find((row) => row.id === affected.id).resolvedTimezone, null);
-  assert.equal(failed.profiles.find((row) => row.id === affected.id).geolocation, null);
-  assert.equal(failed.profiles.find((row) => row.id === affected.id).resolvedLocale, null);
+  assert.equal(failed.profiles.find((row) => row.id === affected.id).resolvedTimezone, measured.resolvedTimezone);
+  assert.deepEqual(failed.profiles.find((row) => row.id === affected.id).geolocation, measured.geolocation);
+  assert.equal(failed.profiles.find((row) => row.id === affected.id).resolvedLocale, measured.resolvedLocale);
+  assert.equal(failed.profiles.find((row) => row.id === affected.id).networkStale, true);
+  assert.equal(failed.profiles.find((row) => row.id === affected.id).lastMeasuredAt, measured.lastMeasuredAt);
   assert.match(failed.profiles.find((row) => row.id === affected.id).networkLastError, /代理网络内核已停止/);
   assert.equal(failed.profiles.find((row) => row.id === unrelated.id).network.ok, true);
   assert.equal(failed.profiles.find((row) => row.id === unrelated.id).geolocation.latitude, 35.6);
@@ -1560,12 +1680,15 @@ test('AnyTLS runtime failure during an in-flight lookup cannot resurrect a succe
   managed.networkProbe.probe = async () => { entered(); return new Promise((resolve) => { release = () => resolve({ ok: true, timezone: 'Asia/Tokyo', ip: '203.0.113.8' }); }); };
   const pending = service.resolveWorkspaceContext(profile.id, { force: true });
   await started;
+  const measured = (await service.snapshot()).profiles[0];
   service.invalidateManagedProxy(raw.id);
   release();
   await assert.rejects(pending, { code: 'PROXY_CORE_STOPPED' });
   const snapshot = await service.snapshot();
   assert.equal(snapshot.profiles[0].network.ok, false); assert.equal(snapshot.profiles[0].network.ip, null);
-  assert.equal(snapshot.profiles[0].resolvedTimezone, null);
+  assert.equal(snapshot.profiles[0].resolvedTimezone, measured.resolvedTimezone);
+  assert.equal(snapshot.profiles[0].networkStale, true);
+  assert.equal(snapshot.profiles[0].lastMeasuredAt, measured.lastMeasuredAt);
 });
 
 test('AnyTLS saved proxy check cannot report an old successful egress after a runtime failure', async (t) => {

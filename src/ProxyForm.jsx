@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { GlobeHemisphereWest, ArrowsClockwise, ArrowSquareOut, CheckCircle, WarningCircle, CaretRight, Clock, Eye, EyeSlash, ShieldCheck } from "@phosphor-icons/react";
+import { GlobeHemisphereWest, ArrowsClockwise, ClockCounterClockwise, ArrowSquareOut, CheckCircle, WarningCircle, CaretRight, Clock, Eye, EyeSlash, ShieldCheck } from "@phosphor-icons/react";
 import { api } from "./client.js";
 import { NetworkDiagnostics, networkFailureText } from "./NetworkStatus.jsx";
 import { initialProxyForm, proxyConfig, proxyFormError } from "./proxy-form-state.mjs";
@@ -14,7 +14,8 @@ export function NetworkResult({
   checking = false,
   compact = false,
   showDiagnostics = true,
-  runtime = null
+  runtime = null,
+  lastNetwork = null
 }) {
   // A startup check reports progress through runtime, like a manual check.
   checking = checking || runtime?.status === "checking";
@@ -24,6 +25,16 @@ export function NetworkResult({
   } = useI18n();
   const verified = network?.ok === true && network?.scope === "egress" && !!network.ip;
   const recovering = !checking && runtime?.status === "recovering";
+  // While the route is down, the last successful measurement stays visible but
+  // is labelled as such; it is never presented as the current egress.
+  const stale = !checking && !verified && lastNetwork?.ok === true && lastNetwork.scope === "egress" && !!lastNetwork.ip;
+  if (stale) {
+    const reason = network?.ok === false ? networkFailureText(network.errorCode, t) || network.message || "" : "";
+    return <div className="network-result-block"><div role="status" aria-live="polite" className={`network-result stale ${compact ? "compact" : ""}`}>
+      <ClockCounterClockwise size={17} /><div><strong className="mono-value">{lastNetwork.ip}</strong>{networkPlace(lastNetwork) && <small>{networkPlace(lastNetwork)}</small>}{lastNetwork.timezone && <small>{lastNetwork.timezone}</small>}<span className="network-source">{t("上次检测")}{lastNetwork.checkedAt ? ` · ${relativeTime(lastNetwork.checkedAt, language, t)}` : ""}</span>
+        <span className="network-stale-state" title={reason || undefined}>{recovering ? <ArrowsClockwise size={12} className="spin" /> : null}{t(recovering ? "网络中断，正在恢复，恢复后自动更新" : "网络中断，恢复后自动更新")}</span></div>
+    </div></div>;
+  }
   return <div className="network-result-block"><div role="status" aria-live="polite" className={`network-result ${compact ? "compact" : ""} ${verified && !recovering ? "verified" : network?.ok === false && !recovering ? "failed" : ""}`}>
     {recovering ? <><ArrowsClockwise size={16} className="spin" /><div><strong>{t("网络恢复中…")}</strong><small>{t("网络恢复后会自动重连并重新识别出口")}</small></div></> : checking ? <><ArrowsClockwise size={16} className="spin" /><div><strong>{t("正在识别出口…")}</strong><small>{t("通过代理访问出口查询服务")}</small></div></> : verified ? <><CheckCircle size={17} /><div><strong className="mono-value">{network.ip}</strong>{networkPlace(network) && <small>{networkPlace(network)}</small>}<small>{network.timezone || t("时区尚未识别")}</small><span className="network-source">{network.source || t("出口查询")}{network.checkedAt ? ` · ${relativeTime(network.checkedAt, language, t)}` : ""}</span></div></> : network ? <><WarningCircle size={17} /><div><strong>{t("出口识别失败")}</strong><small>{networkFailureText(network.errorCode, t) || network.message || t("未获得有效的出口资料，请检查代理参数后重试。")}</small></div></> : <><GlobeHemisphereWest size={17} /><div><strong>{t("尚未识别")}</strong><small>{t("检测实际出口 IP、地区和时区")}</small></div></>}
   </div>{!checking && !recovering && runtime?.status === "recovered" && verified && <span className="network-runtime-note is-recovered">{t("断网后已自动恢复")}</span>}{!checking && runtime?.status === "failed" && <span className="network-runtime-note">{t("自动重连未成功，网络稳定后会继续尝试；也可以点「识别」立即重试。")}</span>}{!checking && !recovering && showDiagnostics && <NetworkDiagnostics diagnostics={network?.diagnostics} />}</div>;

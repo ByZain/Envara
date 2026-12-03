@@ -92,8 +92,10 @@ test('fresh saved-terminal launch creates an idle independent process while ordi
   assert.equal((await f.service.reopenSavedTerminal({ id: 'chosen', entryId: first.savedTerminalId })).sessionId, fresh.sessionId);
   assert.equal(f.records.length, 2);
   f.contexts.get('chosen').proxyId = 'changed-node';
-  await assert.rejects(f.service.openSavedTerminalFresh({ id: 'chosen', entryId: first.savedTerminalId }), { code: 'TERMINAL_ENTRY_CONTEXT_CHANGED' });
-  assert.equal(f.records.length, 2, 'fresh launch keeps the saved route guard');
+  const changed = await f.service.openSavedTerminalFresh({ id: 'chosen', entryId: first.savedTerminalId });
+  assert.equal(changed.status, 'running');
+  assert.equal(f.records.length, 3, 'fresh launch resolves the current verified route');
+  assert.deepEqual((await f.saved()).find(entry => entry.id === first.savedTerminalId).networkRef, { kind: 'managed', proxyId: 'changed-node' });
   assert.equal(f.service.pendingClaudeStarts.size, 0, 'account reservations release on success and refusal');
 });
 
@@ -144,12 +146,22 @@ test('removed accounts remain explicit invalid references and never fall back to
   assert.equal(f.records.length, count); assert.equal((await f.saved()).length, 1);
 });
 
-test('saved route, browser and directory changes refuse before spawning a replacement process', async t => {
-  for (const change of ['network', 'direct', 'browser', 'directory', 'profile']) {
+test('saved egress changes reopen on the current route while browser and directory changes still refuse', async t => {
+  for (const change of ['network', 'direct']) {
     await t.test(change, async t => {
       const f = await fixture(t), session = await f.start(); await f.service.close({ sessionId: session.sessionId });
       if (change === 'network') f.contexts.get('chosen').proxyId = 'other-node';
-      if (change === 'direct') { f.contexts.get('chosen').proxy = null; f.contexts.get('chosen').managedProxy = false; }
+      if (change === 'direct') Object.assign(f.contexts.get('chosen'), { proxy: null, proxyId: null, managedProxy: false });
+      const count = f.records.length;
+      const reopened = await f.service.reopenSavedTerminal({ id: 'chosen', entryId: session.savedTerminalId });
+      assert.notEqual(reopened.sessionId, session.sessionId); assert.equal(f.records.length, count + 1);
+      assert.deepEqual((await f.saved()).find(entry => entry.id === session.savedTerminalId).networkRef,
+        change === 'direct' ? { kind: 'direct', proxyId: null } : { kind: 'managed', proxyId: 'other-node' });
+    });
+  }
+  for (const change of ['browser', 'directory', 'profile']) {
+    await t.test(change, async t => {
+      const f = await fixture(t), session = await f.start(); await f.service.close({ sessionId: session.sessionId });
       if (change === 'browser') await f.service.setLinkBrowser({ id: 'chosen', browserProfileId: 'system' });
       if (change === 'directory') await rm(f.cwd, { recursive: true });
       if (change === 'profile') f.contexts.delete('chosen');
