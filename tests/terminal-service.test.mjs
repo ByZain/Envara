@@ -3,9 +3,10 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import os from 'node:os';
 import { readFileSync } from 'node:fs';
-import { chmod, mkdtemp, mkdir, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, mkdtemp, mkdir, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { TerminalService } from '../electron/terminal-service.mjs';
+import { ensureClaudeInstallation } from '../electron/claude-code-installation.mjs';
 
 class FakePty {
   constructor(options) { this.pid = 123456; this.options = options; this.data = new Set(); this.exits = new Set(); this.written = []; this.pauses = 0; }
@@ -668,6 +669,48 @@ test('a SOCKS bridge route starts only inside the network fence and Node uses th
   assert.equal(duplicate.networkFence, true);
   assert.equal(launches[1].executable, '/usr/bin/sandbox-exec');
   assert.notEqual(wraps[1].options.routePort, wraps[0].options.routePort);
+});
+
+test('a recovering managed proxy suspends duplication without closing dedicated sessions', async t => {
+  const executableRoot = await mkdtemp(path.join(os.tmpdir(), 'envara-terminal-claude-fixture-'));
+  const hostExecutable = path.join(executableRoot, '2.1.296');
+  await copyFile('/usr/bin/true', hostExecutable); await chmod(hostExecutable, 0o700);
+  t.after(() => rm(executableRoot, { recursive: true, force: true }));
+  const context = { id: 'profile_a', name: 'Managed browser', proxyId: 'route_a', managedProxy: true,
+    managedRoute: { proxyId: 'route_a', routeIdentity: 'fixture-route-a', coreGeneration: 1, corePid: 1234 },
+    timezone: 'UTC', locale: 'en-US', network: { ok: true, ip: '203.0.113.5' },
+    proxy: { protocol: 'http', host: '127.0.0.1', port: 41234, username: 'fixture', password: 'fixture-route-secret' } };
+  const disposed = [];
+  const browserBroker = { createSession: async args => ({
+    browser: { name: 'Managed browser' },
+    environment: { ENVARA_BROWSER_TOKEN: 'fixture-browser-token' },
+    mcpServer: { command: process.execPath, args: [path.join(executableRoot, 'mcp.mjs')] },
+    openLink: async () => ({ opened: 'environment' }),
+    dispose: async () => { disposed.push(args.sessionId); },
+  }) };
+  const f = await fixture(t, {
+    resolveContext: async () => structuredClone(context),
+    browserBroker,
+    claudeInstaller: options => ensureClaudeInstallation({ ...options, downloadNative: async ({ destination }) => {
+      await copyFile(hostExecutable, destination);
+      return { version: '2.1.296' };
+    } }),
+    linkChannel: { executableDirectory: async () => path.join(executableRoot, 'bin'), environment: () => ({ ENVARA_LINK_TOKEN: 'fixture-link-token' }) },
+    networkFence: { wrap: async launch => ({ ...launch, deviceIdentifierRestrictions: true }) },
+  });
+  await f.service.setDirectory({ id: 'profile_a', path: f.cwd });
+  const source = await f.service.create({ id: 'profile_a', directory: f.cwd, kind: 'claude-code', browserProfileId: 'profile_a', fresh: true });
+  assert.equal(source.status, 'running');
+  f.service.suspendManagedProxy('route_a');
+  assert.equal(f.service.sessions.get(source.sessionId).status, 'running');
+  await assert.rejects(f.service.duplicate({ sessionId: source.sessionId }), { code: 'TERMINAL_NOT_RUNNING' });
+  f.service.resumeManagedProxy('route_a');
+  const duplicate = await f.service.duplicate({ sessionId: source.sessionId });
+  assert.equal(duplicate.status, 'running');
+  await f.service.invalidateManagedProxy('route_a');
+  assert.equal(f.service.sessions.get(source.sessionId).status, 'error');
+  assert.equal(f.service.sessions.get(duplicate.sessionId).status, 'error');
+  assert.deepEqual(disposed, [source.sessionId, duplicate.sessionId]);
 });
 
 test('a refused network fence never spawns an unfenced terminal and releases its bridge', async t => {
