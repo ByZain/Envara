@@ -10,7 +10,7 @@ const root = fileURLToPath(new URL('..', import.meta.url));
 const requireApp = createRequire(path.join(root, 'package.json'));
 const execute = promisify(execFile);
 const nativePackages = ['node-pty', '@xterm/headless', 'socks', 'https-proxy-agent', 'socks-proxy-agent', 'ipaddr.js'];
-const rendererPackages = ['@xterm/xterm', '@xterm/addon-fit'];
+const rendererPackages = ['@xterm/xterm', '@xterm/addon-fit', '@xterm/addon-webgl'];
 
 /** Compiler flags belong only to the rebuild child, never the user's process. */
 export async function nativeRebuildEnvironment({ env = process.env, platform = process.platform, checkoutRoot = root, homeDirectory = os.homedir() } = {}) {

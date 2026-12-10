@@ -10,6 +10,7 @@ import { attachTerminalComposition } from './terminal-composition.mjs';
 import { attachTerminalProtocol } from './terminal-protocol.mjs';
 import { splitTerminalInput } from './terminal-state.mjs';
 import { attachTerminalAttachments } from './terminal-attachments.mjs';
+import { attachTerminalGpuRenderer } from './terminal-gpu-renderer.mjs';
 import '@xterm/xterm/css/xterm.css';
 
 const bounds = (value, low, high) => Math.max(low, Math.min(high, value));
@@ -120,7 +121,9 @@ export function TerminalSession({ session, active, visible, autoFocus, focusRequ
     const observer = new ResizeObserver(scheduleFit);
     observer.observe(containerRef.current);
     window.addEventListener('focus', focusWindow);
-    controlRef.current = { terminal, scheduleFit, cancelInput, attachments };
+    // Switching renderers changes the measured cell size; refit afterwards.
+    const gpu = attachTerminalGpuRenderer(terminal, { onChange: () => { lastSize = ''; scheduleFit(); } });
+    controlRef.current = { terminal, scheduleFit, cancelInput, attachments, gpu };
     scheduleFit();
     return () => {
       disposed = true;
@@ -128,7 +131,7 @@ export function TerminalSession({ session, active, visible, autoFocus, focusRequ
       input = ''; output.length = 0;
       window.removeEventListener('focus', focusWindow);
       observer.disconnect(); attachments.dispose(); inputSubscription.dispose(); unregister(); detachKeyboard(); detachComposition(); protocol.dispose();
-      controlRef.current = null; terminal.dispose();
+      controlRef.current = null; gpu.dispose(); terminal.dispose();
     };
   }, [session.sessionId, register, onError]);
 
@@ -155,6 +158,7 @@ export function TerminalSession({ session, active, visible, autoFocus, focusRequ
     control.terminal.options.disableStdin = session.status !== 'running' || !active || !visible;
     if (!active || !visible || session.status !== 'running') { control.attachments.cancel(); control.cancelInput(); }
     if (active && visible) {
+      control.gpu.enable();
       control.scheduleFit();
       if (!autoFocus) return;
       const frame = requestAnimationFrame(() => {
@@ -164,6 +168,7 @@ export function TerminalSession({ session, active, visible, autoFocus, focusRequ
       });
       return () => cancelAnimationFrame(frame);
     }
+    control.gpu.disable();
     control.terminal.blur();
   }, [active, visible, autoFocus, focusRequest, session.status]);
 
