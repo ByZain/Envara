@@ -5,7 +5,7 @@ import { terminalViewSnapshot } from './terminal-view.mjs';
 import { environmentMutationProfile } from './environment-import-lifecycle.mjs';
 
 const bootstrapReads = new Set(['snapshot', 'terminalSnapshot']);
-const terminalProfileMethods = new Set(['renameSavedTerminal', 'removeSavedTerminal', 'reopenSavedTerminal', 'setSavedTerminalPinned', 'moveSavedTerminal', 'chooseWorkspaceDirectory', 'pickTerminalDirectory', 'setTerminalLinkBrowser', 'setTerminalDirectHosts',
+const terminalProfileMethods = new Set(['renameSavedTerminal', 'removeSavedTerminal', 'reopenSavedTerminal', 'setSavedTerminalPinned', 'moveSavedTerminal', 'chooseWorkspaceDirectory', 'pickTerminalDirectory', 'setTerminalLinkBrowser',
   'openTerminal', 'openTerminalWindow', 'listClaudeAccounts', 'createClaudeAccount', 'renameClaudeAccount', 'deleteClaudeAccount', 'claudeInstallationStatus',
   'listTerminalSshConnections', 'prepareTerminalSshIdentity', 'prepareTerminalSshPassword', 'setTerminalSshPassword', 'forgetTerminalSshPassword', 'saveTerminalSshConnection', 'removeTerminalSshConnection']);
 const terminalSessionMethods = new Set(['duplicateTerminal', 'writeTerminal', 'resizeTerminal', 'closeTerminal', 'stageTerminalAttachments', 'cancelTerminalAttachments', 'commitTerminalAttachments']);

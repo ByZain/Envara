@@ -14,7 +14,7 @@ Envara is a lightweight desktop workspace for browser environments, terminals an
 
 ## Interface
 
-- Preserve the established three-column workspace and the existing dark visual language. Support light, dark and follow-system appearance modes without changing the host appearance. Navigation order: Environment, Network egress, Browser, Terminal, Attached applications, Runtime monitor. Settings stays at the bottom.
+- Preserve the established three-column workspace and the existing dark visual language. Support light, dark and follow-system appearance modes without changing the host appearance. Navigation order: Environment, Network egress, Direct rules, Browser, Terminal, SSH connections, Attached applications, Runtime monitor. Settings stays at the bottom.
 - Keep primary actions concise and unique. Put detailed network, fingerprint and diagnostic controls under Advanced or collapsible sections.
 - On 2026-12-03 the maintainer limited the interface to Simplified Chinese. There is no language selector or first-launch language step; older saved language values are accepted and ignored. Do not reintroduce translations without an explicit request.
 - Interface language is separate from browser locale. Never apply environment locale/timezone changes to the host.
@@ -33,6 +33,7 @@ Envara is a lightweight desktop workspace for browser environments, terminals an
 
 ## Terminals and Claude Code
 
+- Direct rules are one application-wide list (maintainer request, 2026-12-10): exact domains, IPs or CIDR ranges that every environment's terminals, including SSH, reach through the host network. They are explicit, never a silent fallback; browsers and attached applications are unaffected.
 - New terminals choose network, link browser and working directory. Directory selection uses main-process authority, not renderer paths. Keep configuration and history separate per environment.
 - Support a resizable collapsible panel, workspace expansion and an independent window. Duplication creates an independent idle process with the same context, not replayed commands or process state. Closing a view retains its session; ending a session ends its process.
 - A macOS terminal using a managed loopback route must use the existing Seatbelt network fence. Unsupported clients fail rather than connect directly. Remote HTTP(S) upstreams and other platforms are not fenced without an implemented and verified boundary.

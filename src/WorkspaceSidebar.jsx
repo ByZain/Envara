@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { Stack, GlobeHemisphereWest, ChartLine, Gear, Browsers, CaretLeft, CaretRight, TerminalWindow, HardDrives, Desktop } from "@phosphor-icons/react";
+import { Stack, GlobeHemisphereWest, ChartLine, Gear, Browsers, CaretLeft, CaretRight, TerminalWindow, HardDrives, Desktop, ArrowsSplit } from "@phosphor-icons/react";
 import { IconButton } from "./workspace-ui.jsx";
 import { bytes } from "./workspace-display.mjs";
 
@@ -11,6 +11,10 @@ export const navItems = [{
   id: "proxies",
   label: "网络出口",
   icon: GlobeHemisphereWest
+}, {
+  id: "direct",
+  label: "直连规则",
+  icon: ArrowsSplit
 }, {
   id: "browsers",
   label: "浏览器",

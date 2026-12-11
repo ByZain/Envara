@@ -3,7 +3,7 @@
 // main-process bridge connects to through the host network instead of the
 // environment proxy. Wildcards, ports, local names and loopback are refused.
 
-export const MAX_TERMINAL_DIRECT_HOSTS = 32;
+export const MAX_TERMINAL_DIRECT_HOSTS = 64;
 
 const invalid = (message, code = 'TERMINAL_DIRECT_HOST_INVALID') => Object.assign(new Error(message), { code });
 
@@ -88,11 +88,66 @@ export function normalizeTerminalDirectHost(input) {
 /** Canonical, de-duplicated list in the given order. */
 export function normalizeTerminalDirectHosts(input) {
   if (!Array.isArray(input)) throw invalid('直连规则列表无效。');
-  if (input.length > MAX_TERMINAL_DIRECT_HOSTS) throw invalid('最多可设置 32 条直连规则。', 'TERMINAL_DIRECT_HOST_LIMIT');
+  if (input.length > MAX_TERMINAL_DIRECT_HOSTS) throw invalid('最多可设置 64 条直连规则。', 'TERMINAL_DIRECT_HOST_LIMIT');
   const hosts = [];
   for (const value of input) {
     const host = normalizeTerminalDirectHost(value);
     if (!hosts.includes(host)) hosts.push(host);
   }
   return hosts;
+}
+
+function directEndpointKey(value) {
+  if (typeof value !== 'string') return null;
+  const bare = unbracketed(value.trim());
+  const v4 = ipv4(bare);
+  if (v4) return `ipv4:${v4.join('.')}`;
+  if (bare.includes(':')) {
+    try {
+      const host = new URL(`http://[${bare}]/`).hostname.slice(1, -1);
+      const words = ipv6Words(host);
+      if (words.length !== 8 || words.some(word => !Number.isInteger(word) || word < 0 || word > 0xffff)) return null;
+      if (words.slice(0, 5).every(word => word === 0) && words[5] === 0xffff)
+        return `ipv4:${[words[6] >> 8, words[6] & 255, words[7] >> 8, words[7] & 255].join('.')}`;
+      return `ipv6:${words.map(word => word.toString(16)).join(':')}`;
+    } catch { return null; }
+  }
+  const host = bare.replace(/\.$/, '').toLowerCase();
+  return host && !/[\s\x00-\x1f\x7f/\\@?#%,;]/.test(host) ? `name:${host}` : null;
+}
+
+function numericRangeMatches(rule, key) {
+  const slash = rule.lastIndexOf('/');
+  if (slash <= 0) return false;
+  const address = rule.slice(0, slash), prefix = Number(rule.slice(slash + 1));
+  if (!Number.isInteger(prefix)) return false;
+  const v4 = ipv4(address);
+  if (v4) {
+    if (!key.startsWith('ipv4:') || prefix < 0 || prefix > 32) return false;
+    const value = v4.reduce((total, part) => total * 256 + part, 0);
+    const size = 2 ** (32 - prefix);
+    const target = key.slice(5).split('.').reduce((total, part) => total * 256 + Number(part), 0);
+    return Number.isInteger(target) && Math.floor(value / size) === Math.floor(target / size);
+  }
+  if (!key.startsWith('ipv6:') || prefix < 0 || prefix > 128) return false;
+  try {
+    const words = ipv6Words(new URL(`http://[${address}]/`).hostname.slice(1, -1));
+    const targetWords = key.slice(5).split(':').map(word => Number.parseInt(word, 16));
+    if (words.length !== 8 || targetWords.length !== 8) return false;
+    const value = words.reduce((total, word) => total * 65536n + BigInt(word), 0n);
+    const target = targetWords.reduce((total, word) => total * 65536n + BigInt(word), 0n);
+    const shift = BigInt(128 - prefix);
+    return value >> shift === target >> shift;
+  } catch { return false; }
+}
+
+/** Main-process SSH route matching. Domain rules are exact; CIDR rules match
+ * only numeric destinations. Nothing here performs a DNS lookup. */
+export function matchesTerminalDirectHost(host, hosts) {
+  const key = directEndpointKey(host);
+  if (!key || !Array.isArray(hosts)) return false;
+  return hosts.some(rule => {
+    if (typeof rule !== 'string' || !rule) return false;
+    return rule.includes('/') ? numericRangeMatches(rule, key) : directEndpointKey(rule) === key;
+  });
 }

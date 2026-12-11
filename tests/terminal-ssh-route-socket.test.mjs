@@ -326,3 +326,41 @@ test('invalid routes, target injection and missing proxy credentials refuse befo
   ]) await assert.rejects(openSshRouteSocket({ ...options, ...change }), { code: 'SSH_ROUTE_INVALID' });
   assert.equal(calls, 0);
 });
+
+test('environment routes matching direct rules dial the target directly without consulting the proxy', { timeout: 4000 }, async t => {
+  const payload = Buffer.from('SSH-2.0-direct\r\n');
+  const destination = await listen(t, socket => { socket.end(payload); });
+  const proxy = await listen(t, socket => socket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n'));
+  const socket = await openSshRouteSocket({ target: { host: '127.0.0.1', port: destination.port },
+    routeContext: environmentRoute(proxy.port, { directHosts: ['127.0.0.0/8'] }) });
+  t.after(() => socket.destroy());
+  assert.deepEqual(await readAll(socket), payload);
+  assert.equal(proxy.sockets.size, 0);
+});
+
+test('direct-route matching never resolves domains and never falls back after a direct connection failure', async () => {
+  const calls = [];
+  const socket = new PassThrough();
+  const opened = await openSshRouteSocket({ target: { host: 'ssh.example.com', port: 2222 },
+    routeContext: environmentRoute(54321, { directHostMatch: host => host === 'ssh.example.com' }), connect: options => {
+      calls.push(options);
+      queueMicrotask(() => socket.emit('connect'));
+      return socket;
+    } });
+  assert.equal(opened, socket);
+  assert.deepEqual(calls, [{ host: 'ssh.example.com', port: 2222, allowHalfOpen: true }]);
+  opened.destroy();
+
+  await assert.rejects(openSshRouteSocket({ target: { host: '10.20.30.40', port: 2222 },
+    routeContext: environmentRoute(54321, { directHosts: ['10.20.0.0/16'] }), connect: options => {
+      calls.push(options);
+      throw Object.assign(new Error('private direct failure'), { code: 'EHOSTUNREACH' });
+    } }), error => {
+    assert.equal(error.code, 'SSH_ROUTE_UNAVAILABLE');
+    assert.deepEqual(error.sshDiagnostic, { stage: 'connect', reason: 'host-unreachable', errno: 'EHOSTUNREACH' });
+    assert.equal(error.message.includes('private'), false);
+    return true;
+  });
+  assert.deepEqual(calls.at(-1), { host: '10.20.30.40', port: 2222, allowHalfOpen: true });
+  assert.equal(calls.length, 2, 'no proxy connector was attempted after the direct failure');
+});

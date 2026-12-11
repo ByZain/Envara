@@ -108,7 +108,11 @@ async function bridgeFixture(t, proxy, options) {
 }
 
 function localAuth(bridge) {
-  const url = new URL(bridge.url);
+  return credentialAuth(bridge.url);
+}
+
+function credentialAuth(endpoint) {
+  const url = new URL(endpoint);
   return `Basic ${Buffer.from(`${url.username}:${url.password}`).toString('base64')}`;
 }
 
@@ -164,12 +168,12 @@ function waitForBytes(socket, predicate, timeoutMs = 3000) {
   });
 }
 
-async function openTunnel(t, bridge, authority, head = Buffer.alloc(0)) {
+async function openTunnel(t, bridge, authority, head = Buffer.alloc(0), authorization = localAuth(bridge)) {
   const socket = net.connect(bridge.port, bridge.host);
   t.after(() => socket.destroy());
   await once(socket, 'connect');
   const reply = waitForBytes(socket, (bytes) => bytes.includes('\r\n\r\n') && bytes.includes(head));
-  socket.write(Buffer.concat([Buffer.from(`CONNECT ${authority} HTTP/1.1\r\nHost: unrelated.invalid\r\nProxy-Authorization: ${localAuth(bridge)}\r\n\r\n`), head]));
+  socket.write(Buffer.concat([Buffer.from(`CONNECT ${authority} HTTP/1.1\r\nHost: unrelated.invalid\r\nProxy-Authorization: ${authorization}\r\n\r\n`), head]));
   const received = await reply;
   assert.match(received.toString(), /^HTTP\/1\.1 200 Connection Established\r\n/);
   return { socket, head: received.subarray(received.indexOf('\r\n\r\n') + 4) };
@@ -635,4 +639,55 @@ test('host grant ranges match only IP literal destinations and revoke live tunne
   bridge.setGrantedHosts(['127.0.1.0/24']);
   await Promise.all([echoClosed, tunnelClosed]);
   assert.equal(lookup.mock.callCount(), 1);
+});
+
+test('SSH bridge credential applies only direct rules, proxies everything else and revokes removed rules', { timeout: 5000 }, async (t) => {
+  let directConnections = 0, upstreamTunnels = 0;
+  const echoPort = await listen(t, net.createServer((socket) => {
+    directConnections += 1;
+    socket.pipe(socket);
+  }));
+  const upstream = http.createServer();
+  upstream.on('connect', (request, socket, head) => {
+    upstreamTunnels += 1;
+    const match = /^127\.0\.0\.1:(\d+)$/.exec(request.url);
+    if (!match) return socket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
+    const target = net.connect({ host: '127.0.0.1', port: Number(match[1]), allowHalfOpen: true });
+    target.once('connect', () => {
+      socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      if (head.length) target.write(head);
+      target.pipe(socket);
+      socket.pipe(target);
+    });
+    target.once('error', () => socket.destroy());
+    socket.once('error', () => target.destroy());
+  });
+  const upstreamPort = await listen(t, upstream);
+  const bridge = await createTerminalHostGrantBridge({ protocol: 'http', host: '127.0.0.1', port: upstreamPort });
+  t.after(() => bridge.close());
+  assert.ok(bridge.sshUrl);
+  assert.ok(bridge.upstreamOnlyUrl);
+  const sshAuth = credentialAuth(bridge.sshUrl), upstreamAuth = credentialAuth(bridge.upstreamOnlyUrl);
+
+  bridge.setDirectRules(['127.0.0.1']);
+  const direct = await openTunnel(t, bridge, `127.0.0.1:${echoPort}`, Buffer.alloc(0), sshAuth);
+  assert.equal(directConnections, 1);
+  assert.equal(upstreamTunnels, 0);
+  const directClosed = once(direct.socket, 'close');
+  bridge.setDirectRules([]);
+  await directClosed;
+
+  bridge.setGrantedHosts(['127.0.0.1']);
+  await openTunnel(t, bridge, `127.0.0.1:${echoPort}`, Buffer.alloc(0), sshAuth);
+  assert.equal(upstreamTunnels, 1, 'SSH saved-host grants do not become direct for the SSH credential');
+  assert.equal(directConnections, 2, 'the upstream proxy reached the echo target only after the bridge forwarded the tunnel');
+
+  bridge.setDirectRules(['127.0.0.1']);
+  await openTunnel(t, bridge, `127.0.0.1:${echoPort}`, Buffer.alloc(0), upstreamAuth);
+  assert.equal(upstreamTunnels, 2, 'the upstream credential never receives direct access');
+  assert.equal(directConnections, 3);
+
+  await openTunnel(t, bridge, `127.0.0.1:${echoPort}`, Buffer.alloc(0), localAuth(bridge));
+  assert.equal(directConnections, 4, 'the session credential combines direct rules and SSH grants');
+  assert.equal(upstreamTunnels, 2);
 });
