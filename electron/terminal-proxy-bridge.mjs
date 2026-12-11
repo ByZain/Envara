@@ -163,12 +163,13 @@ async function startProxyBridge(upstreamProxy, options, allowHostGrants) {
   const requestTimeoutMs = boundedInteger(options.requestTimeoutMs, 120_000, 10, 3_600_000, 'request timeout');
   const idleTimeoutMs = boundedInteger(options.idleTimeoutMs, 120_000, 10, 3_600_000, 'idle timeout');
   const sessionCredentials = credentials();
-  const upstreamOnlyCredentials = allowHostGrants && upstreamProxy.type === 5 ? credentials() : null;
+  const upstreamOnlyCredentials = allowHostGrants ? credentials() : null;
+  const sshCredentials = allowHostGrants ? credentials() : null;
   const sockets = new Set();
   const incomingSockets = new Set();
   const directStreams = new Map();
-  let grantedHosts = new Set();
-  let grantedRanges = null;
+  let sshRules = compileRules([]);
+  let directRules = compileRules([]);
   let activeRequests = 0;
   let closing = false;
   let closePromise;
@@ -183,57 +184,82 @@ async function startProxyBridge(upstreamProxy, options, allowHostGrants) {
   function authenticate(request) {
     if (request.rawHeaders.length > 200 || hasDuplicateSensitiveHeaders(request)) return null;
     const supplied = Buffer.from(request.headers['proxy-authorization'] ?? '');
-    if (supplied.length !== sessionCredentials.auth.length) return null;
-    if (crypto.timingSafeEqual(supplied, sessionCredentials.auth)) return 'session';
-    if (upstreamOnlyCredentials && crypto.timingSafeEqual(supplied, upstreamOnlyCredentials.auth)) return 'upstream';
+    const matches = credential => credential && supplied.length === credential.auth.length
+      && crypto.timingSafeEqual(supplied, credential.auth);
+    if (matches(sessionCredentials)) return 'session';
+    if (matches(upstreamOnlyCredentials)) return 'upstream';
+    if (matches(sshCredentials)) return 'ssh';
     return null;
   }
 
   function grantFor(authentication, destination) {
-    if (authentication !== 'session' || !destination.rawHost) return null;
+    if (authentication !== 'session' && authentication !== 'ssh' || !destination.rawHost) return null;
     const key = endpointHostKey(destination.rawHost);
-    return granted(key) ? key : null;
+    return allowed(authentication, key) ? key : null;
   }
 
   // Ranges only match destinations given as IP literals; a DNS name is never
   // resolved here to decide whether it may bypass the proxy.
-  function granted(key) {
-    if (grantedHosts.has(key)) return true;
-    if (!grantedRanges) return false;
+  function matches(rules, key) {
+    if (rules.hosts.has(key)) return true;
+    if (!rules.ranges) return false;
     const family = key.startsWith('ipv4:') ? 'ipv4' : key.startsWith('ipv6:') ? 'ipv6' : null;
     if (!family) return false;
-    try { return grantedRanges.check(key.slice(5), family); } catch { return false; }
+    try { return rules.ranges.check(key.slice(5), family); } catch { return false; }
   }
 
-  function setGrantedHosts(hosts) {
-    if (closing) return;
+  function compileRules(hosts) {
     const ranges = hosts.filter(host => host.includes('/'));
-    grantedHosts = new Set(hosts.filter(host => !host.includes('/')).map(endpointHostKey));
-    grantedRanges = null;
+    const rules = { hosts: new Set(hosts.filter(host => !host.includes('/')).map(endpointHostKey)), ranges: null };
     if (ranges.length) {
-      grantedRanges = new net.BlockList();
+      rules.ranges = new net.BlockList();
       for (const range of ranges) {
         const slash = range.lastIndexOf('/');
         const address = range.slice(0, slash), prefix = Number(range.slice(slash + 1));
         const family = net.isIP(address) === 6 ? 'ipv6' : net.isIP(address) === 4 ? 'ipv4' : null;
         if (!family || !Number.isInteger(prefix)) continue;
-        try { grantedRanges.addSubnet(address, prefix, family); } catch { /* An invalid range grants nothing. */ }
+        try { rules.ranges.addSubnet(address, prefix, family); } catch { /* An invalid range grants nothing. */ }
       }
     }
+    return rules;
+  }
+
+  function allowed(authentication, key) {
+    if (authentication === 'session') return matches(sshRules, key) || matches(directRules, key);
+    return authentication === 'ssh' && matches(directRules, key);
+  }
+
+  function revokeUnauthorizedStreams() {
     for (const [key, streams] of directStreams) {
-      if (granted(key)) continue;
-      directStreams.delete(key);
-      for (const revoke of streams) revoke();
+      for (const stream of [...streams]) {
+        if (allowed(stream.authentication, key)) continue;
+        streams.delete(stream);
+        stream.revoke();
+      }
+      if (!streams.size && directStreams.get(key) === streams) directStreams.delete(key);
     }
   }
 
-  function trackDirect(grant, revoke) {
+  function setGrantedHosts(hosts) {
+    if (closing) return;
+    sshRules = compileRules(hosts);
+    revokeUnauthorizedStreams();
+  }
+
+  function setDirectRules(hosts) {
+    if (closing) return;
+    directRules = compileRules(hosts);
+    revokeUnauthorizedStreams();
+  }
+
+  function trackDirect(grant, authentication, revoke) {
     if (!grant) return null;
+    const stream = { authentication, revoke };
     let streams = directStreams.get(grant);
     if (!streams) directStreams.set(grant, streams = new Set());
-    streams.add(revoke);
+    streams.add(stream);
     return () => {
-      streams.delete(revoke);
+      streams.delete(stream);
       if (!streams.size && directStreams.get(grant) === streams) directStreams.delete(grant);
     };
   }
@@ -336,7 +362,7 @@ async function startProxyBridge(upstreamProxy, options, allowHostGrants) {
     let upstreamSocket;
     let outgoing;
     let agent;
-    const releaseDirect = trackDirect(grant, () => {
+    const releaseDirect = trackDirect(grant, authentication, () => {
       response.destroy();
       finish();
     });
@@ -421,7 +447,7 @@ async function startProxyBridge(upstreamProxy, options, allowHostGrants) {
     let finished = false;
     let established = false;
     let upstreamSocket;
-    const releaseDirect = trackDirect(grant, finish);
+    const releaseDirect = trackDirect(grant, authentication, finish);
     function finish() {
       if (finished) return;
       finished = true;
@@ -462,7 +488,8 @@ async function startProxyBridge(upstreamProxy, options, allowHostGrants) {
   return Object.freeze({
     url: sessionCredentials.url(port),
     host: '127.0.0.1', port,
-    ...(allowHostGrants ? { setGrantedHosts } : {}),
+    ...(allowHostGrants ? { setGrantedHosts, setDirectRules } : {}),
+    ...(sshCredentials ? { sshUrl: sshCredentials.url(port) } : {}),
     ...(upstreamOnlyCredentials ? { upstreamOnlyUrl: upstreamOnlyCredentials.url(port) } : {}),
     close() {
       if (!closePromise) {

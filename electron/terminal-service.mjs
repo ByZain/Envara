@@ -17,7 +17,7 @@ import { normalizeSshRoute, sshRouteFailure } from './terminal-ssh-route.mjs';
 import { TerminalProtocol } from './terminal-protocol.mjs';
 import { getTerminalTheme } from '../shared/terminal-theme.mjs';
 import { terminalChildEnvironment, terminalShell } from './terminal-launch-config.mjs';
-import { normalizeTerminalDirectHosts } from '../shared/terminal-direct-hosts.mjs';
+import { MAX_TERMINAL_DIRECT_HOSTS, matchesTerminalDirectHost, normalizeTerminalDirectHost, normalizeTerminalDirectHosts } from '../shared/terminal-direct-hosts.mjs';
 
 const require = createRequire(import.meta.url);
 const MAX_SESSIONS = 8;
@@ -54,6 +54,19 @@ const publicNetwork = proxy => {
   return { mode, scope: 'proxy-aware-cli', description: `${mode.toUpperCase()} 代理，仅支持代理配置的命令行工具生效；本机地址直连。` };
 };
 const unknownNetwork = () => ({ mode: 'unknown', scope: 'proxy-aware-cli', description: '启动时读取环境的时区和网络设置。' });
+
+function savedDirectHosts(value) {
+  const hosts = [];
+  if (!Array.isArray(value)) return hosts;
+  for (const item of value) {
+    try {
+      const host = normalizeTerminalDirectHost(item);
+      if (!hosts.includes(host)) hosts.push(host);
+    } catch { /* A malformed saved rule is dropped, never widened. */ }
+    if (hosts.length >= MAX_TERMINAL_DIRECT_HOSTS) break;
+  }
+  return hosts;
+}
 
 function checkedProxy(value) {
   if (!value) return null;
@@ -151,7 +164,7 @@ function loopbackRoutePort(endpoint) {
 function terminalProxySecrets(bridge, upstreamUrl, proxy) {
   const secrets = [upstreamUrl, proxy.password, encodeURIComponent(proxy.password)];
   if (proxy.username || proxy.password) secrets.push(Buffer.from(`${proxy.username}:${proxy.password}`).toString('base64'));
-  for (const endpoint of [bridge.url, bridge.upstreamOnlyUrl].filter(Boolean)) {
+  for (const endpoint of [bridge.url, bridge.upstreamOnlyUrl, bridge.sshUrl].filter(Boolean)) {
     const { username, password } = new URL(endpoint);
     secrets.push(endpoint, username, password, Buffer.from(`${username}:${password}`).toString('base64'));
   }
@@ -202,6 +215,7 @@ export class TerminalService {
     // launched by a shell with an overridden HOME.
     this.hostKeychainHome = process.platform === 'darwin' ? os.userInfo().homedir : this.hostHome;
     this.settings = new Map();
+    this.directHosts = [];
     this.contexts = new Map();
     this.sessions = new Map();
     this.profileQueues = new Map();
@@ -232,25 +246,22 @@ export class TerminalService {
       const info = await lstat(this.settingsFile);
       if (info.isSymbolicLink() || !info.isFile() || info.size > 1024 * 1024) throw codeError('终端元数据文件无效。', 'TERMINAL_UNSAFE_PATH');
       const document = JSON.parse(await readFile(this.settingsFile, 'utf8'));
-      if (document.schema !== 'envara.terminal' || document.version !== 1 || !Array.isArray(document.profiles)) throw codeError('终端元数据版本无效。');
+      if (document.schema !== 'envara.terminal' || ![1, 2].includes(document.version) || !Array.isArray(document.profiles)) throw codeError('终端元数据版本无效。');
+      this.directHosts = Object.hasOwn(document, 'directHosts') ? savedDirectHosts(document.directHosts)
+        : savedDirectHosts(document.profiles.flatMap(item => Array.isArray(item.directHosts) ? item.directHosts : []));
       for (const item of document.profiles) {
         validId(item.id);
         // Link preferences can be saved before the first directory is picked.
         // A missing directory is still refused by create(), not by all startup.
         if (item.cwd != null && (typeof item.cwd !== 'string' || !path.isAbsolute(item.cwd) || item.cwd.includes('\0'))) throw codeError('终端工作目录无效。');
-        // An invalid saved direct-host list is dropped, never widened.
-        let directHosts = [];
-        try { directHosts = normalizeTerminalDirectHosts(item.directHosts ?? []); } catch { directHosts = []; }
-        this.settings.set(item.id, { ...(item.cwd != null ? { cwd: item.cwd } : {}), ...(typeof item.browserProfileId === 'string' && /^[A-Za-z0-9_-]{1,96}$/.test(item.browserProfileId) ? { browserProfileId: item.browserProfileId } : {}),
-          ...(directHosts.length ? { directHosts } : {}) });
+        this.settings.set(item.id, { ...(item.cwd != null ? { cwd: item.cwd } : {}), ...(typeof item.browserProfileId === 'string' && /^[A-Za-z0-9_-]{1,96}$/.test(item.browserProfileId) ? { browserProfileId: item.browserProfileId } : {}) });
       }
       await chmod(this.settingsFile, 0o600);
     } catch (error) { if (error.code !== 'ENOENT') throw error; }
   }
   async saveSettings() {
-    await ownedFile(this.settingsFile, JSON.stringify({ schema: 'envara.terminal', version: 1,
-      profiles: [...this.settings].map(([id, item]) => ({ id, cwd: item.cwd, ...(item.browserProfileId ? { browserProfileId: item.browserProfileId } : {}),
-        ...(item.directHosts?.length ? { directHosts: [...item.directHosts] } : {}) })) }, null, 2), true);
+    await ownedFile(this.settingsFile, JSON.stringify({ schema: 'envara.terminal', version: 2, directHosts: [...this.directHosts],
+      profiles: [...this.settings].map(([id, item]) => ({ id, cwd: item.cwd, ...(item.browserProfileId ? { browserProfileId: item.browserProfileId } : {}) })) }, null, 2), true);
   }
   updateSettings(id, update) {
     const task = this.settingsQueue.then(async () => {
@@ -274,6 +285,11 @@ export class TerminalService {
     const settled = task.catch(() => {});
     this.profileQueues.set(id, settled);
     settled.then(() => { if (this.profileQueues.get(id) === settled) this.profileQueues.delete(id); });
+    return task;
+  }
+  serializedSettings(operation) {
+    const task = this.settingsQueue.then(async () => { await this.ready; return operation(); });
+    this.settingsQueue = task.catch(() => {});
     return task;
   }
   active(id, kind = null, accountId = null) { return [...this.sessions.values()].find(session => session.profileId === id && (!kind || session.kind === kind) && (!accountId || session.claudeAccountId === accountId) && ['starting', 'running', 'closing'].includes(session.status)); }
@@ -373,6 +389,7 @@ export class TerminalService {
       const routeIdentity = createHash('sha256').update(JSON.stringify({ route, proxyId, epoch,
         core: coreIdentity })).digest('hex');
       return { route, proxyId, proxyUrl: proxyURL(proxy), routeIdentity, isActive, dispose,
+        directHosts: this.globalDirectHosts(), directHostMatch: host => matchesTerminalDirectHost(host, this.directHosts),
         recover: signal => this.resolveSshRoute({ ownerProfileId, route, sessionId, signal, recovery: { epoch, proxyId, coreIdentity } }) };
     } catch (error) { await dispose(); throw error; }
   }
@@ -446,9 +463,9 @@ export class TerminalService {
     const saved = await this.savedTerminals.list(id);
     const ids = id ? [id] : [...new Set([...this.settings.keys(), ...this.contexts.keys(), ...this.sessions.values(), ...saved].map(value => typeof value === 'string' ? value : value.profileId))];
     const accountLists = new Map(await Promise.all([...new Set(saved.filter(entry => entry.kind === 'claude-code').map(entry => entry.profileId))].map(async profileId => [profileId, await this.claudeAccounts.list(profileId)])));
-    return { profiles: ids.map(profileId => {
+    return { directHosts: this.globalDirectHosts(), profiles: ids.map(profileId => {
       const context = this.contexts.get(profileId);
-      return { profileId, name: context?.name ?? null, cwd: this.settings.get(profileId)?.cwd ?? null, browserProfileId: this.settings.get(profileId)?.browserProfileId ?? null, directHosts: [...(this.settings.get(profileId)?.directHosts ?? [])], timezone: context?.timezone ?? null, timezoneSource: context?.timezoneSource ?? 'unknown', language: context?.language ?? null, network: context?.network ?? unknownNetwork(),
+      return { profileId, name: context?.name ?? null, cwd: this.settings.get(profileId)?.cwd ?? null, browserProfileId: this.settings.get(profileId)?.browserProfileId ?? null, timezone: context?.timezone ?? null, timezoneSource: context?.timezoneSource ?? 'unknown', language: context?.language ?? null, network: context?.network ?? unknownNetwork(),
         configDir: context?.configDir ?? null, claudeConfigDir: context?.claudeConfigDir ?? null,
         savedTerminals: saved.filter(entry => entry.profileId === profileId).map(entry => this.savedTerminalMetadata(entry, accountLists.get(profileId))),
         sessions: [...this.sessions.values()].filter(session => session.profileId === profileId).map(session => this.metadata(session)) };
@@ -694,29 +711,28 @@ export class TerminalService {
       return this.snapshot({ id });
     });
   }
-  /* Hosts this environment's terminals reach through the host network instead
+  /* Hosts every environment's terminals reach through the host network instead
    * of its proxy. The main-process bridge enforces the list; the terminal fence
    * is unchanged. Applies to running sessions immediately. */
-  directHosts(id) { validId(id); return [...(this.settings.get(id)?.directHosts ?? [])]; }
-  async setDirectHosts({ id, hosts }) {
-    return this.serialized(id, async () => {
+  globalDirectHosts() { return [...this.directHosts]; }
+  async setGlobalDirectHosts({ hosts } = {}) {
+    return this.serializedSettings(async () => {
       if (this.closed) throw codeError('应用正在退出。', 'APP_CLOSING');
-      validId(id);
       let directHosts;
       try { directHosts = normalizeTerminalDirectHosts(hosts); }
       catch (error) { throw codeError(error.message, error.code ?? 'TERMINAL_DIRECT_HOST_INVALID'); }
-      await this.updateSettings(id, previous => {
-        const next = { ...(previous ?? {}), ...(directHosts.length ? { directHosts } : {}) };
-        if (!directHosts.length) delete next.directHosts;
-        return next;
-      });
-      for (const session of this.sessions.values()) if (session.profileId === id) this.applyHostGrants(session);
-      return this.snapshot({ id });
+      const previous = this.directHosts;
+      this.directHosts = directHosts;
+      try { await this.saveSettings(); }
+      catch (error) { this.directHosts = previous; throw error; }
+      for (const session of this.sessions.values()) this.applyHostGrants(session);
+      return { directHosts: this.globalDirectHosts() };
     });
   }
   applyHostGrants(session) {
-    if (!session.bridge?.setGrantedHosts || session.finished) return;
-    session.bridge.setGrantedHosts([...new Set([...(session.sshGrantedHosts ?? []), ...this.directHosts(session.profileId)])]);
+    if (!session.bridge || session.finished) return;
+    session.bridge.setGrantedHosts?.([...new Set(session.sshGrantedHosts ?? [])]);
+    session.bridge.setDirectRules?.(this.globalDirectHosts());
   }
   /* Which environment a live process belongs to, from its process ancestry. */
   sessionForProcess(chain = []) {
@@ -1036,6 +1052,7 @@ export class TerminalService {
       }
       const endpoint = session.bridge?.url;
       const upstreamOnlyEndpoint = session.bridge?.upstreamOnlyUrl ?? upstreamUrl;
+      const sshEndpoint = session.bridge ? session.bridge.sshUrl : upstreamOnlyEndpoint;
       session.timezone = timezone; session.network = { ...publicNetwork(proxy), ...(typeof context.proxyName === 'string' && context.proxyName ? { routeName: context.proxyName.slice(0, 100) } : {}), ...(session.launchContext.networkEgress?.ok ? { egress: session.launchContext.networkEgress } : {}) };
       this.contexts.set(id, { name: session.launchContext.name, timezone, timezoneSource: session.launchContext.timezoneSource, language: session.language, network: session.network, configDir: directories.config, claudeConfigDir: directories.claude });
       if (source) this.requireDuplicable(source);
@@ -1054,7 +1071,7 @@ export class TerminalService {
       if (sshConfiguration.connections?.length && (!routePort || !this.networkFence || !sshConfiguration.supported))
         throw codeError('SSH 连接需要支持网络围栏的认证代理线路。', 'TERMINAL_SSH_ROUTE_REQUIRED');
       if (this.sshManager && sshConfiguration.supported && routePort && this.networkFence) {
-        const binding = await this.sshManager.createSession({ profileId: id, sessionId: session.sessionId, directories, proxyUrl: upstreamOnlyEndpoint,
+        const binding = await this.sshManager.createSession({ profileId: id, sessionId: session.sessionId, directories, proxyUrl: sshEndpoint,
           signal: session.abortController.signal, onHostNetworkGrantsChanged: hosts => { session.sshGrantedHosts = [...hosts]; this.applyHostGrants(session); } });
         try { this.assertStarting(session); }
         catch (error) { await this.retainLaunchCleanup(session, 'sshBinding', binding); throw error; }

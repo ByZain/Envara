@@ -537,3 +537,12 @@ test('saved terminal RPC uses only a bound entry id and never accepts renderer d
   await assert.rejects(f.controller.dispatch('reopenSavedTerminal', { id: 'prof_a', entryId }), { code: 'PROFILE_NOT_FOUND' });
   assert.equal(released, 2); assert.equal(f.calls.length, count);
 });
+
+test('global direct-host RPCs do not require or route through an environment id', async () => {
+  const f = fixture();
+  f.terminal.globalDirectHosts = () => ['api.example.com'];
+  f.terminal.setGlobalDirectHosts = async args => { f.calls.push(['direct', args]); return { directHosts: args.hosts }; };
+  assert.deepEqual(await f.controller.dispatch('directHostsSnapshot', {}), { directHosts: ['api.example.com'] });
+  assert.deepEqual(await f.controller.dispatch('setDirectHosts', { hosts: ['10.20.0.0/16'] }), { directHosts: ['10.20.0.0/16'] });
+  assert.deepEqual(f.calls, [['direct', { hosts: ['10.20.0.0/16'] }]]);
+});

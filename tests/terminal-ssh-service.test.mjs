@@ -123,6 +123,7 @@ for (const kind of ['shell', 'claude-code']) {
     assert.ok(env.PATH.split(path.delimiter).includes(binding.binDirectory));
     assert.equal(f.calls.create[0].sessionId, result.sessionId); assert.equal(f.calls.create[0].profileId, 'chosen');
     assert.equal(f.calls.create[0].proxyUrl, env.ENVARA_SSH_PROXY_URL);
+    assert.equal(f.calls.create[0].proxyUrl, f.service.sessions.get(result.sessionId).bridge.sshUrl);
     assert.notEqual(env.ENVARA_SSH_PROXY_URL, env.HTTPS_PROXY);
     assert.deepEqual(f.wraps[0].settings.sshProtection.protectedPaths, binding.protectedPaths);
     assert.equal(f.wraps[0].settings.sshProtection.agentSocket, binding.agentSocket);
@@ -156,7 +157,9 @@ for (const kind of ['shell', 'claude-code']) {
     assert.equal(f.calls.create.length, 2); assert.notEqual(first.sessionId, second.sessionId);
     assert.notEqual(f.fakes[0].options.env.SSH_AUTH_SOCK, f.fakes[1].options.env.SSH_AUTH_SOCK);
     assert.notEqual(f.bindings[0].agentRoot, f.bindings[1].agentRoot);
-    assert.equal(f.fakes[0].options.env.ENVARA_SSH_PROXY_URL, f.fakes[1].options.env.ENVARA_SSH_PROXY_URL);
+    assert.equal(f.fakes[0].options.env.ENVARA_SSH_PROXY_URL, f.service.sessions.get(first.sessionId).bridge.sshUrl);
+    assert.equal(f.fakes[1].options.env.ENVARA_SSH_PROXY_URL, f.service.sessions.get(second.sessionId).bridge.sshUrl);
+    assert.notEqual(f.fakes[0].options.env.ENVARA_SSH_PROXY_URL, f.fakes[1].options.env.ENVARA_SSH_PROXY_URL);
     assert.deepEqual(f.fakes[1].written, []);
     await f.service.close({ sessionId: first.sessionId });
     assert.equal(f.bindings[0].disposed, 1); assert.equal(f.bindings[1].disposed, 0);
@@ -306,7 +309,8 @@ test('cross-environment SSH capability pins configuration rather than temporary 
   const second = await f.service.resolveSshRoute({ ...input, sessionId: 'sshsave_0123456789abcdef' });
   assert.equal(first.routeIdentity, second.routeIdentity, 'Temporary listener auth and ports are not saved configuration identity.');
   const owner = await f.start(); assert.equal(owner.network.mode, 'http');
-  assert.equal(new URL(f.fakes[0].options.env.ENVARA_SSH_PROXY_URL).port, '49123', 'B must not replace the owner terminal route.');
+  assert.equal(f.fakes[0].options.env.ENVARA_SSH_PROXY_URL, f.service.sessions.get(owner.sessionId).bridge.sshUrl, 'B must not replace the owner terminal route.');
+  assert.notEqual(new URL(f.fakes[0].options.env.ENVARA_SSH_PROXY_URL).port, String(port));
   assert.equal(new URL(f.fakes[0].options.env.HTTPS_PROXY).port, String(f.wraps[0].settings.routePort));
   const publicState = JSON.stringify(await f.service.snapshot());
   for (const secret of [first.proxyUrl, second.proxyUrl, first.routeIdentity, 'synthetic-b-first', 'synthetic-b-second']) assert(!publicState.includes(secret));

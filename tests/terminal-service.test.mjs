@@ -463,29 +463,65 @@ test('a link-browser preference saved before selecting a folder survives restart
   assert.equal(restored.linkBrowser('profile_a'), 'system');
 });
 
-test('direct-host rules are validated, persisted and merged with SSH host grants on running bridges', async t => {
+test('global direct-host rules are validated, persisted and applied to running bridges in every environment', async t => {
   const f = await fixture(t);
-  const granted = [];
-  const session = { sessionId: 'term_direct', profileId: 'profile_a', status: 'running', finished: false,
-    sshGrantedHosts: ['172.27.2.2'], bridge: { setGrantedHosts: hosts => granted.push(hosts) } };
-  f.service.sessions.set(session.sessionId, session);
-  t.after(() => f.service.sessions.delete(session.sessionId));
-  await assert.rejects(f.service.setDirectHosts({ id: 'profile_a', hosts: ['*.example.com'] }), { code: 'TERMINAL_DIRECT_HOST_INVALID' });
-  await assert.rejects(f.service.setDirectHosts({ id: 'profile_a', hosts: ['127.0.0.1'] }), { code: 'TERMINAL_DIRECT_HOST_INVALID' });
-  assert.deepEqual(granted, []);
-  const saved = await f.service.setDirectHosts({ id: 'profile_a', hosts: ['AIGW.Example.com', '10.2.0.0/16', '172.27.2.2'] });
-  assert.deepEqual(saved.profiles[0].directHosts, ['aigw.example.com', '10.2.0.0/16', '172.27.2.2']);
-  assert.deepEqual(granted.at(-1), ['172.27.2.2', 'aigw.example.com', '10.2.0.0/16']);
-  f.service.sessions.delete(session.sessionId);
+  const changes = { profile_a: { granted: [], direct: [] }, profile_b: { granted: [], direct: [] } };
+  for (const [sessionId, profileId] of [['term_direct_a', 'profile_a'], ['term_direct_b', 'profile_b']]) f.service.sessions.set(sessionId, {
+    sessionId, profileId, status: 'running', finished: false, sshGrantedHosts: [`172.27.${profileId === 'profile_a' ? 2 : 3}.2`],
+    bridge: { setGrantedHosts: hosts => changes[profileId].granted.push(hosts), setDirectRules: hosts => changes[profileId].direct.push(hosts) },
+  });
+  t.after(() => { for (const sessionId of ['term_direct_a', 'term_direct_b']) f.service.sessions.delete(sessionId); });
+  await assert.rejects(f.service.setGlobalDirectHosts({ hosts: ['*.example.com'] }), { code: 'TERMINAL_DIRECT_HOST_INVALID' });
+  await assert.rejects(f.service.setGlobalDirectHosts({ hosts: ['127.0.0.1'] }), { code: 'TERMINAL_DIRECT_HOST_INVALID' });
+  assert.deepEqual(changes, { profile_a: { granted: [], direct: [] }, profile_b: { granted: [], direct: [] } });
+  const saved = await f.service.setGlobalDirectHosts({ hosts: ['AIGW.Example.com', '10.2.0.0/16', '172.27.2.2'] });
+  assert.deepEqual(saved, { directHosts: ['aigw.example.com', '10.2.0.0/16', '172.27.2.2'] });
+  assert.deepEqual(changes.profile_a.granted, [['172.27.2.2']]);
+  assert.deepEqual(changes.profile_b.granted, [['172.27.3.2']]);
+  assert.deepEqual(changes.profile_a.direct.at(-1), ['aigw.example.com', '10.2.0.0/16', '172.27.2.2']);
+  assert.deepEqual(changes.profile_b.direct.at(-1), ['aigw.example.com', '10.2.0.0/16', '172.27.2.2']);
+  const state = await f.service.snapshot({ id: 'profile_a' });
+  assert.deepEqual(state.directHosts, ['aigw.example.com', '10.2.0.0/16', '172.27.2.2']);
+  assert.equal(Object.hasOwn(state.profiles[0], 'directHosts'), false);
+  f.service.sessions.delete('term_direct_a'); f.service.sessions.delete('term_direct_b');
   await f.service.shutdown();
   const restored = new TerminalService({ dataDir: f.service.dataDir, availableLocales: ['C'], resolveContext: async id => ({ id, timezone: 'UTC', proxy: null }),
     claudeKeychain: { prepare: async () => ({ status: 'not-required', changed: false }) },
     ptyFactory: (_shell, _args, options) => new FakePty(options), processControl: { capture: async pid => ({ pid }), close: async ({ pty }) => { pty.exit(); return { ok: true }; } } });
   t.after(() => restored.shutdown().catch(() => {}));
   await restored.ready;
-  assert.deepEqual(restored.directHosts('profile_a'), ['aigw.example.com', '10.2.0.0/16', '172.27.2.2']);
-  await restored.setDirectHosts({ id: 'profile_a', hosts: [] });
-  assert.deepEqual((await restored.snapshot({ id: 'profile_a' })).profiles[0].directHosts, []);
+  assert.deepEqual(restored.globalDirectHosts(), ['aigw.example.com', '10.2.0.0/16', '172.27.2.2']);
+  assert.deepEqual((await restored.snapshot({ id: 'profile_a' })).directHosts, ['aigw.example.com', '10.2.0.0/16', '172.27.2.2']);
+  const stored = JSON.parse(await readFile(restored.settingsFile, 'utf8'));
+  assert.equal(stored.version, 2);
+  assert.deepEqual(stored.directHosts, ['aigw.example.com', '10.2.0.0/16', '172.27.2.2']);
+  assert(stored.profiles.every(profile => !Object.hasOwn(profile, 'directHosts')));
+  assert.deepEqual(await restored.setGlobalDirectHosts({ hosts: [] }), { directHosts: [] });
+});
+
+test('version 1 terminal settings migrate the union of profile rules in file order and drop invalid entries', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'envara-terminal-migration-'));
+  const cwd = path.join(root, 'selected'); await mkdir(cwd);
+  const terminalRoot = path.join(root, 'data', 'terminal'); await mkdir(terminalRoot, { recursive: true, mode: 0o700 });
+  const overflow = Array.from({ length: 70 }, (_, index) => `rule-${index}.example.com`);
+  await writeFile(path.join(terminalRoot, 'workspace.json'), JSON.stringify({ schema: 'envara.terminal', version: 1, profiles: [
+    { id: 'profile_a', cwd, directHosts: ['B.Example.com', '10.1.2.3/16', '*.invalid', 'b.example.com'] },
+    { id: 'profile_b', directHosts: ['a.example.com', '10.0.0.0/8', '127.0.0.1'] },
+    { id: 'profile_c', directHosts: overflow },
+  ] }));
+  const service = new TerminalService({ dataDir: path.join(root, 'data'), availableLocales: ['C'], resolveContext: async id => ({ id, timezone: 'UTC', proxy: null }),
+    claudeKeychain: { prepare: async () => ({ status: 'not-required', changed: false }) },
+    ptyFactory: (_shell, _args, options) => new FakePty(options), processControl: { capture: async pid => ({ pid }), close: async ({ pty }) => { pty.exit(); return { ok: true }; } } });
+  t.after(async () => { await service.shutdown().catch(() => {}); await rm(root, { recursive: true, force: true }); });
+  await service.ready;
+  const expected = ['b.example.com', '10.1.0.0/16', 'a.example.com', '10.0.0.0/8', ...overflow].slice(0, 64);
+  assert.deepEqual(service.globalDirectHosts(), expected);
+  assert.deepEqual((await service.snapshot()).directHosts, expected);
+  await service.setDirectory({ id: 'profile_a', path: cwd });
+  const stored = JSON.parse(await readFile(service.settingsFile, 'utf8'));
+  assert.equal(stored.version, 2);
+  assert.deepEqual(stored.directHosts, expected);
+  assert(stored.profiles.every(profile => !Object.hasOwn(profile, 'directHosts')));
 });
 
 test('link-browser changes share the directory persistence queue across different environments', async t => {

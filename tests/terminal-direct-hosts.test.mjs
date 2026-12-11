@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { normalizeTerminalDirectHost, normalizeTerminalDirectHosts, MAX_TERMINAL_DIRECT_HOSTS } from '../shared/terminal-direct-hosts.mjs';
+import { matchesTerminalDirectHost, normalizeTerminalDirectHost, normalizeTerminalDirectHosts, MAX_TERMINAL_DIRECT_HOSTS } from '../shared/terminal-direct-hosts.mjs';
 
 test('direct hosts accept exact domains, IP literals and bounded CIDR ranges in canonical form', () => {
   const cases = {
@@ -22,5 +22,16 @@ test('direct host lists are de-duplicated after normalization and bounded', () =
   assert.deepEqual(normalizeTerminalDirectHosts(['A.example.com', 'a.example.com.', '10.9.0.0/8', '10.0.0.0/8']), ['a.example.com', '10.0.0.0/8']);
   assert.throws(() => normalizeTerminalDirectHosts('a.example.com'), { code: 'TERMINAL_DIRECT_HOST_INVALID' });
   assert.throws(() => normalizeTerminalDirectHosts(Array.from({ length: MAX_TERMINAL_DIRECT_HOSTS + 1 }, (_, i) => `h${i}.example.com`)),
-    { code: 'TERMINAL_DIRECT_HOST_LIMIT' });
+    { code: 'TERMINAL_DIRECT_HOST_LIMIT', message: '最多可设置 64 条直连规则。' });
+});
+
+test('direct host matching is exact for domains and IP literals, and CIDR only matches numeric destinations', () => {
+  assert.equal(matchesTerminalDirectHost('API.Example.com', ['api.example.com']), true);
+  assert.equal(matchesTerminalDirectHost('api.example.com.', ['api.example.com']), true);
+  assert.equal(matchesTerminalDirectHost('10.20.30.40', ['10.20.0.0/16']), true);
+  assert.equal(matchesTerminalDirectHost('[::ffff:10.20.30.40]', ['10.20.0.0/16']), true);
+  assert.equal(matchesTerminalDirectHost('2001:db8::5', ['2001:db8::/32']), true);
+  assert.equal(matchesTerminalDirectHost('api.example.com', ['10.20.0.0/16']), false);
+  assert.equal(matchesTerminalDirectHost('api.example.com', ['example.com']), false);
+  assert.equal(matchesTerminalDirectHost('192.0.2.5', ['192.0.2.5']), true);
 });

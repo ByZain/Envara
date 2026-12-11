@@ -5,13 +5,14 @@ import tls from 'node:tls';
 import { normalizeSshRoute } from './terminal-ssh-route.mjs';
 import { validateSshProxyUrl, validateSshTarget } from './terminal-ssh-proxy.mjs';
 import { sshConnectDiagnostic } from './terminal-ssh-errors.mjs';
+import { matchesTerminalDirectHost } from '../shared/terminal-direct-hosts.mjs';
 
 const fail = (code = 'SSH_ROUTE_UNAVAILABLE', sshDiagnostic) =>
   Object.assign(new Error('SSH 所选网络不可用，未切换其他路线。'), { code, ...(sshDiagnostic ? { sshDiagnostic } : {}) });
 
 export async function openSshRouteSocket({ target, routeContext, signal, timeoutMs = 10000,
   connect = net.connect, secureConnect = tls.connect } = {}) {
-  let checked, route, proxy;
+  let checked, route, proxy, direct = false;
   try {
     checked = validateSshTarget(target?.host, target?.port);
     route = normalizeSshRoute(routeContext?.route);
@@ -19,6 +20,10 @@ export async function openSshRouteSocket({ target, routeContext, signal, timeout
       || !Number.isInteger(timeoutMs) || timeoutMs < 10 || timeoutMs > 120000) throw fail('SSH_ROUTE_INVALID');
     if (route.kind === 'environment') proxy = validateSshProxyUrl(routeContext.proxyUrl);
     else if (routeContext.proxyUrl != null) throw fail('SSH_ROUTE_INVALID');
+    if (route.kind === 'environment') {
+      if (typeof routeContext.directHostMatch === 'function') direct = routeContext.directHostMatch(checked.host) === true;
+      else direct = matchesTerminalDirectHost(checked.host, routeContext.directHosts);
+    }
   } catch { throw fail('SSH_ROUTE_INVALID', { stage: 'setup', reason: 'setup-failed' }); }
   const active = () => { try { return routeContext.isActive() === true; } catch { return false; } };
   const routeChanged = () => fail('SSH_ROUTE_CHANGED', { stage: 'route', reason: 'unknown' });
@@ -38,7 +43,7 @@ export async function openSshRouteSocket({ target, routeContext, signal, timeout
       else { socket.pause(); resolve(socket); }
     };
     const aborted = () => finish(fail('SSH_ROUTE_CANCELLED'));
-    const connectionFailure = (error, reason) => fail('SSH_ROUTE_UNAVAILABLE', sshConnectDiagnostic(error, { proxy: !!proxy, reason }));
+    const connectionFailure = (error, reason) => fail('SSH_ROUTE_UNAVAILABLE', sshConnectDiagnostic(error, { proxy: !!proxy && !direct, reason }));
     const errored = error => finish(connectionFailure(error));
     const closed = () => finish(connectionFailure(undefined, 'closed'));
     const timer = setTimeout(() => finish(connectionFailure(undefined, 'timeout')), timeoutMs);
@@ -65,7 +70,7 @@ export async function openSshRouteSocket({ target, routeContext, signal, timeout
     };
     const connected = () => {
       if (!active()) { finish(routeChanged()); return; }
-      if (!proxy) { finish(); return; }
+      if (!proxy || direct) { finish(); return; }
       if (proxy.secure && socket.authorized === false) { finish(connectionFailure()); return; }
       const authority = `${net.isIP(checked.host) === 6 ? `[${checked.host}]` : checked.host}:${checked.port}`;
       socket.on('data', response);
@@ -73,7 +78,7 @@ export async function openSshRouteSocket({ target, routeContext, signal, timeout
       catch (error) { finish(connectionFailure(error)); }
     };
     try {
-      socket = proxy ? (proxy.secure ? secureConnect : connect)({ host: proxy.host, port: proxy.port,
+      socket = proxy && !direct ? (proxy.secure ? secureConnect : connect)({ host: proxy.host, port: proxy.port,
         allowHalfOpen: true, ...(proxy.secure ? { rejectUnauthorized: true } : {}) })
         : connect({ host: checked.host, port: checked.port, allowHalfOpen: true });
       if (!socket?.once || !socket?.pause || !socket?.destroy || !socket?.write || !socket?.unshift) throw fail();

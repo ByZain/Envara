@@ -7,7 +7,7 @@ const identifier = (value) => {
   return value;
 };
 
-export const TERMINAL_METHODS = new Set(['terminalSnapshot', 'renameSavedTerminal', 'removeSavedTerminal', 'reopenSavedTerminal', 'chooseWorkspaceDirectory', 'pickTerminalDirectory', 'openTerminal', 'duplicateTerminal', 'writeTerminal', 'resizeTerminal', 'closeTerminal', 'setTerminalLinkBrowser', 'setTerminalDirectHosts', 'listClaudeAccounts', 'createClaudeAccount', 'renameClaudeAccount', 'deleteClaudeAccount', 'claudeInstallationStatus', 'listTerminalSshConnections', 'prepareTerminalSshIdentity', 'prepareTerminalSshPassword', 'setTerminalSshPassword', 'forgetTerminalSshPassword', 'saveTerminalSshConnection', 'removeTerminalSshConnection']);
+export const TERMINAL_METHODS = new Set(['terminalSnapshot', 'renameSavedTerminal', 'removeSavedTerminal', 'reopenSavedTerminal', 'chooseWorkspaceDirectory', 'pickTerminalDirectory', 'openTerminal', 'duplicateTerminal', 'writeTerminal', 'resizeTerminal', 'closeTerminal', 'setTerminalLinkBrowser', 'directHostsSnapshot', 'setDirectHosts', 'listClaudeAccounts', 'createClaudeAccount', 'renameClaudeAccount', 'deleteClaudeAccount', 'claudeInstallationStatus', 'listTerminalSshConnections', 'prepareTerminalSshIdentity', 'prepareTerminalSshPassword', 'setTerminalSshPassword', 'forgetTerminalSshPassword', 'saveTerminalSshConnection', 'removeTerminalSshConnection']);
 for (const method of ['setSavedTerminalPinned', 'moveSavedTerminal', 'stageTerminalAttachments', 'commitTerminalAttachments', 'cancelTerminalAttachments']) TERMINAL_METHODS.add(method);
 const PROFILE_CONFIGURATION = new Set(['updateProfile', 'deleteProfile']);
 const PROXY_CONFIGURATION = new Set(['saveProxy', 'deleteProxy']);
@@ -251,6 +251,8 @@ export class TerminalController {
       if (args.id != null) await this.profile(args.id);
       return this.terminal.snapshot(args);
     }
+    if (method === 'directHostsSnapshot') return { directHosts: this.terminal.globalDirectHosts() };
+    if (method === 'setDirectHosts') return this.terminal.setGlobalDirectHosts({ hosts: args.hosts });
     if (method === 'listTerminalSshConnections') {
       await this.profile(args.id);
       return this.sshList(args.id);
@@ -296,8 +298,6 @@ export class TerminalController {
       /* Which browser this environment's links open in. Allowed while it runs:
        * a link resolves the setting when it is opened. */
       if (method === 'setTerminalLinkBrowser') return this.setLinkBrowser(args);
-      // Applies to running sessions too; the bridge rereads it on every change.
-      if (method === 'setTerminalDirectHosts') return this.setDirectHosts(args);
       await this.profile(args.id);
       if (method === 'saveTerminalSshConnection') return this.saveSSHConnection(args, context);
       if (method === 'setTerminalSshPassword') return this.setSSHPassword(args, context);
@@ -333,11 +333,6 @@ export class TerminalController {
     identifier(args.id);
     await this.profile(args.id);
     return this.terminal.setLinkBrowser({ id: args.id, browserProfileId: args.browserProfileId ?? null });
-  }
-  async setDirectHosts(args) {
-    identifier(args.id);
-    await this.profile(args.id);
-    return this.terminal.setDirectHosts({ id: args.id, hosts: args.hosts });
   }
   async protectMutation(method, args, operation) {
     const changesProfiles = method === 'bulkProfiles' && ['move', 'delete'].includes(args.action);

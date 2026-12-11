@@ -39,7 +39,7 @@ export function TerminalSessionContext({ t, shown, contextOpen, selectedSession,
       <div className="terminal-context-actions">
         {selectedSession?.kind === CLAUDE_SESSION && <button type="button" className="terminal-text-button" disabled={!selectedSession.claudeAccountId || !!pending} onClick={manageCurrentAccount}>{t('管理登录档案')}</button>}
         {onConfigureLinkBrowser && <button className="terminal-text-button" disabled={!selectedProfile || !!pending} onClick={() => { onDismiss(); onConfigureLinkBrowser(activeProfileId); }}><Browsers size={14} />{t('链接浏览器')}</button>}
-        {onConfigureDirectHosts && <button className="terminal-text-button" disabled={!selectedProfile || !!pending} onClick={() => { onDismiss(); onConfigureDirectHosts(activeProfileId); }}><ArrowsSplit size={14} />{t('直连规则')}{selectedMetadata?.directHosts?.length ? ` · ${selectedMetadata.directHosts.length}` : ''}</button>}
+        {onConfigureDirectHosts && <button className="terminal-text-button" disabled={!selectedProfile || !!pending} onClick={() => { onDismiss(); onConfigureDirectHosts(); }}><ArrowsSplit size={14} />{t('直连规则')}</button>}
         {onExport && <button className="terminal-text-button" disabled={!selectedProfile || exportDisabled || !!pending} onClick={() => { onDismiss(); onExport(activeProfileId); }}><DownloadSimple size={14} />{t('导出终端')}</button>}
       </div>
     </div>

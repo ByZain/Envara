@@ -847,8 +847,12 @@ code, pre, kbd, .mono-value { font-family: var(--font-mono); }
 .workspace-tool-disclosure[open] > summary { margin-bottom: 16px; }
 
 /* Terminal direct-connection rules */
-.direct-hosts-modal { width: 540px; }
-.direct-hosts { display: flex; flex-direction: column; gap: var(--space-4); }
+.direct-hosts-page { display: flex; flex-direction: column; gap: var(--space-4); max-width: 760px; }
+.direct-hosts-card { display: flex; flex-direction: column; gap: var(--space-4); padding: var(--space-5); }
+.direct-hosts-head { display: flex; align-items: baseline; justify-content: space-between; gap: var(--space-3); }
+.direct-hosts-head h2 { margin: 0; font-size: var(--font-size-md, 15px); font-weight: 600; color: var(--text); }
+.direct-hosts-count { font-size: var(--font-size-xs); color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.direct-hosts-card > .field-hint { margin: 0; }
 .direct-hosts-notice { display: flex; align-items: flex-start; gap: var(--space-3); padding: var(--space-3) var(--space-4); border: 1px solid var(--warning-border); border-radius: var(--radius-control); background: var(--warning-bg); color: var(--warning); }
 .direct-hosts-notice svg { flex-shrink: 0; margin-top: 2px; }
 .direct-hosts-notice p { margin: 0; color: var(--text-secondary); font-size: var(--font-size-xs); line-height: 1.7; }
@@ -860,5 +864,6 @@ code, pre, kbd, .mono-value { font-family: var(--font-mono); }
 .direct-hosts-list li + li { border-top: 1px solid var(--border); }
 .direct-hosts-list code { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; font-family: var(--font-mono); font-size: var(--font-size-sm); color: var(--text); }
 .direct-hosts-kind { flex-shrink: 0; font-size: var(--font-size-xs); color: var(--text-muted); }
-.direct-hosts-empty { margin: 0; padding: var(--space-4); border: 1px dashed var(--border); border-radius: var(--radius-control); color: var(--text-muted); font-size: var(--font-size-xs); text-align: center; }
-@media (max-width: 600px) { .direct-hosts-modal { width: auto; } }
+.direct-hosts-empty { display: flex; flex-direction: column; align-items: center; gap: var(--space-2); margin: 0; padding: var(--space-5) var(--space-4); border: 1px dashed var(--border); border-radius: var(--radius-control); color: var(--text-muted); font-size: var(--font-size-xs); text-align: center; }
+.direct-hosts-empty svg { color: var(--text-muted); opacity: .7; }
+@media (max-width: 600px) { .direct-hosts-card { padding: var(--space-4); } }

@@ -465,8 +465,9 @@ test('closing an installing session aborts its selected route and never starts a
   const creation = f.service.create({ id: 'chosen', directory: f.cwd, kind: 'claude-code', browserProfileId: 'chosen', requestId: 'request_one', fresh: true });
   const refused = assert.rejects(creation, { code: 'TERMINAL_START_CANCELLED' });
   await entered.promise;
-  assert.equal(options.downloadContext.proxyUrl, 'http://fixture:private-route-secret@127.0.0.1:45763');
   const session = [...f.service.sessions.values()][0];
+  assert.equal(options.downloadContext.proxyUrl, session.bridge.upstreamOnlyUrl);
+  assert.notEqual(options.downloadContext.proxyUrl, 'http://fixture:private-route-secret@127.0.0.1:45763');
   const metadata = f.service.metadata(session);
   assert.equal(metadata.requestId, 'request_one');
   assert.deepEqual(metadata.claudeInstall, { phase: 'downloading', receivedBytes: 1024, totalBytes: 2048, version: '2.1.300' });
