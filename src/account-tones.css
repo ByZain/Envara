@@ -1,0 +1,17 @@
+/* Claude account identity, shared by terminal tabs and the environment page. Six stable tones; the default account
+ * takes the neutral-blue slot. Tones are muted so the active tab stays the
+ * strongest highlight in the toolbar. */
+:root {
+  --account-tone-0: #8fb8f0; --account-tone-1: #6fcfb8; --account-tone-2: #e2b56a;
+  --account-tone-3: #b9a2f0; --account-tone-4: #ee9fb4; --account-tone-5: #9fcf7a;
+}
+:root[data-theme="light"] {
+  --account-tone-0: #2f6fc4; --account-tone-1: #18806b; --account-tone-2: #9a6512;
+  --account-tone-3: #6a4fc0; --account-tone-4: #b23d5e; --account-tone-5: #4c7f22;
+}
+[data-tone="0"] { --account-tone: var(--account-tone-0); }
+[data-tone="1"] { --account-tone: var(--account-tone-1); }
+[data-tone="2"] { --account-tone: var(--account-tone-2); }
+[data-tone="3"] { --account-tone: var(--account-tone-3); }
+[data-tone="4"] { --account-tone: var(--account-tone-4); }
+[data-tone="5"] { --account-tone: var(--account-tone-5); }

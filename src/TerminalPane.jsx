@@ -4,19 +4,26 @@ import { api } from './client.js';
 import { TerminalToolbarHint } from './TerminalToolbarHint.jsx';
 import { useI18n } from './i18n.jsx';
 import { SYSTEM_BROWSER, terminalNetworks } from './link-browser.mjs';
-import { CLAUDE_SESSION, sessionChoiceHost, terminalSessionOptions } from './terminal-session-choice.mjs';
+import { CLAUDE_SESSION, sessionChoiceHost, terminalSessionOptions, withSessionKind } from './terminal-session-choice.mjs';
 import { TerminalErrorNotices } from './terminal-error-notices.mjs';
 import { TerminalStreamStore, terminalHeightForPointer, terminalHeightForKey } from './terminal-state.mjs';
 import { NEW_CLAUDE_ACCOUNT, validClaudeAccountChoice, reconcileClaudeAccountChoice, claudeErrorMessage, validClaudeInstallationChoice, claudeInstallationOptions } from './claude-account-choice.mjs';
 import { TerminalKeychainNotice, terminalKeychainDiagnosticText } from './terminal-keychain-notice.mjs';
 import { reconcileTerminalProfile } from './terminal-profile-selection.mjs';
 import { invalidatePickedTerminalDirectory, terminalDirectoryChoice } from './terminal-directory-choice.mjs';
-import { terminalAccountName, terminalSessionName, terminalsForAccount } from './terminal-account-context.mjs';
+import { terminalAccountName, terminalAccountChip, terminalSessionName, terminalsForAccount, sessionAccounts } from './terminal-account-context.mjs';
 import { TerminalSession } from './terminal-session-view.jsx';
 import { TerminalSavedMenu } from './terminal-saved-menu.jsx';
 import { TerminalSessionContext } from './terminal-session-context.jsx';
 import { TerminalSessionChooser } from './terminal-session-chooser.jsx';
 import { activeStatuses, liveSessions, statusLabels } from './terminal-session-status.mjs';
+import './account-tones.css';
+
+/* Whether a new Claude terminal types `claude` once at its first prompt. A
+ * per-viewer convenience only: storage may be unavailable, and the default is on. */
+const AUTO_START_KEY = 'envara.terminal.autoStartClaude';
+const readAutoStartClaude = () => { try { return localStorage.getItem(AUTO_START_KEY) !== 'off'; } catch { return true; } };
+const saveAutoStartClaude = value => { try { localStorage.setItem(AUTO_START_KEY, value ? 'on' : 'off'); } catch { /* keep the in-memory choice */ } };
 import './terminal.css';
 
 const savedTerminalErrors = {
@@ -64,6 +71,7 @@ export function TerminalDock({ profiles = [], visible = true, onHide, openReques
   const [contextOpen, setContextOpen] = useState(false);
   const [savedEntriesOpen, setSavedEntriesOpen] = useState({});
   const [savedQueries, setSavedQueries] = useState({});
+  const [accountFilters, setAccountFilters] = useState({});
   const [savedEntryEditor, setSavedEntryEditor] = useState(null);
   const savedEntryActionRef = useRef(null), savedEntryScopeRef = useRef({ profileId: activeProfileId });
   const savedEntryFocusRef = useRef(null);
@@ -265,7 +273,7 @@ export function TerminalDock({ profiles = [], visible = true, onHide, openReques
     setSavedEntriesOpen(value => ({ ...value, [activeProfileId]: false }));
     setSavedEntryEditor(null);
     const saved = directoryFor(current?.id)?.browserProfileId;
-    setNewSession({ kind: 'shell', networkId: network.id, browserId: saved === SYSTEM_BROWSER ? SYSTEM_BROWSER : current?.id ?? defaultBrowser(network), directory: null, error: '' });
+    setNewSession(withSessionKind(networks, { networkId: network.id, browserId: saved === SYSTEM_BROWSER ? SYSTEM_BROWSER : current?.id ?? defaultBrowser(network), directory: null, autoStartClaude: readAutoStartClaude(), error: '' }));
   };
   const chooseNewSessionDirectory = async () => {
     const host = chooserHost(newSession);
@@ -335,10 +343,12 @@ export function TerminalDock({ profiles = [], visible = true, onHide, openReques
     }
     const requestId = crypto.randomUUID();
     setNewSession(value => value ? { ...value, requestId, error: '' } : value);
-    const result = await openForProfile(host.id, { forceNew: true, directoryToken: newSession.directory?.token ?? null, kind: newSession.kind, browserProfileId: newSession.browserId, claudeAccountId, requestId, ...(newSession.kind === CLAUDE_SESSION ? claudeInstallationOptions(claudeInstallation, host.id, newSession.installSource) : {}) });
+    const startClaude = newSession.kind === CLAUDE_SESSION && newSession.autoStartClaude !== false;
+    if (newSession.kind === CLAUDE_SESSION) saveAutoStartClaude(startClaude);
+    const result = await openForProfile(host.id, { forceNew: true, startClaude, directoryToken: newSession.directory?.token ?? null, kind: newSession.kind, browserProfileId: newSession.browserId, claudeAccountId, requestId, ...(newSession.kind === CLAUDE_SESSION ? claudeInstallationOptions(claudeInstallation, host.id, newSession.installSource) : {}) });
     if (result !== false) setNewSession(null);
   };
-  const openForProfile = useCallback((profileId, { forceNew = false, directoryToken = null, kind = 'shell', browserProfileId = null, claudeAccountId, requestId, claudeInstallSource } = {}) => {
+  const openForProfile = useCallback((profileId, { forceNew = false, directoryToken = null, kind = 'shell', browserProfileId = null, claudeAccountId, requestId, claudeInstallSource, startClaude = false } = {}) => {
     if (!desktopAvailable || !profileId) return Promise.resolve();
     if (openingRef.current.has(profileId)) return openingRef.current.get(profileId);
     const operation = (async () => {
@@ -354,6 +364,12 @@ export function TerminalDock({ profiles = [], visible = true, onHide, openReques
           ? await api.call('openTerminal', { id: profileId, columns: 100, rows: 12, fresh: true, ...terminalSessionOptions(kind, browserProfileId, claudeAccountId), ...(claudeInstallSource ? { claudeInstallSource } : {}), ...(requestId ? { requestId } : {}), ...(directoryToken ? { directoryToken } : {}) })
           : source ? await api.call('duplicateTerminal', { sessionId: source.sessionId }) : await api.call('openTerminal', { id: profileId, columns: 100, rows: 12 });
         if (!session?.canceled && mountedRef.current) { acceptSession(session, { select: selectionRevision === selectionRevisionRef.current }); await refresh(); }
+        /* Types the unchanged command once, exactly as the user would at the
+         * prompt; no arguments are added. The shell buffers it until ready. */
+        if (startClaude && kind === CLAUDE_SESSION && !session?.canceled && session?.status === 'running' && session.kind === CLAUDE_SESSION) {
+          try { await api.call('writeTerminal', { sessionId: session.sessionId, data: 'claude\r' }); }
+          catch { /* The terminal stays open at its prompt; the user can type claude. */ }
+        }
         return true;
       } catch (error) {
         if (requestId) setNewSession(value => value?.requestId === requestId ? { ...invalidatePickedTerminalDirectory(value), requestId: null, error: claudeErrorMessage(error.message, error.code) || '终端无法启动。', keychainDiagnostic: terminalKeychainDiagnosticText(error.keychainDiagnostic) } : value);
@@ -527,6 +543,12 @@ export function TerminalDock({ profiles = [], visible = true, onHide, openReques
   const savedQuery = savedQueries[activeProfileId] ?? '';
   const entryEditor = savedEntryEditor?.profileId === activeProfileId ? savedEntryEditor : null;
   const sessions = liveSessions(selectedMetadata?.sessions);
+  /* With two or more accounts open in this environment, tabs can be narrowed
+   * to one account. Plain shells stay visible under every filter. */
+  const openAccounts = sessionAccounts(sessions, t);
+  const requestedAccount = accountFilters[activeProfileId] ?? null;
+  const accountFilter = openAccounts.length > 1 && openAccounts.some(account => account.id === requestedAccount) ? requestedAccount : null;
+  const visibleSessions = accountFilter ? sessions.filter(session => session.kind !== CLAUDE_SESSION || (session.claudeAccountId || 'default') === accountFilter) : sessions;
   const selectedSession = sessions.find(session => session.sessionId === activeSessions[activeProfileId]) ?? sessions.at(-1) ?? null;
   const manageCurrentAccount = () => {
     if (!selectedSession?.claudeAccountId || selectedSession.kind !== CLAUDE_SESSION || pending) return;
@@ -545,7 +567,13 @@ export function TerminalDock({ profiles = [], visible = true, onHide, openReques
   const canCloseSelected = selectedSession && activeStatuses.has(selectedSession.status) && !cancellingSessionId && (!pending || (selectedSession.status === 'starting' && pending.startsWith('open:')));
   const sessionName = session => terminalSessionName(session, sessions, t);
   const sessionTitle = session => [sessionName(session), session.kind === CLAUDE_SESSION
-    ? t('登录档案：{name}', { name: terminalAccountName(session, t) }) : null].filter(Boolean).join('\n');
+    ? t('Claude 账号：{name}', { name: terminalAccountName(session, t) }) : t('不含 Claude'), session.cwd || null].filter(Boolean).join('\n');
+  const chooseAccountFilter = accountId => {
+    setAccountFilters(value => ({ ...value, [activeProfileId]: accountId }));
+    if (!accountId || !selectedSession || selectedSession.kind !== CLAUDE_SESSION || (selectedSession.claudeAccountId || 'default') === accountId) return;
+    const first = sessions.find(session => session.kind === CLAUDE_SESSION && (session.claudeAccountId || 'default') === accountId);
+    if (first) selectSession(activeProfileId, first.sessionId);
+  };
   const sessionUnavailable = Boolean(activeSessions[activeProfileId] && !selectedSession && !loading);
   const hasLiveSession = sessions.length > 0;
   /* The selected terminal's own route first: which network it leaves through,
@@ -628,7 +656,14 @@ export function TerminalDock({ profiles = [], visible = true, onHide, openReques
         {!profiles.length && <option value="">{t('环境终端')}</option>}
         {profiles.map(profile => <option key={profile.id} value={profile.id}>{profile.name}</option>)}
       </select></div>}
-      <div className="terminal-session-tabs" ref={sessionTabsRef} role="tablist" aria-label={t('终端会话')}>{sessions.map((session, index) => <button key={session.sessionId} ref={session.sessionId === selectedSession?.sessionId ? selectedSessionTabRef : undefined} className={`terminal-session-tab ${session.sessionId === selectedSession?.sessionId ? 'is-active' : ''}`} title={sessionTitle(session)} role="tab" aria-selected={session.sessionId === selectedSession?.sessionId} tabIndex={session.sessionId === selectedSession?.sessionId || (!selectedSession && index === 0) ? 0 : -1} onKeyDown={event => navigateTabs(event, sessions, index, target => selectSession(activeProfileId, target.sessionId))} onClick={() => selectSession(activeProfileId, session.sessionId)}><span className={`terminal-tab-dot ${session.status === 'running' ? 'is-running' : ''}`} /><span className="terminal-session-name">{sessionName(session, index)}</span>{session.status !== 'running' && <small>{t(statusLabels[session.status] || session.status)}</small>}</button>)}</div>
+      {openAccounts.length > 1 && <div className="terminal-account-filter" role="group" aria-label={t('按 Claude 账号筛选')}>
+        <button type="button" aria-pressed={!accountFilter} onClick={() => chooseAccountFilter(null)}>{t('全部')}</button>
+        {openAccounts.map(account => <button key={account.id} type="button" aria-pressed={accountFilter === account.id} title={t('只看「{name}」的终端', { name: account.label })} onClick={() => chooseAccountFilter(account.id)}><span className="terminal-account-swatch" data-tone={account.tone} />{account.label}</button>)}
+      </div>}
+      <div className="terminal-session-tabs" ref={sessionTabsRef} role="tablist" aria-label={t('终端会话')}>{visibleSessions.map((session, index) => {
+        const chip = terminalAccountChip(session, t);
+        return <button key={session.sessionId} ref={session.sessionId === selectedSession?.sessionId ? selectedSessionTabRef : undefined} className={`terminal-session-tab ${session.sessionId === selectedSession?.sessionId ? 'is-active' : ''}`} title={sessionTitle(session)} role="tab" aria-selected={session.sessionId === selectedSession?.sessionId} tabIndex={session.sessionId === selectedSession?.sessionId || (!selectedSession && index === 0) ? 0 : -1} onKeyDown={event => navigateTabs(event, visibleSessions, index, target => selectSession(activeProfileId, target.sessionId))} onClick={() => selectSession(activeProfileId, session.sessionId)}><span className={`terminal-tab-dot ${session.status === 'running' ? 'is-running' : ''}`} /><span className="terminal-session-name">{sessionName(session)}</span>{chip && <span className="terminal-account-chip" data-tone={chip.tone}>{chip.label}</span>}{session.status !== 'running' && <small>{t(statusLabels[session.status] || session.status)}</small>}</button>;
+      })}</div>
       <div className="terminal-toolbar-actions">
         <TerminalToolbarHint enabled={shown} label={t('复制会话')} description={t('使用相同登录档案和环境配置，新建独立终端。')}><button type="button" className="terminal-text-button terminal-duplicate-session" disabled={!desktopAvailable || selectedSession?.status !== 'running' || !!pending} aria-label={t('复制会话')} aria-busy={pending.startsWith('duplicate:') || undefined} onClick={() => { setContextOpen(false); setSavedEntriesOpen(value => ({ ...value, [activeProfileId]: false })); setSavedEntryEditor(null); setNewSession(null); void duplicateSession(selectedSession); }}><Copy size={16} /><span>{t(pending.startsWith('duplicate:') ? '复制中…' : '复制会话')}</span></button></TerminalToolbarHint>
         {selectedProfile && <TerminalSavedMenu t={t} shown={shown} savedMenuOpen={savedMenuOpen}
