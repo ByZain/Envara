@@ -693,8 +693,9 @@ function accountAssociationFixture(options = {}) {
 async function manageAssociatedAccount({ language = 'zh-CN', accountId = 'synthetic_account_a', browserId } = {}) {
   const label = text => translate(text, language);
   await page.getByRole('button', { name: label('新建会话'), exact: true }).click();
-  await page.locator('.terminal-session-kind').getByRole('button', { name: 'Claude Code', exact: true }).click();
-  if (browserId) await page.locator('.terminal-new-session > label').filter({ hasText: label('浏览器') }).locator('select').selectOption(browserId);
+  // The account field appears when the route is a proxy network plus one of its
+  // environment browsers; plain shells and the system browser cannot carry Claude.
+  await page.locator('.terminal-new-session > label').filter({ hasText: label('浏览器') }).locator('select').selectOption(browserId || profileId);
   const accounts = page.getByRole('combobox', { name: label('登录档案'), exact: true });
   await page.waitForFunction(() => !document.querySelector('.terminal-account-field select')?.disabled);
   await accounts.selectOption(accountId);
@@ -705,8 +706,11 @@ async function manageAssociatedAccount({ language = 'zh-CN', accountId = 'synthe
 test('account association keeps named terminal labels and exposes the bound profile in tooltips and settings', { skip: noDisplay }, async () => {
   await setSize(1120, 720); await mount(accountAssociationFixture());
   const tabs = page.locator('.terminal-session-tab');
-  assert.equal(await tabs.first().innerText(), 'Custom task name · 1');
-  assert.equal(await tabs.first().getAttribute('title'), 'Custom task name · 1\n登录档案：Synthetic named login profile');
+  const first = tabs.first();
+  assert.equal(await first.locator('.terminal-session-name').innerText(), 'Custom task name · 1');
+  assert.equal(await first.locator('.terminal-account-chip').innerText(), 'Synthetic named login profile');
+  assert.equal(await first.getAttribute('title'), 'Custom task name · 1\nClaude 账号：Synthetic named login profile\n/synthetic/project');
+  assert.equal(await page.getByRole('group', { name: '按 Claude 账号筛选', exact: true }).count(), 1);
   await tabs.first().click();
   await page.getByLabel('会话设置', { exact: true }).click();
   assert.equal(await page.locator('.terminal-context-account').innerText(), 'Synthetic named login profile');
@@ -716,7 +720,8 @@ test('account association keeps named terminal labels and exposes the bound prof
   assert.equal(await page.locator('.terminal-context-account').innerText(), 'Renamed default profile');
   await page.getByLabel('会话设置', { exact: true }).click();
   await tabs.last().click();
-  assert.equal((await tabs.last().getAttribute('title')).includes('登录档案'), false);
+  assert.match(await tabs.last().getAttribute('title'), /\n不含 Claude\n\/synthetic\/project$/);
+  assert.equal(await tabs.last().locator('.terminal-account-chip').count(), 0);
   await page.getByLabel('会话设置', { exact: true }).click();
   assert.equal(await page.locator('.terminal-context-account').count(), 0);
   await assertNoCommandOrSpawn();
@@ -759,7 +764,9 @@ test('account association preserves backend usage guards and never merges the sa
   assert.deepEqual(await page.locator('.terminal-account-session-name').allTextContents(), ['Foreign environment task']);
   await page.locator('.terminal-account-session').click(); await frames();
   assert.equal(await page.getByRole('combobox', { name: '终端环境', exact: true }).inputValue(), otherId);
-  assert.equal(await page.locator('.terminal-session-tab[aria-selected="true"]').innerText(), 'Foreign environment task');
+  const selectedTab = page.locator('.terminal-session-tab[aria-selected="true"]');
+  assert.equal(await selectedTab.locator('.terminal-session-name').innerText(), 'Foreign environment task');
+  assert.equal(await selectedTab.locator('.terminal-account-chip').innerText(), 'Synthetic named login profile');
   await assertNoCommandOrSpawn();
 });
 
@@ -799,7 +806,7 @@ test('current-session account management opens the bound profile directly withou
   await page.getByLabel('会话设置', { exact: true }).click();
   await page.getByRole('button', { name: '管理登录档案', exact: true }).click();
   await page.locator('.terminal-manage-account .terminal-account-sessions').waitFor();
-  assert.equal(await page.locator('.terminal-manage-account .terminal-session-kind').count(), 0);
+  assert.equal(await page.locator('.terminal-manage-account .terminal-claude-note').count(), 0);
   assert.equal(await page.locator('.terminal-manage-account .terminal-start-button').count(), 0);
   assert.equal(await page.getByRole('textbox', { name: '修改档案名称', exact: true }).inputValue(), 'Synthetic named login profile');
   assert.equal(await page.locator('.terminal-account-session').count(), 2);

@@ -195,7 +195,7 @@ test('same-name live tabs are numbered within their environment and the saved en
   ] } });
   assert.deepEqual(await page.locator('.terminal-session-name').allTextContents(), [`${entry.name} · 1`, `${entry.name} · 2`]);
   assert.deepEqual(await page.locator('.terminal-session-tab').evaluateAll(tabs => tabs.map(tab => tab.title)),
-    [`${entry.name} · 1\n登录档案：${entry.claudeAccountName}`, `${entry.name} · 2\n登录档案：${entry.claudeAccountName}`]);
+    [`${entry.name} · 1\nClaude 账号：${entry.claudeAccountName}\n${entry.cwd}`, `${entry.name} · 2\nClaude 账号：${entry.claudeAccountName}\n${entry.cwd}`]);
   assert.equal(await page.locator('.terminal-session-tab').nth(1).getAttribute('aria-selected'), 'true');
   await page.evaluate(() => { window.savedLatestSameNameView = document.querySelectorAll('.terminal-session-view')[1]; });
   await page.locator('.terminal-session-tab').nth(0).click();
@@ -210,7 +210,7 @@ test('same-name live tabs are numbered within their environment and the saved en
   await page.locator('.terminal-session-tab').filter({ hasText: other.name }).waitFor();
   assert.equal(await page.locator('.terminal-session-tab').count(), 1);
   assert.equal(await page.locator('.terminal-session-name').textContent(), other.name, 'another environment does not contribute to duplicate numbering');
-  assert.equal(await page.locator('.terminal-session-tab').getAttribute('title'), `${other.name}\n登录档案：${other.claudeAccountName}`, 'the tooltip uses the selected environment’s bound profile');
+  assert.equal(await page.locator('.terminal-session-tab').getAttribute('title'), `${other.name}\nClaude 账号：${other.claudeAccountName}\n${other.cwd}`, 'the tooltip uses the selected environment’s bound profile');
   assert.equal((await methods()).filter(method => method === 'reopenSavedTerminal').length, 1);
   await assertNoFallback();
 });

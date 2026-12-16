@@ -231,3 +231,15 @@ button:is(.terminal-icon-button, .terminal-text-button, .terminal-empty-start, .
 }
 
 .terminal-keychain-diagnostic { display: block; font-size: 10px; line-height: 1.4; overflow-wrap: anywhere; }
+
+.terminal-account-chip { flex: none; max-width: 84px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 1px 6px; border-radius: 999px; font-size: 11px; line-height: 16px; color: var(--account-tone); background: color-mix(in srgb, var(--account-tone) 16%, transparent); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--account-tone) 30%, transparent); }
+.terminal-account-swatch { width: 7px; height: 7px; flex: none; border-radius: 50%; background: var(--account-tone); }
+.terminal-account-filter { display: flex; align-items: center; flex: none; gap: 2px; padding: 2px; border-radius: var(--radius-control, 8px); background: var(--bg-inset); }
+.terminal-account-filter button { display: inline-flex; align-items: center; gap: 5px; max-width: 96px; min-height: 24px; padding: 2px 8px; border: 0; border-radius: 6px; background: transparent; color: var(--text-muted); font: inherit; font-size: var(--font-size-xs, 12px); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.terminal-account-filter button:hover { background: var(--icon-hover); color: var(--text); }
+.terminal-account-filter button[aria-pressed="true"] { background: var(--control-bg); color: var(--text); box-shadow: var(--shadow-soft); }
+.terminal-account-filter button:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.terminal-claude-note.is-included { color: var(--text-secondary); }
+@media (max-width: 760px) { .terminal-account-filter button { max-width: 64px; } }
+.terminal-new-session > label.terminal-auto-claude { display: flex; align-items: center; gap: 8px; color: var(--text-secondary); font-size: var(--font-size-sm, 13px); cursor: pointer; }
+.terminal-auto-claude input { width: 15px; height: 15px; margin: 0; accent-color: var(--accent); }

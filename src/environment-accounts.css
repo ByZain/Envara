@@ -1,0 +1,35 @@
+/* Claude accounts on the environment detail page. Follows .context-directory:
+ * a bordered-bottom section with a muted caption, compact rows below. */
+.environment-accounts { display: flex; flex-direction: column; gap: var(--space-2, 8px); padding: var(--space-4, 16px) 0; border-bottom: 1px solid var(--border); }
+.environment-accounts-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2, 8px); min-height: 24px; }
+.environment-accounts-head > span { color: var(--text-muted); font-size: var(--font-size-xs, 12px); }
+.environment-accounts-add { display: inline-flex; align-items: center; gap: 4px; padding: 3px 8px; border: 0; border-radius: 6px; background: transparent; color: var(--accent-text); font: inherit; font-size: var(--font-size-xs, 12px); }
+.environment-accounts-add:hover:not(:disabled) { background: var(--icon-hover); }
+.environment-accounts-add:disabled { opacity: .5; }
+.environment-accounts-note { margin: 0; color: var(--text-muted); font-size: var(--font-size-xs, 12px); line-height: 1.55; }
+.environment-accounts-list { display: flex; flex-direction: column; margin: 0; padding: 0; list-style: none; border: 1px solid var(--border); border-radius: var(--radius, 10px); background: var(--bg-card); overflow: hidden; }
+.environment-accounts-list > li { display: flex; align-items: center; gap: 8px; min-height: 38px; padding: 6px 8px 6px 12px; font-size: var(--font-size-sm, 13px); }
+.environment-accounts-list > li + li { border-top: 1px solid var(--border-soft); }
+.environment-accounts-list > li.is-editing { padding: 8px 12px; }
+.environment-accounts-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
+.environment-accounts-live { flex: none; padding: 1px 7px; border-radius: 999px; font-size: 11px; line-height: 16px; color: var(--success); background: var(--success-bg); }
+.environment-accounts-row-actions { display: flex; flex: none; gap: 2px; }
+.environment-accounts-icon { display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; border: 0; border-radius: 6px; background: transparent; color: var(--text-muted); }
+.environment-accounts-icon:hover:not(:disabled) { background: var(--icon-hover); color: var(--text); }
+.environment-accounts-icon:disabled { opacity: .35; }
+.environment-accounts-icon:focus-visible, .environment-accounts-add:focus-visible, .environment-accounts-actions button:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.environment-accounts-rename { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; width: 100%; }
+.environment-accounts-rename input { flex: 1 1 140px; min-width: 0; min-height: 28px; padding: 4px 8px; border: 1px solid var(--input-border); border-radius: 6px; background: var(--input-bg); color: var(--text); font: inherit; font-size: var(--font-size-sm, 13px); }
+.environment-accounts-new { padding: 8px 12px; border: 1px dashed var(--border-strong); border-radius: var(--radius, 10px); }
+.environment-accounts-actions { display: flex; flex: none; gap: 4px; margin-left: auto; }
+.environment-accounts-actions button { min-height: 26px; padding: 3px 10px; border: 1px solid var(--control-border); border-radius: 6px; background: var(--control-bg); color: var(--text); font: inherit; font-size: var(--font-size-xs, 12px); }
+.environment-accounts-actions button:hover:not(:disabled) { background: var(--control-hover); }
+.environment-accounts-actions button:disabled { opacity: .5; }
+.environment-accounts-actions button[type="submit"] { background: var(--primary-bg); border-color: var(--primary-bg); color: var(--primary-text); }
+.environment-accounts-actions button.is-danger { background: var(--danger-button); border-color: var(--danger-button); color: var(--primary-text); }
+.environment-accounts-confirm { display: flex; flex-direction: column; gap: 6px; width: 100%; }
+.environment-accounts-confirm strong { font-weight: var(--weight-medium, 500); }
+.environment-accounts-confirm p { margin: 0; color: var(--text-muted); font-size: var(--font-size-xs, 12px); line-height: 1.55; }
+.environment-accounts-error { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 10px; border: 1px solid var(--danger-border); border-radius: 8px; background: var(--danger-bg); color: var(--danger); font-size: var(--font-size-xs, 12px); }
+.environment-accounts-error button { border: 0; background: transparent; color: inherit; font: inherit; text-decoration: underline; }
+.environment-accounts .terminal-account-swatch { width: 8px; height: 8px; flex: none; border-radius: 50%; background: var(--account-tone); }

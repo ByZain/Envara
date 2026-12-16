@@ -14,6 +14,20 @@ export function sessionChoiceHost(networks, choice, preferredId) {
   return network.profiles.find(profile => profile.id === browserId) ?? network.profiles[0] ?? null;
 }
 
+/** Every terminal includes Claude when its route can carry it: a proxied
+ *  network and one of that network's environment browsers. The host network
+ *  and the system browser stay plain shells, because a dedicated Claude
+ *  session never falls back to unrouted traffic or an outside browser. */
+export function sessionKindFor(networks, choice) {
+  if (!choice || choice.browserId === SYSTEM_BROWSER || choice.networkId === 'direct') return 'shell';
+  const network = networks.find(item => item.id === choice.networkId);
+  return network?.profiles.some(profile => profile.id === choice.browserId && profile.proxyId) ? CLAUDE_SESSION : 'shell';
+}
+
+export function withSessionKind(networks, choice) {
+  return { ...choice, kind: sessionKindFor(networks, choice) };
+}
+
 export function changeSessionKind(networks, choice, kind, preferredId) {
   const available = sessionNetworks(networks, kind);
   const network = available.find(item => item.id === choice.networkId) ?? available[0];
