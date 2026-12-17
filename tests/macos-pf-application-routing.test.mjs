@@ -56,7 +56,7 @@ function fixture(state = acceptedState()) {
   return { state, calls, native, adapter: new MacOSPFApplicationRouting({ native }) };
 }
 function launchParameters(routeId) { return { routeId, application: { ...application }, args: ['literal;$(never-a-shell)'], cwd,
-  env: { TZ: 'Asia/Manila', ENVARA_PROFILE_ID: application.profileId, ENVARA_ROUTE_ID: routeId } }; }
+  env: { LANG: 'en_US.UTF-8', LC_ALL: 'en_US.UTF-8', TZ: 'Asia/Manila', ENVARA_PROFILE_ID: application.profileId, ENVARA_ROUTE_ID: routeId } }; }
 
 test('missing PF helper stays unavailable without borrowing NE authorization', async () => {
   const adapter = new MacOSPFApplicationRouting();
@@ -235,6 +235,7 @@ test('prepared route binds managed core, application identity and GID before nat
   assert.equal(launched.sessionId, 'owned_session'); assert.equal(launched.pid, 70001);
   const payload = value.calls.find(call => call.method === 'launch').params;
   assert.deepEqual(payload.args, ['literal;$(never-a-shell)']); assert.equal(payload.route, undefined);
+  assert.equal(payload.env.LANG, 'en_US.UTF-8'); assert.equal(payload.env.LC_ALL, 'en_US.UTF-8');
   assert.equal(JSON.stringify(payload).includes(params.route.password), false);
   await value.adapter.shutdown();
   assert.deepEqual(value.calls.slice(-3).map(call => call.method), ['stop', 'revoke', 'shutdown']);
@@ -279,6 +280,8 @@ test('launch rechecks readiness, prepared identity and rejects proxy environment
   await assert.rejects(value.adapter.launch(changed), { code: 'APPLICATION_ROUTING_NOT_READY' });
   const proxyEnv = launchParameters(prepared.routeId); proxyEnv.env.HTTPS_PROXY = 'http://127.0.0.1:1';
   await assert.rejects(value.adapter.launch(proxyEnv), { code: 'APPLICATION_ROUTING_PROTOCOL_ERROR' });
+  const nonEnglishLocale = launchParameters(prepared.routeId); nonEnglishLocale.env.LANG = 'zh_CN.UTF-8';
+  await assert.rejects(value.adapter.launch(nonEnglishLocale), { code: 'APPLICATION_ROUTING_NOT_READY' });
   value.state.verification.checks.dns = false;
   await assert.rejects(value.adapter.launch(launchParameters(prepared.routeId)), { code: 'APPLICATION_ROUTING_NOT_READY' });
   assert.equal(value.calls.some(call => call.method === 'launch'), false);

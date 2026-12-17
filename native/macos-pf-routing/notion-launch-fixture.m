@@ -132,12 +132,15 @@ static int metadata(const char *bundle) {
     NSData *data=[NSJSONSerialization dataWithJSONObject:value options:0 error:NULL];
     return !data || fwrite(data.bytes,1,data.length,stdout)!=data.length || putchar('\n')==EOF ? 109:0;
 }
-static int context_plan(const char *environment, const char *registration, const char *language, const char *port) {
+static int context_plan(const char *environment, const char *registration, const char *language, const char *port,
+                        enum envara_notion_engine engine, const char *identifier) {
     struct envara_notion_plan plan={0}; struct envara_gui_request request={0};
-    if(strlen(language)>=sizeof(request.browser_locale)) return 110;
-    strcpy(request.browser_locale,language);strcpy(request.timezone,"Asia/Manila");
-    if(plan_paths(environment,registration,&plan) || plan_locale(language,&plan)) return 111;
     struct envara_app_registration app={0};strcpy(app.snapshot.executable,"/owned/fixture");
+    if(strlen(language)>=sizeof(request.browser_locale) ||
+       (identifier && strlen(identifier)>=sizeof(app.snapshot.identifier))) return 110;
+    strcpy(request.browser_locale,language);strcpy(request.timezone,"Asia/Manila");
+    if(plan_paths(environment,registration,&plan) || plan_locale(&plan)) return 111;
+    if(identifier) strcpy(app.snapshot.identifier,identifier);
     struct envara_notion_context context={.front_port=23456};
     int missing=port&&!strcmp(port,"null");
     if(port&&!missing){char *end=NULL;errno=0;unsigned long value=strtoul(port,&end,10);
@@ -160,7 +163,7 @@ static int context_plan(const char *environment, const char *registration, const
         NSData *data=[NSJSONSerialization dataWithJSONObject:report options:0 error:NULL];
         return !data||fwrite(data.bytes,1,data.length,stdout)!=data.length||putchar('\n')==EOF?114:0;
     }
-    if(plan_arguments(&app,&request,&context,ENVARA_NOTION_ENGINE_VSCODE,&plan)) return 112;
+    if(plan_arguments(&app,&context,engine,&plan)) return 112;
     NSMutableArray *arguments=[NSMutableArray array],*values=[NSMutableArray array];
     for(int i=0;i<plan.argument_count;i++) [arguments addObject:@(plan.arguments[i])];
     for(unsigned i=0;env.values[i];i++) [values addObject:@(env.values[i])];
@@ -270,10 +273,18 @@ int main(int argc, char **argv) {
         if (argc == 3 && !strcmp(argv[1], "metadata")) return metadata(argv[2]);
         if (argc == 3 && !strcmp(argv[1], "validation-scope")) return validation_scope_test(argv[2]);
         if (argc == 2 && !strcmp(argv[1], "step-frames")) return step_frames_test();
-        if (argc == 5 && !strcmp(argv[1], "context")) return context_plan(argv[2],argv[3],argv[4],NULL);
-        if (argc == 6 && !strcmp(argv[1], "context-port")) return context_plan(argv[2],argv[3],argv[4],argv[5]);
+        if (argc == 5 && !strcmp(argv[1], "context")) return context_plan(argv[2],argv[3],argv[4],NULL,ENVARA_NOTION_ENGINE_VSCODE,"");
+        if (argc == 6 && !strcmp(argv[1], "context-port")) return context_plan(argv[2],argv[3],argv[4],argv[5],ENVARA_NOTION_ENGINE_VSCODE,"");
+        if (argc == 8 && !strcmp(argv[1], "context-plan")) {
+            enum envara_notion_engine engine = ENVARA_NOTION_ENGINE_NONE;
+            if (!strcmp(argv[6], "electron")) engine = ENVARA_NOTION_ENGINE_ELECTRON;
+            else if (!strcmp(argv[6], "chromium")) engine = ENVARA_NOTION_ENGINE_CHROMIUM;
+            else if (!strcmp(argv[6], "vscode")) engine = ENVARA_NOTION_ENGINE_VSCODE;
+            else return 110;
+            return context_plan(argv[2],argv[3],argv[4],argv[5],engine,argv[7]);
+        }
         if ((argc == 3 || argc == 4) && !strcmp(argv[1], "scoped-profile")) {
-            char profile[PATH_MAX]; int p = atoi(argv[2]);
+            char profile[ENVARA_NOTION_PROFILE_CAPACITY]; int p = atoi(argv[2]);
             if (p < 1024 || p > 65535 || envara_notion_scoped_profile((uint16_t)p, argc == 4 ? argv[3] : NULL, profile, sizeof(profile))) return 106;
             puts(profile); return 0;
         }

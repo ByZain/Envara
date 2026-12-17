@@ -26,6 +26,8 @@ const args = value => {
   if (!Array.isArray(value) || value.length > 128 || value.some(item => typeof item !== 'string' || item.length > 8192 || /[\0\r\n]/.test(item))) reject('APPLICATION_ROUTING_PROTOCOL_ERROR');
   return [...value];
 };
+/* LANG and LC_ALL stay in the transport whitelist so the main process's fixed
+ * English environment reaches the child; launch rejects every other value. */
 const environmentKeys = new Set(['PATH', 'HOME', 'USERPROFILE', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME', 'CLAUDE_CONFIG_DIR', 'TMPDIR', 'TMP', 'TEMP', 'LANG', 'LC_ALL', 'NPM_CONFIG_USERCONFIG', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_NOSYSTEM', 'DO_NOT_TRACK', 'DISABLE_TELEMETRY', 'DISABLE_ERROR_REPORTING', 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC', 'TZ', 'ENVARA_PROFILE_ID', 'ENVARA_ROUTE_ID']);
 function environment(value = {}) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) reject('APPLICATION_ROUTING_PROTOCOL_ERROR');
@@ -325,7 +327,8 @@ export class MacOSPFApplicationRouting {
     } catch { reject('APPLICATION_ROUTING_NOT_READY'); }
     const launchArgs = args(params.args ?? []), env = environment(params.env);
     this.assertCanStart();
-    if ((env.TZ != null && env.TZ !== prepared.workspace.timezone) || (env.ENVARA_PROFILE_ID != null && env.ENVARA_PROFILE_ID !== prepared.application.profileId) ||
+    if ((env.LANG != null && env.LANG !== 'en_US.UTF-8') || (env.LC_ALL != null && env.LC_ALL !== 'en_US.UTF-8') ||
+        (env.TZ != null && env.TZ !== prepared.workspace.timezone) || (env.ENVARA_PROFILE_ID != null && env.ENVARA_PROFILE_ID !== prepared.application.profileId) ||
         (env.ENVARA_ROUTE_ID != null && env.ENVARA_ROUTE_ID !== params.routeId)) reject('APPLICATION_ROUTING_NOT_READY');
     let result;
     // A timed-out request may already have spawned. Retrying requires confirmed
