@@ -50,13 +50,15 @@ function checkedRoute(value) {
   return { protocol, host, port: value.port, username: value.username, password: value.password, udp: value.udp === true, udpPolicy };
 }
 const browserProfileIdChoice = value => value == null || value === '' ? null : validId(value);
-const environmentKeys = new Set(['PATH', 'HOME', 'USERPROFILE', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME', 'CLAUDE_CONFIG_DIR', 'TMPDIR', 'TMP', 'TEMP', 'LANG', 'LC_ALL', 'SystemRoot', 'WINDIR', 'HOMEDRIVE', 'HOMEPATH', 'NPM_CONFIG_USERCONFIG', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_NOSYSTEM', 'DO_NOT_TRACK', 'DISABLE_TELEMETRY', 'DISABLE_ERROR_REPORTING', 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC']);
+/* Context locale is deliberately not copied: attached-application interface
+ * language is fixed English below. LANG/LC_ALL remain accepted by the native
+ * routing transport whitelist so these fixed values reach the child. */
+const environmentKeys = new Set(['PATH', 'HOME', 'USERPROFILE', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME', 'CLAUDE_CONFIG_DIR', 'TMPDIR', 'TMP', 'TEMP', 'SystemRoot', 'WINDIR', 'HOMEDRIVE', 'HOMEPATH', 'NPM_CONFIG_USERCONFIG', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_NOSYSTEM', 'DO_NOT_TRACK', 'DISABLE_TELEMETRY', 'DISABLE_ERROR_REPORTING', 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC']);
 function ownedEnvironment(context, application, routeId) {
   const env = {};
   for (const [key, value] of Object.entries(context.environment ?? {})) if (environmentKeys.has(key) && typeof value === 'string' && value.length <= 32768 && !value.includes('\0')) env[key] = value;
+  env.LANG = 'en_US.UTF-8'; env.LC_ALL = 'en_US.UTF-8';
   env.TZ = context.timezone; env.ENVARA_PROFILE_ID = application.profileId; env.ENVARA_ROUTE_ID = routeId;
-  // Keep the validated LANG/LC_ALL from the shared workspace context. A BCP47
-  // browser locale is not necessarily an installed native POSIX locale.
   return env;
 }
 async function bundleMetadata(filename) {

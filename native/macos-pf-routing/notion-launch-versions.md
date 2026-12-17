@@ -61,17 +61,32 @@ rechecks require each alias to still name exactly its directory. Deleting an
 environment's data removes its aliases. The same arguments, environment and
 Seatbelt profile run an unprivileged VS Code through such aliases to a window,
 with its update check refused by the unreachable proxy instead of going direct. It builds a fresh child environment
-with scoped `HOME`, cache/config/temp paths, request timezone and browser locale.
-`LANG`, `LC_CTYPE` and `LC_ALL` use an installed UTF-8 locale; an unavailable or
-unrecognized requested language has an explicit `en_US.UTF-8` fallback in the
-plan. Host `VSCODE_*`, proxy and loader variables are not inherited. These are
+with scoped `HOME`, cache/config/temp paths, request timezone and browser-locale
+metadata. Attached applications use fixed English independent of the environment
+locale: `LANG`, `LC_CTYPE` and `LC_ALL` are `en_US.UTF-8`, `--lang=en-US`, and
+argument-domain flags `-AppleLanguages (en-US)` and `-AppleLocale en_US` are
+appended to the process command line. Host `VSCODE_*`, proxy and loader
+variables are not inherited. These are
 application/configuration paths, not a filesystem or hardware sandbox. The OS
 Keychain encryption key may remain shared even when encrypted application
 storage is separate; complete Keychain isolation is not claimed.
 
 The outer Seatbelt profile allows outbound sockets only to the exact private
 IPv4 TCP front. Direct DNS ports, DNS-SD IPC and the known `nsurlsessiond`
-services are denied. Fixed SOCKS, resolver and `--no-sandbox` arguments remain;
+services are denied. It also mirrors the terminal fence's named device-read
+denials (`IOPlatformSerialNumber`, `IOPlatformUUID`, `IOMACAddress`,
+`SYS_gethostuuid` and `kern.uuid`) and denies CoreLocation/locationd Mach
+lookups on current and legacy service names, so location requests fail closed
+without changing host state. Denying locationd does not directly deny
+CoreWLAN's airportd/corewlan-xpc transport; SSID/BSSID behavior remains
+framework- and entitlement-dependent. Fixed SOCKS, `--no-sandbox` and fixed
+English locale arguments remain. Non-Claude engines also receive
+`--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1`. Claude Desktop
+(sealed bundle id `com.anthropic.claudefordesktop`) refuses to start when its
+command line contains debugging or network-override switches, including that
+resolver rule; its plan therefore omits the switch and relies on the same
+process-local Seatbelt denials of direct DNS on 53/853/5353 and mDNSResponder
+IPC and paths for DNS leak protection.
 `--no-sandbox` disables the application's internal Chromium sandbox because it
 cannot nest inside the existing outer profile. This trade-off does not establish
 coverage of every external broker, helper or native API.

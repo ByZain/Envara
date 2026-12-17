@@ -7,6 +7,15 @@
 #define ENVARA_NOTION_SUPPORTED_VERSION_ADDITIONAL "7.37.1"
 #define ENVARA_NOTION_ELECTRON_VERSION "43.6.0"
 #define ENVARA_NOTION_READY 0
+/* The fixed Seatbelt profile includes resolver, device-identity and locationd
+ * denials and exceeds PATH_MAX. Every fixed argv slot uses this bounded
+ * capacity so the profile remains NUL-terminated and arguments stay uniform. */
+#define ENVARA_NOTION_PROFILE_CAPACITY 4096
+/* Fixed argument plan: sandbox-exec/profile/executable, proxy flags, optional
+ * resolver switch (omitted for Claude Desktop), scoped data flags, fixed
+ * English locale arguments and the two VS Code directory flags. Keep the stage
+ * copy in sync. */
+#define ENVARA_NOTION_ARGUMENT_CAPACITY 17
 
 /* Native private context only. The live factory binds this port to a held-open
  * unique front listener, exact realm socket-GID FILTER admission, no lo0 skip,
@@ -28,7 +37,7 @@ struct envara_notion_plan {
     char user_data_alias[PATH_MAX], temp_alias[PATH_MAX];
     char posix_locale[64];
     int locale_fallback, argument_count;
-    char arguments[13][PATH_MAX];
+    char arguments[ENVARA_NOTION_ARGUMENT_CAPACITY][ENVARA_NOTION_PROFILE_CAPACITY];
 };
 /* Names remain stable for the private native protocol. Capability is derived
  * from the unchanged signed bundle and its contained engine, never app names.
@@ -43,6 +52,9 @@ enum envara_notion_engine {
 int envara_notion_engine(const struct envara_gui_manifest *manifest, enum envara_notion_engine *engine);
 /* Read-only signed engine inspection. Never loads application/ASAR code. */
 int envara_notion_supported(const struct envara_gui_manifest *manifest);
+/* Fixed process-local Seatbelt profile base: resolver IPC/DNS ports, named
+ * device-identifier reads and system-location Mach services. Reads fail; no
+ * substitute identifier or location value is synthesised. */
 const char *envara_notion_dns_profile(void);
 /* First-app scope: all outbound socket traffic is denied except this exact
  * held IPv4 TCP front. Nonproxy Node/QUIC/UDP requests fail. No generic routing
@@ -62,7 +74,8 @@ int envara_notion_plan(const struct envara_app_registration *app,
     const struct envara_gui_request *request, const struct envara_notion_context *context,
     struct envara_notion_plan *out);
 /* Real cold stage via Apple sandbox-exec with fixed DNS broker exclusions and
- * fixed Electron SOCKS/host-resolver/user-data-dir/locale arguments. The fixed
+ * fixed Electron SOCKS/user-data-dir/locale arguments (host-resolver except
+ * Claude Desktop). The fixed
  * native authority must re-attest actual front admission, realm deny, original
  * utun/core and session before fork; this library installs no PF or route.
  * Does not resume. Flags and profile coverage for the selected signed engine,

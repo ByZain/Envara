@@ -42,7 +42,7 @@ async function fixture(t, options = {}) {
   const context = { profileId: 'profile_a', profileName: 'Test', cwd, timezone: 'Asia/Manila', timezoneSource: 'proxy', locale: 'en-PH',
     network: { ok: true, ip: '203.0.113.8', country: 'PH' }, geolocation: { latitude: 14.6, longitude: 121, accuracy: 50000 },
     proxyId: 'node_a', proxyEndpoint: { protocol: 'socks5', host: '127.0.0.1', port: 24567, username: 'runtime-user', password: 'runtime-secret', udp: true },
-    environment: { HOME: path.join(root, 'private-home'), CLAUDE_CONFIG_DIR: path.join(root, 'private-claude'), HTTP_PROXY: 'forbidden-secret', ANTHROPIC_API_KEY: 'forbidden-key' } };
+    environment: { HOME: path.join(root, 'private-home'), CLAUDE_CONFIG_DIR: path.join(root, 'private-claude'), LANG: 'zh_CN.UTF-8', LC_ALL: 'zh_CN.UTF-8', HTTP_PROXY: 'forbidden-secret', ANTHROPIC_API_KEY: 'forbidden-key' } };
   let resolutions = 0;
   const service = new ApplicationService({ dataDir: path.join(root, 'data'), platform: process.platform, routing, pollIntervalMs: 0,
     profileExists: async id => ['profile_a', 'profile_b'].includes(id),
@@ -89,7 +89,7 @@ test('missing installation, authorization, each network capability or actual ver
 test('genuine owned child uses the shared context and literal args; no secrets appear in metadata or child environment', async t => {
   const f = await fixture(t), args = ['$(touch do-not-create)', '; echo do-not-execute', '--literal=value'];
   f.context.locale = 'ms-MY';
-  Object.assign(f.context.environment, { LANG: 'en_US.UTF-8', LC_ALL: 'en_US.UTF-8' });
+  Object.assign(f.context.environment, { LANG: 'zh_CN.UTF-8', LC_ALL: 'zh_CN.UTF-8' });
   const item = await add(f, 'profile_a', { args });
   const result = await f.service.startApplication({ id: item.id }), live = result.applications[0];
   assert.equal(live.status, 'running'); assert.ok(live.pid > 0); assert.equal(live.timezone, 'Asia/Manila'); assert.equal(live.geolocation.latitude, 14.6);

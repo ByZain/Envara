@@ -81,11 +81,30 @@ static int uuid(const char *s) {
 /* DNS-SD IPC paths are defined by Apple's dnssd_ipc.h and its installed
  * mDNSResponder.sb. com.apple.dnssd.service is the actual resolver XPC name.
  * This is process-local denial, inherited by ordinary descendants. It cannot
- * constrain an already existing broker or prove every future macOS DNS API. */
+ * constrain an already existing broker or prove every future macOS DNS API.
+ * The same profile mirrors the terminal fence's named device-identifier reads
+ * and denies locationd/CoreLocation Mach services so location fails closed.
+ * Denials only reject reads and lookups; no identifier or coordinate is faked. */
 static const char dns_profile[] =
     "(version 1)(allow default)"
     "(deny mach-lookup (global-name \"com.apple.dnssd.service\")"
     " (global-name \"com.apple.nsurlsessiond\") (global-name \"com.apple.nsurlsessiond-launchondemand\"))"
+    "(deny iokit-get-properties (iokit-property \"IOPlatformSerialNumber\" \"IOPlatformUUID\"))"
+    "(deny iokit-get-properties (iokit-property \"IOMACAddress\"))"
+    "(deny syscall-unix (syscall-number SYS_gethostuuid))"
+    "(deny sysctl-read (sysctl-name \"kern.uuid\"))"
+    /* CoreLocation clients use the desktop registration/synchronous names on
+     * current macOS releases and legacy names on older ones. Apple's app
+     * sandbox also admits com.apple.CoreLocation.agent and desktop.spi, while
+     * locationd declares desktop.agent. Denying all of them closes lookup. */
+    "(deny mach-lookup"
+    " (global-name \"com.apple.CoreLocation.agent\")"
+    " (global-name \"com.apple.locationd.desktop.registration\")"
+    " (global-name \"com.apple.locationd.desktop.synchronous\")"
+    " (global-name \"com.apple.locationd.desktop.agent\")"
+    " (global-name \"com.apple.locationd.desktop.spi\")"
+    " (global-name \"com.apple.locationd.registration\")"
+    " (global-name \"com.apple.locationd.synchronous\"))"
     "(deny file-read* file-write* (literal \"/private/var/run/mDNSResponder\")"
     " (literal \"/var/run/mDNSResponder\") (literal \"/private/var/tmp/mDNSResponder\") (literal \"/var/tmp/mDNSResponder\"))"
     "(deny network-outbound (remote unix-socket (literal \"/private/var/run/mDNSResponder\"))"
@@ -427,23 +446,18 @@ static int alias_current(const char *alias, const char *target) {
     text[length] = 0;
     return strcmp(text, target) || !realpath(alias, resolved) || strcmp(resolved, target) ? reject(EACCES) : 0;
 }
-/* No process-global setlocale and no host environment inheritance. Availability
- * is tested against the installed libc locale; fallback is explicit in plan. */
-static int plan_locale(const char *requested, struct envara_notion_plan *out) {
-    if (!requested || !out) return reject(EINVAL);
-    const char *language="en_US.UTF-8";
-    const struct {const char *prefix,*locale;} choices[]={
-        {"zh-TW","zh_TW.UTF-8"},{"zh-HK","zh_HK.UTF-8"},{"zh","zh_CN.UTF-8"},
-        {"ja","ja_JP.UTF-8"},{"ko","ko_KR.UTF-8"},{"es","es_ES.UTF-8"},{"fr","fr_FR.UTF-8"},
-        {"de","de_DE.UTF-8"},{"pt","pt_BR.UTF-8"},{"en","en_US.UTF-8"}};
-    int recognized=0;
-    for (unsigned i=0;i<sizeof(choices)/sizeof(choices[0]);i++) {
-        size_t n=strlen(choices[i].prefix);
-        if (!strncmp(requested,choices[i].prefix,n) && (!requested[n] || requested[n]=='-')) { language=choices[i].locale; recognized=1; break; }
-    }
-    locale_t locale=newlocale(LC_CTYPE_MASK,language,NULL); out->locale_fallback=!recognized;
-    if (!locale) { language="en_US.UTF-8"; locale=newlocale(LC_CTYPE_MASK,language,NULL); out->locale_fallback=1; }
-    if (!locale) return reject(ENOTSUP); freelocale(locale); strcpy(out->posix_locale,language); return 0;
+/* No process-global setlocale and no host environment inheritance. Attached
+ * applications use fixed English regardless of the environment locale; only
+ * the installed libc locale is validated here. */
+static int plan_locale(struct envara_notion_plan *out) {
+    if (!out) return reject(EINVAL);
+    const char *language = "en_US.UTF-8";
+    locale_t locale = newlocale(LC_CTYPE_MASK, language, NULL);
+    if (!locale) return reject(ENOTSUP);
+    freelocale(locale);
+    strcpy(out->posix_locale, language);
+    out->locale_fallback = 0;
+    return 0;
 }
 static int shared_data_open(int home, uid_t console, struct stat *identity) {
     int fd=openat(home,".vscode-shared",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC); struct stat named; char path[PATH_MAX];
@@ -453,23 +467,50 @@ static int shared_data_open(int home, uid_t console, struct stat *identity) {
         fcntl(fd,F_GETPATH,path) || envara_gui_acl_free(path)) { close(fd); return reject(EACCES); }
     return fd;
 }
-static int plan_arguments(const struct envara_app_registration *app, const struct envara_gui_request *request,
-    const struct envara_notion_context *context, enum envara_notion_engine snapshot_engine, struct envara_notion_plan *out) {
-    strcpy(out->arguments[0], "/usr/bin/sandbox-exec"); strcpy(out->arguments[1], "-p");
+static int append_argument(struct envara_notion_plan *out, int *count, const char *value) {
+    if (!out || !count || !value || *count >= ENVARA_NOTION_ARGUMENT_CAPACITY ||
+        strlen(value) >= sizeof(out->arguments[0])) return reject_at(EOVERFLOW, ENVARA_NOTION_SUBOP_PLAN_ALLOCATION);
+    strcpy(out->arguments[(*count)++], value);
+    return 0;
+}
+static int append_argument_format(struct envara_notion_plan *out, int *count, const char *format, const char *value) {
+    if (!out || !count || !format || !value || *count >= ENVARA_NOTION_ARGUMENT_CAPACITY)
+        return reject_at(EOVERFLOW, ENVARA_NOTION_SUBOP_PLAN_ALLOCATION);
+    int length = snprintf(out->arguments[*count], sizeof(out->arguments[*count]), format, value);
+    if (length < 0 || length >= (int)sizeof(out->arguments[*count]))
+        return reject_at(EOVERFLOW, ENVARA_NOTION_SUBOP_PLAN_ALLOCATION);
+    (*count)++;
+    return 0;
+}
+static int plan_arguments(const struct envara_app_registration *app, const struct envara_notion_context *context,
+    enum envara_notion_engine snapshot_engine, struct envara_notion_plan *out) {
+    int count = 0;
+    if (append_argument(out, &count, "/usr/bin/sandbox-exec") || append_argument(out, &count, "-p")) return -1;
     char socket_root[PATH_MAX]; size_t length = strlen(out->user_data);
     if (length <= 9 || strcmp(out->user_data + length - 9, "/UserData")) return reject(EINVAL);
     memcpy(socket_root, out->user_data, length - 9); socket_root[length - 9] = 0;
-    if (envara_notion_scoped_profile(context->front_port, socket_root, out->arguments[2], sizeof(out->arguments[2]))) return -1;
-    strcpy(out->arguments[3], app->snapshot.executable);
-    snprintf(out->arguments[4], sizeof(out->arguments[4]), "--proxy-server=socks5://127.0.0.1:%u", context->front_port);
-    strcpy(out->arguments[5], "--proxy-bypass-list=<-loopback>");
-    strcpy(out->arguments[6], "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1");
+    if (count >= ENVARA_NOTION_ARGUMENT_CAPACITY) return reject_at(EOVERFLOW, ENVARA_NOTION_SUBOP_PLAN_ALLOCATION);
+    if (envara_notion_scoped_profile(context->front_port, socket_root, out->arguments[count], sizeof(out->arguments[count]))) return -1;
+    count++;
+    if (append_argument(out, &count, app->snapshot.executable)) return -1;
+    char proxy[64];
+    if (snprintf(proxy, sizeof(proxy), "--proxy-server=socks5://127.0.0.1:%u", context->front_port) >= (int)sizeof(proxy))
+        return reject_at(EOVERFLOW, ENVARA_NOTION_SUBOP_PLAN_ALLOCATION);
+    if (append_argument(out, &count, proxy) || append_argument(out, &count, "--proxy-bypass-list=<-loopback>")) return -1;
+    /* Claude Desktop refuses to start when its command line contains any
+     * debugging or network-override switch, including --host-resolver-rules.
+     * The bundle identifier below comes only from the sealed, signature-
+     * verified native snapshot, never from renderer or user arguments. Omit
+     * that switch for this exact bundle and rely on the process-local Seatbelt
+     * profile above, which still denies direct DNS on 53/853/5353 and
+     * mDNSResponder IPC and paths. Other engines keep the resolver rule. */
+    int claude_desktop = !strcmp(app->snapshot.identifier, "com.anthropic.claudefordesktop");
+    if (!claude_desktop && append_argument(out, &count, "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1")) return -1;
     /* VS Code binds its main IPC socket inside --user-data-dir, so its path must
      * fit the 103-character socket limit; other engines keep the original path. */
     const char *user_data = snapshot_engine == ENVARA_NOTION_ENGINE_VSCODE ? out->user_data_alias : out->user_data;
-    if (snprintf(out->arguments[7], sizeof(out->arguments[7]), "--user-data-dir=%s", user_data) >= (int)sizeof(out->arguments[7]) ||
-        snprintf(out->arguments[8], sizeof(out->arguments[8]), "--lang=%s", request->browser_locale) >= (int)sizeof(out->arguments[8]))
-        return reject_at(EOVERFLOW, ENVARA_NOTION_SUBOP_PLAN_ALLOCATION);
+    if (append_argument_format(out, &count, "--user-data-dir=%s", user_data) ||
+        append_argument(out, &count, "--lang=en-US")) return -1;
     /* Chromium helpers initialize their own seatbelt profile at startup, and
      * macOS refuses a second sandbox inside the one sandbox-exec applied above
      * ("Failed to initialize sandbox ... Operation not permitted"): every
@@ -477,16 +518,15 @@ static int plan_arguments(const struct envara_app_registration *app, const struc
      * therefore run without their own sandbox, inside the outer profile, which
      * still denies every network path except the front. Decided with the user
      * on 2026-10-12; the trade-off is the app's internal process isolation. */
-    strcpy(out->arguments[9], "--no-sandbox");
-    if(snprintf(out->arguments[10],sizeof(out->arguments[10]),"--disk-cache-dir=%s",out->cache)>=(int)sizeof(out->arguments[10]))
-        return reject_at(EOVERFLOW,ENVARA_NOTION_SUBOP_PLAN_ALLOCATION);
-    out->argument_count=11;
+    if (append_argument(out, &count, "--no-sandbox") ||
+        append_argument_format(out, &count, "--disk-cache-dir=%s", out->cache) ||
+        append_argument(out, &count, "-AppleLanguages") || append_argument(out, &count, "(en-US)") ||
+        append_argument(out, &count, "-AppleLocale") || append_argument(out, &count, "en_US")) return -1;
     if(snapshot_engine==ENVARA_NOTION_ENGINE_VSCODE) {
-        if(snprintf(out->arguments[11],sizeof(out->arguments[11]),"--extensions-dir=%s",out->extensions)>=(int)sizeof(out->arguments[11]) ||
-           snprintf(out->arguments[12],sizeof(out->arguments[12]),"--shared-data-dir=%s",out->shared_data)>=(int)sizeof(out->arguments[12]))
-            return reject_at(EOVERFLOW,ENVARA_NOTION_SUBOP_PLAN_ALLOCATION);
-        out->argument_count=13;
+        if (append_argument_format(out, &count, "--extensions-dir=%s", out->extensions) ||
+            append_argument_format(out, &count, "--shared-data-dir=%s", out->shared_data)) return -1;
     }
+    out->argument_count = count;
     return 0;
 }
 static int envara_notion_data_prepare_in_scope(const struct envara_app_registration *app, const struct envara_gui_request *request,
@@ -570,7 +610,7 @@ static int envara_notion_plan_in_scope(const struct envara_app_registration *app
     if (strcmp(app->original.content_digest, app->snapshot.content_digest)) return reject_at(EACCES, ENVARA_NOTION_SUBOP_PLAN_DIGEST);
     if (strcmp(app->original.cdhash, app->snapshot.cdhash)) return reject_at(EACCES, ENVARA_NOTION_SUBOP_PLAN_CDHASH);
     if (strcmp(app->original.requirement, app->snapshot.requirement)) return reject_at(EACCES, ENVARA_NOTION_SUBOP_PLAN_REQUIREMENT);
-    if (plan_paths(request->environment_id,app->registration_id,out) || plan_locale(request->browser_locale,out))
+    if (plan_paths(request->environment_id,app->registration_id,out) || plan_locale(out))
         return reject_at(errno?errno:EOVERFLOW,ENVARA_NOTION_SUBOP_PLAN_ALLOCATION);
     const char *paths[]={out->user_data,out->home,out->cache,out->temp,out->extensions};
     for(unsigned i=0;i<5;i++) { struct stat data; int fd=data_open(paths[i],request->console_uid,&data);
@@ -578,7 +618,7 @@ static int envara_notion_plan_in_scope(const struct envara_app_registration *app
         if(i==1) {int shared=shared_data_open(fd,request->console_uid,&data);if(shared<0){close(fd);return reject_at(errno?errno:EACCES,ENVARA_NOTION_SUBOP_PLAN_DATA);}close(shared);} close(fd); }
     if (alias_current(out->user_data_alias,out->user_data) || alias_current(out->temp_alias,out->temp))
         return reject_at(EACCES,ENVARA_NOTION_SUBOP_PLAN_DATA);
-    return plan_arguments(app,request,context,snapshot_engine,out);
+    return plan_arguments(app,context,snapshot_engine,out);
 }
 struct notion_data_holds { int fds[6]; struct stat identities[6]; };
 static void close_data_holds(struct notion_data_holds *holds) { for(unsigned i=0;i<6;i++) if(holds->fds[i]>=0) {close(holds->fds[i]);holds->fds[i]=-1;} }
@@ -605,7 +645,7 @@ struct notion_child_environment {char home[PATH_MAX+32],user[256],login[256],tim
 static int child_environment(const struct envara_notion_plan *plan, const struct envara_gui_request *request,
                              const struct envara_notion_context *context, const char *account, struct notion_child_environment *out) {
     if(!plan || !request || !context || !account || !out || context->front_port<1024 ||
-        !plan->home[0] || !plan->posix_locale[0]) return reject(EINVAL);
+        !plan->home[0] || strcmp(plan->posix_locale, "en_US.UTF-8")) return reject(EINVAL);
     memset(out,0,sizeof(*out));
 #define ENV_FIELD(field,format,value) if(snprintf(out->field,sizeof(out->field),format,value)>=(int)sizeof(out->field)) return reject(EOVERFLOW)
     ENV_FIELD(home,"HOME=%s",plan->home); ENV_FIELD(user,"USER=%s",account); ENV_FIELD(login,"LOGNAME=%s",account);
@@ -669,8 +709,10 @@ static int envara_notion_stage_in_scope(const struct envara_app_registration *ap
     if (!account || !account->pw_name || !account->pw_dir) return reject_at(EACCES, ENVARA_NOTION_SUBOP_STAGE_ACCOUNT);
     struct notion_child_environment environment;
     if(child_environment(&plan,request,context,account->pw_name,&environment)) return reject_at(errno?errno:EINVAL,ENVARA_NOTION_SUBOP_STAGE_ENVIRONMENT);
-    if(plan.argument_count<10 || plan.argument_count>13) return reject_at(EINVAL,ENVARA_NOTION_SUBOP_STAGE_ARGUMENT);
-    char *arguments[14]; for (int i = 0; i < plan.argument_count; i++) arguments[i] = plan.arguments[i]; arguments[plan.argument_count] = NULL;
+    if(plan.argument_count<14 || plan.argument_count>ENVARA_NOTION_ARGUMENT_CAPACITY) return reject_at(EINVAL,ENVARA_NOTION_SUBOP_STAGE_ARGUMENT);
+    char *arguments[ENVARA_NOTION_ARGUMENT_CAPACITY + 1];
+    for (int i = 0; i < plan.argument_count; i++) arguments[i] = plan.arguments[i];
+    arguments[plan.argument_count] = NULL;
     struct notion_data_holds holds;
     if (open_data_holds(&plan,request->console_uid,&holds)) return reject_at(errno ? errno : EACCES, ENVARA_NOTION_SUBOP_STAGE_DATA);
     if (envara_gui_manifest_unchanged(&app->original) || envara_gui_manifest_unchanged(&app->snapshot) ||

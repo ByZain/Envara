@@ -119,23 +119,31 @@ try {
     for (const [key, suffix] of [['UserDataAlias', 'u'], ['TempAlias', 't']])
       assert(new RegExp('^/Library/PrivilegedHelperTools/io\\.envara\\.pf-s/[0-9a-f]{16}' + suffix + '$').test(context[key]));
     const environmentValues = Object.fromEntries(context.environment.map(value => { const at = value.indexOf('='); assert(at > 0); return [value.slice(0, at), value.slice(at + 1)]; }));
+    assert.equal(context.posixLocale, 'en_US.UTF-8');
     for (const [key, value] of Object.entries({ HOME: context.Home, TMPDIR: context.TempAlias + '/', TMP: context.TempAlias, TEMP: context.TempAlias,
-      XDG_CACHE_HOME: context.Cache, XDG_CONFIG_HOME: context.UserData, LANG: context.posixLocale, LC_CTYPE: context.posixLocale,
-      LC_ALL: context.posixLocale, TZ: 'Asia/Manila', ENVARA_BROWSER_LOCALE: language })) assert.equal(environmentValues[key], value);
-    assert.equal(environmentValues.HTTP_PROXY, undefined); assert.equal(environmentValues.ENVARA_FIXTURE_HOST_SENTINEL, undefined);
+      XDG_CACHE_HOME: context.Cache, XDG_CONFIG_HOME: context.UserData, LANG: 'en_US.UTF-8', LC_CTYPE: 'en_US.UTF-8',
+      LC_ALL: 'en_US.UTF-8', TZ: 'Asia/Manila', ENVARA_BROWSER_LOCALE: language })) assert.equal(environmentValues[key], value);
+    for (const key of ['ALL_PROXY', 'all_proxy', 'HTTP_PROXY', 'http_proxy', 'HTTPS_PROXY', 'https_proxy'])
+      assert.equal(environmentValues[key], 'socks5h://127.0.0.1:23456', key);
+    assert.equal(environmentValues.NO_PROXY, ''); assert.equal(environmentValues.no_proxy, '');
+    assert.equal(environmentValues.ENVARA_FIXTURE_HOST_SENTINEL, undefined);
     for (const [flag, value] of [['--user-data-dir', context.UserDataAlias], ['--disk-cache-dir', context.Cache], ['--extensions-dir', context.Extensions], ['--shared-data-dir', context.SharedData]]) assert(context.arguments.includes(`${flag}=${value}`));
     assert(context.arguments.includes('--proxy-server=socks5://127.0.0.1:23456'));
     assert(context.arguments.includes('--proxy-bypass-list=<-loopback>'));
     assert(context.arguments.includes('--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'));
+    assert(context.arguments.includes('--lang=en-US'));
+    for (const [flag, value] of [['-AppleLanguages', '(en-US)'], ['-AppleLocale', 'en_US']]) {
+      const index = context.arguments.indexOf(flag); assert(index >= 0, flag); assert.equal(context.arguments[index + 1], value);
+    }
     assert.equal((await run('/usr/bin/locale', ['charmap'], { env: environmentValues })).stdout, 'UTF-8');
     await assert.rejects(lstat(base), { code: 'ENOENT' });
     contexts.push(context);
   }
   for (const name of ['UserData', 'Home', 'Cache', 'Temp', 'Extensions', 'SharedData', 'UserDataAlias', 'TempAlias']) assert.equal(new Set(contexts.map(context => context[name])).size, 3);
-  assert.equal(contexts[2].localeFallback, true); assert.equal(contexts[2].posixLocale, 'en_US.UTF-8');
+  for (const context of contexts) { assert.equal(context.localeFallback, false); assert.equal(context.posixLocale, 'en_US.UTF-8'); }
   proof.generatedContexts = contexts;
   proof.limitations.push('Native path/argument/environment builders were exercised with separate environment and registration ids. No root-owned data allocation, filesystem containment or real application adoption of those settings is asserted.');
-  check('Actual native context builders produce independent UserData/Home/Cache/Temp/Extensions paths for each environment and registration, pass scoped arguments/environment and UTF-8 locale, and create no data directories.');
+  check('Actual native context builders produce independent UserData/Home/Cache/Temp/Extensions paths for each environment and registration, pass scoped arguments/environment, fixed English locale arguments and UTF-8 environment, and create no data directories.');
 
   const front = await tcpServer('127.0.0.1'); front.label = 'owned-front';
   const other = await tcpServer('127.0.0.1'); other.label = 'other-loopback-port';
@@ -158,10 +166,13 @@ try {
   assert(scoped.includes('(deny network-outbound)'));
   assert(scoped.includes(`(allow network-outbound (remote tcp4 "localhost:${front.port}"))`));
   assert.equal((scoped.match(/\(allow network-outbound/g) ?? []).length, 1);
-  for (const fragment of ['com.apple.dnssd.service', 'mDNSResponder', '(remote tcp "*:53")', '(remote udp "*:53")', '(remote tcp "*:853")', '(remote udp "*:853")', '(remote udp "*:5353")']) assert(scoped.includes(fragment), fragment);
+  for (const fragment of ['com.apple.dnssd.service', 'mDNSResponder', '(remote tcp "*:53")', '(remote udp "*:53")', '(remote tcp "*:853")', '(remote udp "*:853")', '(remote udp "*:5353")',
+    'IOPlatformSerialNumber', 'IOPlatformUUID', 'IOMACAddress', 'SYS_gethostuuid', 'kern.uuid',
+    'com.apple.CoreLocation.agent', 'com.apple.locationd.desktop.registration', 'com.apple.locationd.desktop.synchronous',
+    'com.apple.locationd.desktop.agent', 'com.apple.locationd.desktop.spi', 'com.apple.locationd.registration', 'com.apple.locationd.synchronous']) assert(scoped.includes(fragment), fragment);
   await writeFile(path.join(runDir, 'native-scoped-profile.sb'), scoped + '\n', { mode: 0o600 });
   proof.profileSha256 = createHash('sha256').update(scoped).digest('hex');
-  check('The harness uses the native scoped-profile output unchanged; its only outbound allowance is the held IPv4 TCP front and its resolver/DNS exclusions remain present.');
+  check('The harness uses the native scoped-profile output unchanged; its only outbound allowance is the held IPv4 TCP front and its resolver, device-identity and locationd exclusions remain present.');
 
   const invoke = async (endpoint, mode, sandboxed) => {
     const nonce = 'envara-' + randomBytes(12).toString('hex');

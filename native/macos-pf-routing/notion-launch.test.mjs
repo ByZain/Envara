@@ -16,6 +16,18 @@ const directory = path.dirname(fileURLToPath(import.meta.url));
 const profile = '(version 1)(allow default)'
   + '(deny mach-lookup (global-name "com.apple.dnssd.service")'
   + ' (global-name "com.apple.nsurlsessiond") (global-name "com.apple.nsurlsessiond-launchondemand"))'
+  + '(deny iokit-get-properties (iokit-property "IOPlatformSerialNumber" "IOPlatformUUID"))'
+  + '(deny iokit-get-properties (iokit-property "IOMACAddress"))'
+  + '(deny syscall-unix (syscall-number SYS_gethostuuid))'
+  + '(deny sysctl-read (sysctl-name "kern.uuid"))'
+  + '(deny mach-lookup'
+  + ' (global-name "com.apple.CoreLocation.agent")'
+  + ' (global-name "com.apple.locationd.desktop.registration")'
+  + ' (global-name "com.apple.locationd.desktop.synchronous")'
+  + ' (global-name "com.apple.locationd.desktop.agent")'
+  + ' (global-name "com.apple.locationd.desktop.spi")'
+  + ' (global-name "com.apple.locationd.registration")'
+  + ' (global-name "com.apple.locationd.synchronous"))'
   + '(deny file-read* file-write* (literal "/private/var/run/mDNSResponder")'
   + ' (literal "/var/run/mDNSResponder") (literal "/private/var/tmp/mDNSResponder") (literal "/var/tmp/mDNSResponder"))'
   + '(deny network-outbound (remote unix-socket (literal "/private/var/run/mDNSResponder"))'
@@ -23,6 +35,48 @@ const profile = '(version 1)(allow default)'
   + ' (remote unix-socket (literal "/var/tmp/mDNSResponder")))'
   + '(deny network-outbound (remote tcp "*:53") (remote udp "*:53")'
   + ' (remote tcp "*:853") (remote udp "*:853") (remote udp "*:5353"))';
+const identityLocationFragments = [
+  '(deny iokit-get-properties (iokit-property "IOPlatformSerialNumber" "IOPlatformUUID"))',
+  '(deny iokit-get-properties (iokit-property "IOMACAddress"))',
+  '(deny syscall-unix (syscall-number SYS_gethostuuid))',
+  '(deny sysctl-read (sysctl-name "kern.uuid"))',
+  '(global-name "com.apple.CoreLocation.agent")',
+  '(global-name "com.apple.locationd.desktop.registration")',
+  '(global-name "com.apple.locationd.desktop.synchronous")',
+  '(global-name "com.apple.locationd.desktop.agent")',
+  '(global-name "com.apple.locationd.desktop.spi")',
+  '(global-name "com.apple.locationd.registration")',
+  '(global-name "com.apple.locationd.synchronous")',
+];
+const fixedEnglishArgumentPairs = [['-AppleLanguages', '(en-US)'], ['-AppleLocale', 'en_US']];
+const claudeDesktopBlockedSwitchPrefixes = [
+  'remote-debugging-port', 'remote-debugging-pipe', 'ignore-certificate-errors', 'ignore-certificate-errors-spki-list',
+  'host-resolver-rules', 'host-rules', 'disable-web-security', 'log-net-log', 'net-log-capture-mode', 'ssl-key-log-file',
+  'renderer-cmd-prefix', 'utility-cmd-prefix', 'gpu-launcher', 'zygote-cmd-prefix', 'ppapi-plugin-launcher',
+  'nacl-loader-cmd-prefix', 'browser-subprocess-path',
+];
+const switchName = argument => argument.replace(/^-+/, '');
+
+function assertFixedEnglish(context) {
+  assert.equal(context.posixLocale, 'en_US.UTF-8');
+  assert.ok(context.arguments.includes('--lang=en-US'));
+  assert.ok(!context.arguments.some(argument => argument.startsWith('--lang=') && argument !== '--lang=en-US'));
+  for (const [flag, value] of fixedEnglishArgumentPairs) {
+    const index = context.arguments.indexOf(flag);
+    assert.ok(index >= 0, flag);
+    assert.equal(context.arguments[index + 1], value, flag);
+  }
+  assert.ok(context.environment.includes('LANG=en_US.UTF-8'));
+  for (const item of context.environment.filter(value => /^LC_(?:CTYPE|ALL)=/.test(value)))
+    assert.ok(['LC_CTYPE=en_US.UTF-8', 'LC_ALL=en_US.UTF-8'].includes(item), item);
+}
+
+function assertClaudeDesktopCompatible(context) {
+  for (const argument of context.arguments) {
+    const name = switchName(argument);
+    assert.ok(!claudeDesktopBlockedSwitchPrefixes.some(prefix => name.startsWith(prefix)), argument);
+  }
+}
 
 function tree(root) {
   const entries = [];
@@ -72,6 +126,41 @@ function plistValue(filename, key) {
   return result.status === 0 ? result.stdout.trim() : null;
 }
 
+function compileFixture(temporary) {
+  const executable = path.join(temporary, 'fixture');
+  const compile = spawnSync('xcrun', ['clang', '-std=gnu11', '-O2', '-Wall', '-Wextra', '-Werror',
+    '-Wno-deprecated-declarations', '-target', `${process.arch === 'arm64' ? 'arm64' : 'x86_64'}-apple-macos13.0`,
+    path.join(directory, 'gui-launch.m'), path.join(directory, 'launcher.c'),
+    path.join(directory, 'notion-launch-fixture.m'),
+    '-framework', 'Foundation', '-framework', 'AppKit', '-framework', 'Security', '-lbsm', '-o', executable],
+  { encoding: 'utf8', timeout: 60_000 });
+  assert.equal(compile.status, 0, compile.stderr);
+  return executable;
+}
+
+test('attached-application Seatbelt profile denies device identity and locationd without changing DNS exclusions',
+  { skip: process.platform !== 'darwin' }, async () => {
+    const temporary = realpathSync(mkdtempSync('/private/tmp/envara-notion-profile-'));
+    chmodSync(temporary, 0o700);
+    try {
+      const executable = compileFixture(temporary);
+      const actual = await run(executable, ['profile']);
+      assert.equal(actual, profile);
+      for (const fragment of identityLocationFragments) assert.ok(actual.includes(fragment), fragment);
+      assert.ok(Buffer.byteLength(actual) < 4096, 'production profile must fit the enlarged native buffer');
+      const socketRoot = '/Library/PrivilegedHelperTools/io.envara.pf-app-data/11111111-1111-4111-8111-111111111111/22222222-2222-4222-8222-222222222222';
+      const scoped = await run(executable, ['scoped-profile', '23456', socketRoot]);
+      for (const fragment of identityLocationFragments) assert.ok(scoped.includes(fragment), fragment);
+      assert.ok(Buffer.byteLength(scoped) < 4096, 'scoped profile must fit the enlarged native buffer');
+      assert.ok(scoped.endsWith('(deny network-outbound)' +
+        '(allow network-outbound (remote tcp4 "localhost:23456"))' +
+        `(allow network-outbound (remote unix-socket (subpath "${socketRoot}")))`));
+      assert.ok(scoped.includes('(remote tcp "*:53")') && scoped.includes('(remote udp "*:53")'));
+    } finally {
+      rmSync(temporary, { recursive: true, force: true });
+    }
+  });
+
 test('Notion launch preparation refuses fixtures and preserves process-local Seatbelt denial',
   { skip: process.platform !== 'darwin' }, async t => {
     assert.notEqual(process.getuid(), 0, 'this test must remain unprivileged');
@@ -81,14 +170,7 @@ test('Notion launch preparation refuses fixtures and preserves process-local Sea
     chmodSync(temporary, 0o700);
     let server; const networkServers = []; let udp;
     try {
-      const executable = path.join(temporary, 'fixture');
-      const compile = spawnSync('xcrun', ['clang', '-std=gnu11', '-O2', '-Wall', '-Wextra', '-Werror',
-        '-Wno-deprecated-declarations', '-target', `${process.arch === 'arm64' ? 'arm64' : 'x86_64'}-apple-macos13.0`,
-        path.join(directory, 'gui-launch.m'), path.join(directory, 'launcher.c'),
-        path.join(directory, 'notion-launch-fixture.m'),
-        '-framework', 'Foundation', '-framework', 'AppKit', '-framework', 'Security', '-lbsm', '-o', executable],
-      { encoding: 'utf8', timeout: 60_000 });
-      assert.equal(compile.status, 0, compile.stderr);
+      const executable = compileFixture(temporary);
 
       await t.test('scoped paths, launch flags and UTF-8 environment preserve UserData and isolate every environment', async () => {
         const environment = '00000000-0000-4000-8000-000000000204', registration = '00000000-0000-4000-8000-000000000201';
@@ -108,17 +190,40 @@ test('Notion launch preparation refuses fixtures and preserves process-local Sea
         for (const flag of [`--user-data-dir=${context.UserDataAlias}`, `--extensions-dir=${context.Extensions}`,
           `--shared-data-dir=${context.SharedData}`, `--disk-cache-dir=${context.Cache}`, '--no-sandbox',
           '--proxy-bypass-list=<-loopback>', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1']) assert.ok(context.arguments.includes(flag), flag);
-        assert.ok(context.posixLocale.endsWith('.UTF-8'));
+        assertFixedEnglish(context);
         assert.ok(context.environment.includes(`HOME=${context.Home}`));
         assert.ok(context.environment.includes(`TMPDIR=${context.TempAlias}/`));
         assert.ok(!context.arguments.includes(`--user-data-dir=${context.UserData}`));
-        for (const key of ['LANG', 'LC_CTYPE', 'LC_ALL']) assert.ok(context.environment.includes(`${key}=${context.posixLocale}`));
         assert.ok(!context.environment.some(item => /^(VSCODE_|DYLD_)/.test(item)));
         const second = JSON.parse(await run(executable, ['context', '00000000-0000-4000-8000-000000000205', registration, 'unknown-ZZ']));
         for (const name of ['UserData', 'Home', 'Cache', 'Temp', 'Extensions', 'UserDataAlias', 'TempAlias']) assert.notEqual(second[name], context[name]);
         const again = JSON.parse(await run(executable, ['context', environment, registration, 'zh-CN']));
         assert.equal(again.UserDataAlias, context.UserDataAlias, 'an alias name is stable for one environment and application');
-        assert.equal(second.posixLocale, 'en_US.UTF-8'); assert.equal(second.localeFallback, true);
+        assertFixedEnglish(second); assert.equal(second.localeFallback, false);
+      });
+
+      await t.test('every plan uses fixed English and Claude Desktop omits refused debugging and network-override switches', async () => {
+        const environment = '00000000-0000-4000-8000-000000000206', registration = '00000000-0000-4000-8000-000000000201';
+        const plans = [
+          { engine: 'vscode', identifier: 'com.microsoft.VSCode', resolver: true, vscodeDirectories: true },
+          { engine: 'electron', identifier: 'notion.id', resolver: true, vscodeDirectories: false },
+          { engine: 'chromium', identifier: 'org.envara.fixture.chromium', resolver: true, vscodeDirectories: false },
+          { engine: 'electron', identifier: 'com.anthropic.claudefordesktop.extra', resolver: true, vscodeDirectories: false },
+          { engine: 'electron', identifier: 'com.anthropic.claudefordesktop', resolver: false, vscodeDirectories: false },
+        ];
+        for (const item of plans) {
+          const plan = JSON.parse(await run(executable, ['context-plan', environment, registration, 'zh-CN', '23456', item.engine, item.identifier]));
+          inactive(plan);
+          assertFixedEnglish(plan);
+          assert.equal(plan.environment.includes('ENVARA_BROWSER_LOCALE=zh-CN'), true, 'browser-locale metadata stays separate from fixed English');
+          assert.equal(plan.arguments.includes('--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'), item.resolver, item.identifier);
+          for (const flag of [`--proxy-server=socks5://127.0.0.1:23456`, '--proxy-bypass-list=<-loopback>', '--no-sandbox',
+            `--user-data-dir=${item.vscodeDirectories ? plan.UserDataAlias : plan.UserData}`, `--disk-cache-dir=${plan.Cache}`])
+            assert.ok(plan.arguments.includes(flag), `${item.identifier}: ${flag}`);
+          assert.equal(plan.arguments.some(argument => argument.startsWith('--extensions-dir=')), item.vscodeDirectories, item.identifier);
+          assert.equal(plan.arguments.some(argument => argument.startsWith('--shared-data-dir=')), item.vscodeDirectories, item.identifier);
+          if (item.identifier === 'com.anthropic.claudefordesktop') assertClaudeDesktopCompatible(plan);
+        }
       });
 
       await t.test('CLI proxy settings use only the selected front, clear bypasses and exclude inherited credentials', async () => {
@@ -135,6 +240,7 @@ test('Notion launch preparation refuses fixtures and preserves process-local Sea
           assert.deepEqual(Object.keys(values).sort(), allowedKeys.toSorted(), 'no duplicate or inherited host variables');
           for (const key of proxyKeys) assert.equal(values[key], `socks5h://127.0.0.1:${port}`, key);
           assert.equal(values.NO_PROXY, ''); assert.equal(values.no_proxy, '');
+          assertFixedEnglish(context);
           assert.ok(context.arguments.includes(`--proxy-server=socks5://127.0.0.1:${port}`));
           assert.ok(context.arguments[2].includes(`(allow network-outbound (remote tcp4 "localhost:${port}"))`),
             'CLI settings use the same exact front as the engine and its existing network fence');
@@ -150,9 +256,9 @@ test('Notion launch preparation refuses fixtures and preserves process-local Sea
 
       await t.test('engine capability follows framework metadata and defined Mach-O entry points, not application names', async () => {
         let sequence = 0;
-        const build = async ({ chromium = false, product = false, version, principal, frameworkId, symbol, extraFramework = false } = {}) => {
+        const build = async ({ chromium = false, product = false, identifier: requestedIdentifier, version, principal, frameworkId, symbol, extraFramework = false } = {}) => {
           const bundle = path.join(temporary, `Engine ${++sequence}.app`);
-          const identifier = product ? 'com.microsoft.VSCode' : `org.envara.fixture.engine${sequence}`;
+          const identifier = requestedIdentifier ?? (product ? 'com.microsoft.VSCode' : `org.envara.fixture.engine${sequence}`);
           const framework = chromium ? 'Owned Chromium Framework' : 'Electron Framework';
           const frameworkRoot = path.join(bundle, 'Contents', 'Frameworks', `${framework}.framework`);
           mkdirSync(path.join(bundle, 'Contents', 'MacOS'), { recursive: true });
@@ -181,7 +287,7 @@ test('Notion launch preparation refuses fixtures and preserves process-local Sea
           }
           return bundle;
         };
-        for (const [options, expected] of [[{},1], [{ chromium: true },2], [{ product: true },3],
+        for (const [options, expected] of [[{},1], [{ chromium: true },2], [{ product: true },3], [{ identifier: 'com.anthropic.claudefordesktop' },1],
           [{ principal: 'NSApplication' },0], [{ frameworkId: 'org.fake.framework' },0], [{ version: '43.6.0-suffix' },0],
           [{ version: '43' },0], [{ symbol: 'PretendMain' },0], [{ chromium: true, extraFramework: true },0]]) {
           const bundle = await build(options), before = tree(bundle);
@@ -236,8 +342,11 @@ test('Notion launch preparation refuses fixtures and preserves process-local Sea
           assert.equal(frame.ready, false); assert.equal(frame.protected, false);
         });
       });
-      await t.test('fixed production profile includes explicit resolver IPC and DNS port exclusions', async () => {
-        assert.equal(await run(executable, ['profile']), profile);
+      await t.test('fixed production profile includes resolver IPC, DNS ports, device-identity reads and locationd Mach exclusions', async () => {
+        const actual = await run(executable, ['profile']);
+        assert.equal(actual, profile);
+        for (const fragment of identityLocationFragments) assert.ok(actual.includes(fragment), fragment);
+        assert.ok(Buffer.byteLength(actual) < 4096, 'production profile must fit the enlarged native buffer');
       });
       await t.test('exact held TCP front is allowed; other TCP, IPv6 and UDP are blocked in child and descendants', async () => {
         let allowedConnections = 0, deniedConnections = 0, ipv6Connections = 0, packets = 0;
@@ -252,6 +361,8 @@ test('Notion launch preparation refuses fixtures and preserves process-local Sea
         await new Promise((resolve, reject) => { udp.once('error', reject); udp.bind(0, '127.0.0.1', resolve); });
         const scoped = await run(executable, ['scoped-profile', String(frontPort)]);
         assert.ok(scoped.endsWith(`(deny network-outbound)(allow network-outbound (remote tcp4 "localhost:${frontPort}"))`));
+        for (const fragment of identityLocationFragments) assert.ok(scoped.includes(fragment), fragment);
+        assert.ok(Buffer.byteLength(scoped) < 4096, 'scoped profile must fit the enlarged native buffer');
         // Only the application's own scoped directory admits local socket connects.
         const socketRoot = '/Library/PrivilegedHelperTools/io.envara.pf-app-data/c18de15a-7946-423e-9fee-7ec215e188e5/cbf1365d-358c-4081-a6a3-3053cfdebd7f';
         const local = await run(executable, ['scoped-profile', String(frontPort), socketRoot]);

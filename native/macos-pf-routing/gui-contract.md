@@ -201,17 +201,26 @@ console-owned `0700` directories are held and rechecked through suspended
 staging. No plan or metadata inspection creates them.
 
 Its child environment explicitly selects those home/cache/config/temp paths,
-console USER/LOGNAME, fixed system PATH, request TZ and browser locale. LANG,
-LC_CTYPE and LC_ALL use an installed UTF-8 locale with an explicit
-`en_US.UTF-8` fallback recorded in the plan. The generic low-level fixture/cold
+console USER/LOGNAME, fixed system PATH, request TZ and browser-locale metadata.
+Attached-application interface language is fixed English independently of the
+environment locale: LANG, LC_CTYPE and LC_ALL are `en_US.UTF-8`, `--lang=en-US`,
+and `-AppleLanguages (en-US)` / `-AppleLocale en_US` are appended as process
+arguments. The generic low-level fixture/cold
 primitive still has its original console-HOME/`LANG=C` environment; the production
 factory does not use it as a fallback for an unsupported application. Proxy,
 `VSCODE_*` and loader variables are not inherited by the front adapter.
 
-The supported engine receives fixed SOCKS/resolver/user-data/cache/locale flags;
-verified VS Code also receives extension/shared-data directory flags. The outer
+The supported engine receives fixed SOCKS/user-data/cache/English-locale flags
+and, except for Claude Desktop's sealed bundle id, the fixed host-resolver rule;
+verified VS Code also receives extension/shared-data directory flags. Claude
+Desktop refuses to start with debugging or network-override switches, so its
+plan omits `--host-resolver-rules` and relies on the outer profile's 53/853/5353
+and mDNSResponder denials for DNS leak protection. The outer
 Seatbelt profile permits only the private IPv4 TCP front and denies direct DNS,
-DNS-SD and known NSURLSession network-broker IPC. Its `--no-sandbox` flag keeps
+DNS-SD and known NSURLSession network-broker IPC. It also denies the named
+device-identifier reads and locationd/CoreLocation Mach services; these are
+read/lookup denials only, without fake values, and do not change host location
+or TCC state. Its `--no-sandbox` flag keeps
 the established Chromium internal-sandbox trade-off inside that outer fence.
 Applications may ignore locale or storage conventions, and external helpers or
 brokers require separate acceptance. These paths do not virtualize hardware,
