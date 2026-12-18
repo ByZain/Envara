@@ -90,7 +90,7 @@ test('the launcher uses the shell proxy for ad-hoc transport after checking save
     errorOutput: { write: text => { stderr += text; } }, spawn: (command, args, { env }) => {
       nativeCalls++;
       assert.equal(command, '/usr/bin/ssh');
-      assert.deepEqual(args, ['-F', adHocConfigPath, '-oBatchMode=yes', '-p', '22', '-l', 'fixture', '--', 'ad-hoc.invalid']);
+      assert.deepEqual(args, ['-F', adHocConfigPath, '--', 'fixture@ad-hoc.invalid']);
       assert.equal(env.ENVARA_SSH_PROXY_URL, f.proxyUrl);
       assert.equal(env.ENVARA_SSH_DIRECT_SOCKET, undefined);
       const child = new EventEmitter();

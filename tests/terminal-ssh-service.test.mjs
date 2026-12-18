@@ -72,7 +72,7 @@ async function fixture(t, options = {}) {
       await writeFile(config, '# Synthetic protected SSH configuration\n', { mode: 0o400 });
       await writeFile(targets, JSON.stringify(loaded.map(({ host, port }) => ({ host, port }))), { mode: 0o400 });
       await writeFile(manifestPath, JSON.stringify(manifest), { mode: 0o400 });
-      for (const name of ['ssh', 'envara-ssh']) await writeFile(path.join(binDirectory, name), '#!/bin/sh\nexit 64\n', { mode: 0o500 });
+      for (const name of ['ssh', 'envara-ssh', 'scp', 'sftp']) await writeFile(path.join(binDirectory, name), '#!/bin/sh\nexit 64\n', { mode: 0o500 });
       const binding = { binDirectory, agentRoot, agentSocket, allowedAgentSocket: agentSocket,
         allowedSockets: [agentSocket, path.join(agentRoot, 'command.sock'), directSocket], manifest, closed: false,
         protectedPaths: [privateRoot, privateKey, privateRecord], readablePaths: [agentRoot], readOnlyPaths: [agentRoot], disposed: 0,
@@ -439,7 +439,7 @@ test('empty SSH workspaces pin discovery paths and reserve sockets without liste
     assert.deepEqual(f.wraps[0].settings.sshProtection.allowedSockets, binding.allowedSockets);
     for (const socket of binding.allowedSockets) await assert.rejects(stat(socket), { code: 'ENOENT' });
     assert.ok(f.fakes[0].options.env.PATH.split(path.delimiter).includes(binding.binDirectory));
-    for (const name of ['ssh', 'envara-ssh']) assert.ok((await stat(path.join(binding.binDirectory, name))).isFile());
+    for (const name of ['ssh', 'envara-ssh', 'scp', 'sftp']) assert.ok((await stat(path.join(binding.binDirectory, name))).isFile());
     for (const key of ['ENVARA_SSH_CONFIG', 'ENVARA_SSH_CONNECTIONS', 'ENVARA_SSH_TARGETS']) {
       assert.equal(f.fakes[0].options.env[key], binding.environment[key]); assert.ok((await stat(binding.environment[key])).isFile());
     }

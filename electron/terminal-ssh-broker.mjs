@@ -11,7 +11,8 @@ import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 import { TerminalNetworkFence } from './terminal-network-fence.mjs';
 import { captureTerminalProcess, closeTerminalProcess } from './terminal-process.mjs';
-import { createSshChildEnvironment, describeSshSession, parseSshInvocation } from './terminal-ssh-command.mjs';
+import { createSshChildEnvironment, describeSshSession, parseSshInvocation, passwordBrokerArguments,
+  sshInvocationTty } from './terminal-ssh-command.mjs';
 import { validateSshProxyUrl } from './terminal-ssh-proxy.mjs';
 import { sshConnectDetails } from './terminal-ssh-errors.mjs';
 
@@ -28,7 +29,7 @@ const INPUT_HIGH_WATER = 256 * 1024, INPUT_LOW_WATER = 128 * 1024;
 const FRAME_HIGH_WATER = 64, FRAME_LOW_WATER = 32;
 const fail = (code = 'SSH_BROKER_UNAVAILABLE') => Object.assign(new Error('The protected SSH password connection is unavailable.'), { code });
 const allowedErrors = new Set(['SSH_BROKER_INVALID', 'SSH_BROKER_UNAVAILABLE', 'SSH_BROKER_BUSY', 'SSH_AUTHORIZATION_EXPIRED',
-  'SSH_TARGET_NOT_AUTHORIZED', 'SSH_OPTIONS_UNSUPPORTED', 'SSH_ARGUMENT_INVALID', 'SSH_TARGET_AMBIGUOUS',
+  'SSH_TARGET_NOT_AUTHORIZED', 'SSH_OPTIONS_UNSUPPORTED', 'SSH_PASSWORD_OPTIONS_UNSUPPORTED', 'SSH_ARGUMENT_INVALID', 'SSH_TARGET_AMBIGUOUS',
   'SSH_BROKER_CLEANUP_FAILED', 'SSH_DIRECT_CONNECT', 'SSH_ROUTE_LOST']);
 const checkedPath = value => {
   if (typeof value !== 'string' || !path.isAbsolute(value) || path.normalize(value) !== value || /[\x00-\x1f\x7f]/.test(value)) throw fail('SSH_BROKER_INVALID');
@@ -287,8 +288,9 @@ export async function createPasswordSshBroker({ directory, publicDirectory, node
     if (lostConnections.has(invocation.alias)) throw fail('SSH_ROUTE_LOST');
     if (invocation.kind !== 'connect' || !authorizations.has(invocation.alias)) throw fail('SSH_TARGET_NOT_AUTHORIZED');
     assertAuthorization(invocation.alias);
+    const flags = passwordBrokerArguments(invocation);
     if (runs.size >= MAX_RUNS) throw fail('SSH_BROKER_BUSY');
-    const tty = !invocation.flags.includes('-T') && (invocation.flags.includes('-t') || frame.tty && !invocation.command.length);
+    const tty = sshInvocationTty(invocation, frame.tty && !invocation.command.length);
     let exitResolve;
     const run = { client, invocation, tty, process: null, identity: null, capture: null, starting: null,
       cancelled: false, exited: false, completed: false, stopping: null, token: randomBytes(32).toString('hex'),
@@ -325,7 +327,7 @@ export async function createPasswordSshBroker({ directory, publicDirectory, node
         'BatchMode=no', 'NumberOfPasswordPrompts=1', 'StrictHostKeyChecking=yes', 'UpdateHostKeys=no', 'VerifyHostKeyDNS=no',
         'PermitLocalCommand=no', 'EnableEscapeCommandline=no', 'EscapeChar=none', 'ForwardAgent=no', 'ForwardX11=no',
         'ClearAllForwardings=yes', 'ControlMaster=no', 'ControlPath=none', 'ControlPersist=no',
-      ].flatMap(value => ['-o', value]), ...invocation.flags.filter(value => value !== '-T' && value !== '-t'),
+      ].flatMap(value => ['-o', value]), ...flags,
       tty ? '-tt' : '-T', '--', invocation.alias, ...invocation.command];
       const environment = createSshChildEnvironment({ home: publicDirectory, proxyUrl, targetsPath,
         askpassPath: path.join(directory, 'askpass'), askpassSocket: authSocket, askpassToken: run.token,

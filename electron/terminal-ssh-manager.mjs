@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { constants } from 'node:fs';
-import { chmod, lstat, mkdir, open, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, open, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { execFile, spawn as spawnChild } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -204,20 +204,21 @@ function configuration(records, files, nodeExecutable) {
   ].join('\n')).join('\n') + 'Host *\n  ProxyCommand /usr/bin/false\n';
 }
 
-function adHocConfiguration(files, nodeExecutable, knownHosts) {
+function adHocConfiguration(files, nodeExecutable, knownHosts, environmentHome, includeEnvironmentConfig) {
   const proxy = `${shellQuote(nodeExecutable).replaceAll('%', '%%')} ${shellQuote(files.proxy).replaceAll('%', '%%')} --host '%h' --port '%p' --environment-targets`;
-  return ['Host *', `  UserKnownHostsFile ${configQuote(knownHosts)}`, '  GlobalKnownHostsFile /dev/null',
-    '  StrictHostKeyChecking ask', '  VerifyHostKeyDNS no', '  UpdateHostKeys no',
-    '  IdentityFile none', '  IdentityAgent none', '  IdentitiesOnly yes', '  AddKeysToAgent no', '  UseKeychain no', '  PKCS11Provider none',
-    '  ForwardAgent no', '  ForwardX11 no', '  ClearAllForwardings yes', '  ControlMaster no', '  ControlPath none', '  ControlPersist no',
-    '  CanonicalizeHostname no', '  PermitLocalCommand no', '  EnableEscapeCommandline no', '  EscapeChar none',
-    '  ConnectTimeout 15', '  ConnectionAttempts 1', '  ServerAliveInterval 30', '  ServerAliveCountMax 3', `  ProxyCommand ${proxy}`, ''].join('\n');
+  const environmentSsh = path.join(environmentHome, '.ssh');
+  return [...(includeEnvironmentConfig ? [`Include ${configQuote(path.join(environmentSsh, 'config'))}`] : []),
+    'Host *', `  UserKnownHostsFile ${configQuote(knownHosts)}`, '  GlobalKnownHostsFile /dev/null',
+    '  StrictHostKeyChecking ask', '  UseKeychain no', '  VerifyHostKeyDNS no', '  UpdateHostKeys no',
+    ...['id_ed25519', 'id_ecdsa', 'id_rsa'].map(name => `  IdentityFile ${configQuote(path.join(environmentSsh, name))}`),
+    '  ConnectTimeout 15', '  ServerAliveInterval 30', '  ServerAliveCountMax 3', `  ProxyCommand ${proxy}`, ''].join('\n');
 }
 
-async function adHocTrustFile(directories) {
-  // Older injected consumers may only provide home. Production passes the
-  // main-created environment config directory; no renderer-selected path enters.
-  if (directories?.config == null) return null;
+async function adHocTrustFile(directories, environmentHome) {
+  // Older injected consumers may only provide home. Production passes both
+  // the environment home and the main-created config directory; no
+  // renderer-selected path enters.
+  if (environmentHome == null || directories?.config == null) return null;
   await checkedDirectory(absolute(directories.config), { privateMode: true });
   const filename = path.join(directories.config, 'ssh-known_hosts');
   let handle;
@@ -225,7 +226,36 @@ async function adHocTrustFile(directories) {
   catch (error) { if (error.code !== 'EEXIST') throw error; }
   finally { await handle?.close(); }
   await safeRead(filename, MAX_STORE_BYTES, { privateMode: true });
-  return filename;
+  let includeEnvironmentConfig = false;
+  try { includeEnvironmentConfig = (await stat(path.join(environmentHome, '.ssh', 'config'))).isFile(); }
+  catch (error) { if (!['ENOENT', 'ENOTDIR'].includes(error.code)) throw error; }
+  return { knownHosts: filename, includeEnvironmentConfig };
+}
+
+function transportShim(name, binDirectory) {
+  const argOptions = name === 'scp' ? 'c|D|F|i|J|l|o|P|X' : 'B|b|c|D|F|i|J|l|o|P|R|s|X';
+  const message = shellQuote(`Envara SSH: ${name} -S is managed by Envara and cannot be overridden.`);
+  return ['#!/bin/sh',
+    'skip=',
+    'for arg in "$@"; do',
+    '  if [ -n "$skip" ]; then skip=; continue; fi',
+    '  case "$arg" in',
+    '    --) break ;;',
+    '    -?*)',
+    '      rest=${arg#-}',
+    '      while [ -n "$rest" ]; do',
+    '        option=${rest%"${rest#?}"}',
+    '        rest=${rest#?}',
+    '        case "$option" in',
+    `          S) printf '%s\\n' ${message} >&2; exit 2 ;;`,
+    `          ${argOptions}) if [ -n "$rest" ]; then rest=; else skip=1; fi ;;`,
+    '        esac',
+    '      done ;;',
+    '    *) break ;;',
+    '  esac',
+    'done',
+    `exec /usr/bin/${name} -S ${shellQuote(path.join(binDirectory, 'ssh'))} "$@"`,
+    ''].join('\n');
 }
 
 /** Private-key references stay outside the exported profile tree. Native
@@ -1109,7 +1139,7 @@ export class TerminalSshManager {
     if (this.sessions.has(sessionId)) throw fail('SSH_SESSION_EXISTS', 'SSH 终端会话标识已被使用。');
     try { validateSshProxyUrl(proxyUrl); } catch { throw fail('SSH_PROXY_REQUIRED', 'SSH 需要此会话的已认证境舱代理通道。'); }
     nodeExecutable = absolute(nodeExecutable);
-    if (directories?.home != null) absolute(directories.home);
+    const environmentHome = directories?.home == null ? null : absolute(directories.home);
     const grants = new Map(allRecords.filter(record => authType(record) === 'password')
       .map(record => [record.id, this.passwordGrant(record.id)]).filter(([, grant]) => grant));
     const candidates = allRecords.filter(record => authType(record) === 'publickey' || grants.has(record.id));
@@ -1199,9 +1229,10 @@ export class TerminalSshManager {
         'terminal-ssh-route.mjs', 'terminal-ssh-client.mjs', 'terminal-ssh-errors.mjs']) {
         await writeFile(path.join(lease.publicDirectory, name), await readFile(new URL(name, import.meta.url)), { mode: 0o400, flag: 'wx' });
       }
-      const knownHosts = await adHocTrustFile(directories); check();
-      lease.adHocConfigPath = knownHosts ? files.adHocConfig : null;
-      if (lease.adHocConfigPath) await writeFile(lease.adHocConfigPath, adHocConfiguration(files, nodeExecutable, knownHosts), { mode: 0o400, flag: 'wx' });
+      const adHoc = await adHocTrustFile(directories, environmentHome); check();
+      lease.adHocConfigPath = adHoc ? files.adHocConfig : null;
+      if (lease.adHocConfigPath) await writeFile(lease.adHocConfigPath,
+        adHocConfiguration(files, nodeExecutable, adHoc.knownHosts, environmentHome, adHoc.includeEnvironmentConfig), { mode: 0o400, flag: 'wx' });
       if (records.length) await this.startTransport(lease, records);
       for (const [filename, content] of this.sessionFiles(lease, records, lease.manifest, allRecords)) {
         await writeFile(filename, content, { mode: 0o400, flag: 'wx' }); check();
@@ -1214,6 +1245,7 @@ export class TerminalSshManager {
       if (passwords.size) await this.startPasswordBroker(lease, passwords);
       await writeFile(files.launcher, launchScript(files.state), { mode: 0o400, flag: 'wx' });
       for (const name of ['ssh', 'envara-ssh']) await writeFile(path.join(binDirectory, name), `#!/bin/sh\nexec ${shellQuote(nodeExecutable)} ${shellQuote(files.launcher)} ${shellQuote(name)} "$@"\n`, { mode: 0o500, flag: 'wx' });
+      for (const name of ['scp', 'sftp']) await writeFile(path.join(binDirectory, name), transportShim(name, binDirectory), { mode: 0o500, flag: 'wx' });
       check();
       if (keyRecords.length) {
         await this.startAgent(lease);

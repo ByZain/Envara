@@ -46,8 +46,9 @@ export const sshCommandMessages = Object.freeze({
   SSH_AUTHORIZATION_EXPIRED: 'SSH authorization has expired. Start a new terminal session to load the saved connections again. No authorization was renewed.',
   SSH_TARGET_NOT_AUTHORIZED: 'This request does not match the saved SSH connection. No other network route was used. Run envara-ssh list and use the intended saved alias and user.',
   SSH_TARGET_AMBIGUOUS: 'More than one saved connection matches this host, port and user. Run envara-ssh list and use the intended saved alias.',
-  SSH_OPTIONS_UNSUPPORTED: 'Custom connection options are not allowed. Use only -p PORT, -l USER, -T, -t, -v, -vv or -vvv. Run envara-ssh help for examples.',
-  SSH_ARGUMENT_INVALID: 'SSH arguments are invalid or conflicting. Use a saved alias or an explicit user@host, and run envara-ssh help for syntax.',
+  SSH_OPTIONS_UNSUPPORTED: 'The -F option is not supported because Envara\'s generated config supplies the network route. Put connection settings in -o or the environment\'s ~/.ssh/config. Other OpenSSH options are passed through; run envara-ssh help for examples.',
+  SSH_PASSWORD_OPTIONS_UNSUPPORTED: 'Saved password connections accept only -p, -l, -T, -t and -v. The protected password broker cannot safely forward arbitrary options because helpers such as ProxyCommand or LocalCommand could expose its one-use askpass credential. Use a saved public-key connection or an explicit host for other OpenSSH options.',
+  SSH_ARGUMENT_INVALID: 'SSH arguments are invalid. Use a saved alias, host, user@host or ssh://[user@]host[:port], and run envara-ssh help for syntax.',
 });
 
 const brokerMessages = {

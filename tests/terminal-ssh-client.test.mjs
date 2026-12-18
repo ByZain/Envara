@@ -259,6 +259,7 @@ test('recognized broker errors produce a specific action and never print frame d
     SSH_BROKER_BUSY: 'This terminal already has four connections to saved password hosts. Wait or close one, then retry.',
     SSH_AUTHORIZATION_EXPIRED: 'SSH authorization has expired. Start a new terminal session to load the saved connections again. No authorization was renewed.',
     SSH_TARGET_NOT_AUTHORIZED: 'This request does not match the saved SSH connection. No other network route was used. Run envara-ssh list and use the intended saved alias and user.',
+    SSH_PASSWORD_OPTIONS_UNSUPPORTED: 'Saved password connections accept only -p, -l, -T, -t and -v. The protected password broker cannot safely forward arbitrary options because helpers such as ProxyCommand or LocalCommand could expose its one-use askpass credential. Use a saved public-key connection or an explicit host for other OpenSSH options.',
     SSH_BROKER_UNAVAILABLE: 'The protected SSH password broker is unavailable. Start a new terminal session.',
     SSH_DIRECT_CONNECT: 'The saved host refused the connection (ECONNREFUSED) on its saved route. No other route was used. Check the saved host and route, then retry.',
   };

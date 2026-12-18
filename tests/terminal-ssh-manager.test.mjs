@@ -333,7 +333,15 @@ test('unknown-host configuration keeps environment trust persistent and configur
   assert.equal(binding.describe().status, 'empty'); assert.equal(binding.environment.ENVARA_SSH_PROXY_URL, proxyUrl);
   await assert.rejects(lstat(binding.environment.ENVARA_SSH_DIRECT_SOCKET), { code: 'ENOENT' });
   const config = await readFile(path.join(publicDirectory, 'environment-ssh-config'), 'utf8');
-  for (const setting of ['StrictHostKeyChecking ask', 'IdentityAgent none', 'IdentityFile none', 'GlobalKnownHostsFile /dev/null', '--environment-targets', 'ForwardAgent no']) assert.ok(config.includes(setting), setting);
+  assert.ok(config.startsWith('Host *\n'));
+  assert.ok(!config.includes('Include '));
+  for (const setting of ['StrictHostKeyChecking ask', 'UseKeychain no', 'VerifyHostKeyDNS no', 'GlobalKnownHostsFile /dev/null',
+    'ConnectTimeout 15', 'ServerAliveInterval 30', 'ServerAliveCountMax 3', '--environment-targets']) assert.ok(config.includes(setting), setting);
+  for (const name of ['id_ed25519', 'id_ecdsa', 'id_rsa']) assert.ok(config.includes(`IdentityFile "${path.join(envHome, '.ssh', name)}"`), name);
+  for (const removed of ['IdentityFile none', 'IdentityAgent none', 'IdentitiesOnly', 'AddKeysToAgent', 'PKCS11Provider none',
+    'ForwardAgent no', 'ForwardX11 no', 'ClearAllForwardings yes', 'ControlMaster', 'ControlPath', 'ControlPersist',
+    'CanonicalizeHostname', 'PermitLocalCommand', 'EnableEscapeCommandline', 'EscapeChar', 'ConnectionAttempts']) assert.ok(!config.includes(removed), removed);
+  assert.ok(!config.includes(f.hostHome));
   const knownHosts = path.join(envConfig, 'ssh-known_hosts'); assert.ok(config.includes(knownHosts));
   assert.equal((await lstat(knownHosts)).mode & 0o777, 0o600);
   const launcher = await readFile(path.join(publicDirectory, 'launch.mjs'), 'utf8');
@@ -344,6 +352,49 @@ test('unknown-host configuration keeps environment trust persistent and configur
   await writeFile(knownHosts, 'synthetic persistent host trust\n'); await binding.dispose();
   const next = await unlocked.createSession({ ...args, sessionId: 'locked-after-reopen' });
   assert.equal(await readFile(knownHosts, 'utf8'), 'synthetic persistent host trust\n'); await next.dispose();
+});
+
+test('ad-hoc configuration includes the environment SSH config only when it exists at session start', async t => {
+  const f = await fixture(t);
+  const envHome = path.join(f.root, 'environment home'), envConfig = path.join(envHome, '.config'), sshDirectory = path.join(envHome, '.ssh');
+  await mkdir(envConfig, { recursive: true, mode: 0o700 });
+  await mkdir(sshDirectory, { recursive: true, mode: 0o700 });
+  const args = { profileId: 'profile-a', proxyUrl, directories: { home: envHome, config: envConfig } };
+  const first = await f.manager.createSession({ ...args, sessionId: 'before-environment-config' });
+  const firstConfig = await readFile(path.join(path.dirname(first.binDirectory), 'environment-ssh-config'), 'utf8');
+  assert.ok(firstConfig.startsWith('Host *\n'));
+  assert.ok(!firstConfig.includes('Include '));
+  for (const name of ['id_ed25519', 'id_ecdsa', 'id_rsa']) assert.ok(firstConfig.includes(`IdentityFile "${path.join(sshDirectory, name)}"`));
+  const userConfig = path.join(sshDirectory, 'config');
+  await writeFile(userConfig, 'Host example.com\n  User fixture\n', { mode: 0o600 });
+  const second = await f.manager.createSession({ ...args, sessionId: 'after-environment-config' });
+  const secondConfig = await readFile(path.join(path.dirname(second.binDirectory), 'environment-ssh-config'), 'utf8');
+  assert.ok(secondConfig.startsWith(`Include "${userConfig}"\nHost *\n`));
+  assert.equal(await readFile(path.join(path.dirname(first.binDirectory), 'environment-ssh-config'), 'utf8'), firstConfig);
+  await first.dispose(); await second.dispose();
+});
+
+test('session bin exposes ssh, envara-ssh, scp and sftp private executable shims', async t => {
+  const f = await fixture(t), session = await f.session({ sessionId: 'shim-session' });
+  const names = ['envara-ssh', 'scp', 'sftp', 'ssh'];
+  assert.deepEqual((await readdir(session.binDirectory)).sort(), names);
+  for (const name of names) {
+    const info = await lstat(path.join(session.binDirectory, name));
+    assert.ok(info.isFile()); assert.equal(info.nlink, 1); assert.equal(info.mode & 0o777, 0o500);
+    if (process.getuid) assert.equal(info.uid, process.getuid());
+  }
+  for (const name of ['scp', 'sftp']) {
+    const shim = path.join(session.binDirectory, name);
+    assert.ok((await readFile(shim, 'utf8')).includes(`exec /usr/bin/${name} -S '${path.join(session.binDirectory, 'ssh')}' "$@"`));
+    for (const args of [['-S', '/bin/sh'], ['-S/bin/sh'], ['-qS/bin/sh'], ['-oProxyCommand=x', '-S', '/bin/sh']]) {
+      await assert.rejects(run(shim, args), error => error.code === 2 && /Envara SSH: .* -S is managed by Envara/.test(error.stderr));
+    }
+  }
+  const source = path.join(f.root, 'shim-source.txt'), destination = path.join(f.root, 'shim-destination.txt');
+  await writeFile(source, 'synthetic scp shim transfer\n', { mode: 0o600 });
+  await run(path.join(session.binDirectory, 'scp'), [source, destination]);
+  assert.equal(await readFile(destination, 'utf8'), 'synthetic scp shim transfer\n');
+  await session.dispose();
 });
 
 test('legacy expanded IPv6 records retain their stored identity and exact trusted-host lookup spelling', async t => {
@@ -573,8 +624,9 @@ test('a failed live registration rolls back only its lease and retains the saved
   const brokers = passwordBrokers(t, { beforeAdd(call) { if (call.socket === failedSocket) throw new Error('Fixture registration failure'); } });
   const relays = directTransports(t), f = await fixture(t, { createPasswordBroker: brokers.create, createDirectTransport: relays.create });
   const original = await f.savePassword();
-  const config = path.join(f.hostHome, 'config'); await mkdir(config, { mode: 0o700 });
-  const first = await f.session({ directories: { config } }), second = await f.session({ sessionId: 'second-live-lease' });
+  const environmentHome = path.join(f.root, 'live-update-environment'); await mkdir(environmentHome, { mode: 0o700 });
+  const config = path.join(environmentHome, '.config'); await mkdir(config, { mode: 0o700 });
+  const first = await f.session({ directories: { home: environmentHome, config } }), second = await f.session({ sessionId: 'second-live-lease' });
   failedSocket = brokers.calls[0].socket;
   const saved = await f.savePassword({ name: 'Partially applied', user: 'new-user' });
   assert.deepEqual(saved.liveUpdate, update('partial', 1, 1, 'SSH_LIVE_UPDATE_FAILED'));
@@ -1006,8 +1058,9 @@ test('protects selected keys across environments without starting an agent for e
   }
   assert.equal(f.manager.sessions.size, 1);
   assert.equal([...f.manager.sessions.values()][0].child, null);
-  const config = path.join(f.hostHome, 'config'); await mkdir(config, { mode: 0o700 });
-  const withAdHoc = await f.session({ profileId: 'profile-c', sessionId: 'with-ad-hoc', directories: { config } });
+  const environmentHome = path.join(f.root, 'ad-hoc-environment'); await mkdir(environmentHome, { mode: 0o700 });
+  const config = path.join(environmentHome, '.config'); await mkdir(config, { mode: 0o700 });
+  const withAdHoc = await f.session({ profileId: 'profile-c', sessionId: 'with-ad-hoc', directories: { home: environmentHome, config } });
   // A running fence cannot grow to cover a private key outside the host SSH directory.
   const deferred = await f.save({ hostKeyConfirmed: true, id: 'profile-c', name: 'Added after session creation' });
   assert.deepEqual(deferred.liveUpdate, update('deferred', 0, 0, 'SSH_KEY_OUTSIDE_PROTECTED'));
@@ -1090,8 +1143,8 @@ test('native agent holds only the chosen identity, refuses unconstrained signing
   const runtimeEnvironment = { ...agentEnv, ...session.environment };
   const discovered = JSON.parse((await run(path.join(session.binDirectory, 'envara-ssh'), ['list', '--json'], { env: runtimeEnvironment })).stdout);
   assert.deepEqual(discovered, description);
-  for (const args of [['-F', '/dev/null', saved.alias], ['-o', 'ProxyCommand=anything', saved.alias], ['-i', f.keyPath, saved.alias], ['unknown-alias']]) {
-    await assert.rejects(run(path.join(session.binDirectory, 'ssh'), args, { env: runtimeEnvironment }), error => error.code === 2 && /SSH_OPTIONS_UNSUPPORTED|SSH_ARGUMENT_INVALID/.test(error.stderr));
+  for (const args of [['-F', '/dev/null', saved.alias], ['unknown-alias']]) {
+    await assert.rejects(run(path.join(session.binDirectory, 'ssh'), args, { env: runtimeEnvironment }), error => error.code === 2 && /SSH_OPTIONS_UNSUPPORTED|SSH_ARGUMENT_INVALID|SSH_TARGET_NOT_AUTHORIZED/.test(error.stderr));
   }
   await assert.rejects(f.manager.remove({ id: 'profile-a', connectionId: saved.id }), code('SSH_CONNECTION_IN_USE'));
   const directory = path.dirname(publicDirectory); await session.dispose(); await session.dispose();
