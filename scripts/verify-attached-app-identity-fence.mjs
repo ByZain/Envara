@@ -39,6 +39,13 @@ const claudeDesktopBlockedSwitchPrefixes = [
   'nacl-loader-cmd-prefix', 'browser-subprocess-path',
 ];
 const fixedEnglishArgumentPairs = [['-AppleLanguages', '(en-US)'], ['-AppleLocale', 'en_US']];
+const webRTCPolicyArgument = '--force-webrtc-ip-handling-policy=disable_non_proxied_udp';
+const hostResolverArgument = '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1';
+
+function assertArgumentOnce(plan, flag, label) {
+  assert.equal(plan.arguments.filter(argument => argument === flag).length, 1, `${label}: ${flag}`);
+  return plan.arguments.indexOf(flag);
+}
 
 const deviceProbeSource = String.raw`
 #include <CoreFoundation/CoreFoundation.h>
@@ -319,20 +326,27 @@ async function main() {
     ];
     for (const plan of ordinaryPlans) {
       assertFixedEnglish(plan, 'ordinary attached-app launch plan');
-      assert.ok(plan.arguments.includes('--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'));
+      const webRTCIndex = assertArgumentOnce(plan, webRTCPolicyArgument, 'ordinary attached-app launch plan');
+      const resolverIndex = assertArgumentOnce(plan, hostResolverArgument, 'ordinary attached-app launch plan');
+      assert.equal(webRTCIndex, plan.arguments.indexOf('--proxy-bypass-list=<-loopback>') + 1,
+        'WebRTC policy follows the proxy bypass list');
+      assert.equal(resolverIndex, webRTCIndex + 1, 'host-resolver-rules follows the WebRTC policy');
     }
     const claudePlan = planFor('electron', 'com.anthropic.claudefordesktop');
     assertFixedEnglish(claudePlan, 'Claude Desktop launch plan');
-    assert.ok(!claudePlan.arguments.some(argument => argument.startsWith('--host-resolver-rules')));
+    const claudeWebRTCIndex = assertArgumentOnce(claudePlan, webRTCPolicyArgument, 'Claude Desktop launch plan');
+    assert.equal(claudeWebRTCIndex, claudePlan.arguments.indexOf('--proxy-bypass-list=<-loopback>') + 1,
+      'Claude Desktop WebRTC policy follows the proxy bypass list');
+    assert.equal(claudePlan.arguments.filter(argument => argument.startsWith('--host-resolver-rules')).length, 0);
     for (const argument of claudePlan.arguments) {
       const name = argument.replace(/^-+/, '');
       assert.ok(!claudeDesktopBlockedSwitchPrefixes.some(prefix => name.startsWith(prefix)), 'blocked Claude Desktop switch');
     }
-    for (const flag of [`--proxy-server=socks5://127.0.0.1:${frontPort}`, '--proxy-bypass-list=<-loopback>', '--no-sandbox',
+    for (const flag of [`--proxy-server=socks5://127.0.0.1:${frontPort}`, '--proxy-bypass-list=<-loopback>', webRTCPolicyArgument, '--no-sandbox',
       `--user-data-dir=${claudePlan.UserData}`, `--disk-cache-dir=${claudePlan.Cache}`])
       assert.ok(claudePlan.arguments.includes(flag), flag);
     check(true, 'all attached-application launch plans use fixed English arguments, POSIX locale and environment');
-    check(true, 'Claude Desktop omits every refused debugging/network-override switch while retaining proxy, data and outer-sandbox arguments; other engines keep host-resolver-rules');
+    check(true, 'all attached-application engines receive exactly one WebRTC non-proxied-UDP switch; Claude Desktop omits every refused debugging/network-override switch while retaining proxy, data and outer-sandbox arguments; other engines keep host-resolver-rules');
 
     const sandbox = (executable, args, timeout = 20_000) => {
       const result = run('/usr/bin/sandbox-exec', ['-p', scopedProfile, executable, ...args], environment, timeout);

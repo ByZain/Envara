@@ -496,7 +496,13 @@ static int plan_arguments(const struct envara_app_registration *app, const struc
     char proxy[64];
     if (snprintf(proxy, sizeof(proxy), "--proxy-server=socks5://127.0.0.1:%u", context->front_port) >= (int)sizeof(proxy))
         return reject_at(EOVERFLOW, ENVARA_NOTION_SUBOP_PLAN_ALLOCATION);
-    if (append_argument(out, &count, proxy) || append_argument(out, &count, "--proxy-bypass-list=<-loopback>")) return -1;
+    if (append_argument(out, &count, proxy) || append_argument(out, &count, "--proxy-bypass-list=<-loopback>") ||
+        append_argument(out, &count, "--force-webrtc-ip-handling-policy=disable_non_proxied_udp")) return -1;
+    /* PF already drops UDP for this process group. This Chromium content-layer
+     * switch also prevents WebRTC from generating host or non-proxied
+     * candidates, so LAN addresses are not exposed to pages. It is not among
+     * the debugging or network-override switches that make Claude Desktop
+     * refuse startup. */
     /* Claude Desktop refuses to start when its command line contains any
      * debugging or network-override switch, including --host-resolver-rules.
      * The bundle identifier below comes only from the sealed, signature-
@@ -709,7 +715,7 @@ static int envara_notion_stage_in_scope(const struct envara_app_registration *ap
     if (!account || !account->pw_name || !account->pw_dir) return reject_at(EACCES, ENVARA_NOTION_SUBOP_STAGE_ACCOUNT);
     struct notion_child_environment environment;
     if(child_environment(&plan,request,context,account->pw_name,&environment)) return reject_at(errno?errno:EINVAL,ENVARA_NOTION_SUBOP_STAGE_ENVIRONMENT);
-    if(plan.argument_count<14 || plan.argument_count>ENVARA_NOTION_ARGUMENT_CAPACITY) return reject_at(EINVAL,ENVARA_NOTION_SUBOP_STAGE_ARGUMENT);
+    if(plan.argument_count<15 || plan.argument_count>ENVARA_NOTION_ARGUMENT_CAPACITY) return reject_at(EINVAL,ENVARA_NOTION_SUBOP_STAGE_ARGUMENT);
     char *arguments[ENVARA_NOTION_ARGUMENT_CAPACITY + 1];
     for (int i = 0; i < plan.argument_count; i++) arguments[i] = plan.arguments[i];
     arguments[plan.argument_count] = NULL;

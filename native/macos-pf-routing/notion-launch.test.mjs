@@ -49,6 +49,7 @@ const identityLocationFragments = [
   '(global-name "com.apple.locationd.synchronous")',
 ];
 const fixedEnglishArgumentPairs = [['-AppleLanguages', '(en-US)'], ['-AppleLocale', 'en_US']];
+const webRTCPolicyArgument = '--force-webrtc-ip-handling-policy=disable_non_proxied_udp';
 const claudeDesktopBlockedSwitchPrefixes = [
   'remote-debugging-port', 'remote-debugging-pipe', 'ignore-certificate-errors', 'ignore-certificate-errors-spki-list',
   'host-resolver-rules', 'host-rules', 'disable-web-security', 'log-net-log', 'net-log-capture-mode', 'ssl-key-log-file',
@@ -56,6 +57,11 @@ const claudeDesktopBlockedSwitchPrefixes = [
   'nacl-loader-cmd-prefix', 'browser-subprocess-path',
 ];
 const switchName = argument => argument.replace(/^-+/, '');
+
+function assertArgumentOnce(context, flag, label = flag) {
+  assert.equal(context.arguments.filter(argument => argument === flag).length, 1, `${label}: ${flag}`);
+  return context.arguments.indexOf(flag);
+}
 
 function assertFixedEnglish(context) {
   assert.equal(context.posixLocale, 'en_US.UTF-8');
@@ -190,6 +196,12 @@ test('Notion launch preparation refuses fixtures and preserves process-local Sea
         for (const flag of [`--user-data-dir=${context.UserDataAlias}`, `--extensions-dir=${context.Extensions}`,
           `--shared-data-dir=${context.SharedData}`, `--disk-cache-dir=${context.Cache}`, '--no-sandbox',
           '--proxy-bypass-list=<-loopback>', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1']) assert.ok(context.arguments.includes(flag), flag);
+        const webRTCIndex = assertArgumentOnce(context, webRTCPolicyArgument, 'VS Code context');
+        assert.equal(webRTCIndex, context.arguments.indexOf('--proxy-bypass-list=<-loopback>') + 1,
+          'WebRTC policy follows the proxy bypass list');
+        assert.equal(context.arguments.indexOf('--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'), webRTCIndex + 1,
+          'host-resolver-rules follows the WebRTC policy');
+        assert.equal(context.arguments.length, 18, 'VS Code uses the full fixed argument capacity');
         assertFixedEnglish(context);
         assert.ok(context.environment.includes(`HOME=${context.Home}`));
         assert.ok(context.environment.includes(`TMPDIR=${context.TempAlias}/`));
@@ -202,7 +214,7 @@ test('Notion launch preparation refuses fixtures and preserves process-local Sea
         assertFixedEnglish(second); assert.equal(second.localeFallback, false);
       });
 
-      await t.test('every plan uses fixed English and Claude Desktop omits refused debugging and network-override switches', async () => {
+      await t.test('every plan uses fixed English and WebRTC policy, and Claude Desktop omits refused debugging and network-override switches', async () => {
         const environment = '00000000-0000-4000-8000-000000000206', registration = '00000000-0000-4000-8000-000000000201';
         const plans = [
           { engine: 'vscode', identifier: 'com.microsoft.VSCode', resolver: true, vscodeDirectories: true },
@@ -216,8 +228,15 @@ test('Notion launch preparation refuses fixtures and preserves process-local Sea
           inactive(plan);
           assertFixedEnglish(plan);
           assert.equal(plan.environment.includes('ENVARA_BROWSER_LOCALE=zh-CN'), true, 'browser-locale metadata stays separate from fixed English');
-          assert.equal(plan.arguments.includes('--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'), item.resolver, item.identifier);
-          for (const flag of [`--proxy-server=socks5://127.0.0.1:23456`, '--proxy-bypass-list=<-loopback>', '--no-sandbox',
+          assert.equal(plan.arguments.filter(argument => argument === '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1').length,
+            item.resolver ? 1 : 0, item.identifier);
+          const webRTCIndex = assertArgumentOnce(plan, webRTCPolicyArgument, item.identifier);
+          assert.equal(webRTCIndex, plan.arguments.indexOf('--proxy-bypass-list=<-loopback>') + 1,
+            `${item.identifier}: WebRTC policy follows the proxy bypass list`);
+          if (item.resolver) assert.equal(plan.arguments.indexOf('--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'), webRTCIndex + 1,
+            `${item.identifier}: host-resolver-rules follows the WebRTC policy`);
+          assert.equal(plan.arguments.length, 15 + Number(item.resolver) + (item.vscodeDirectories ? 2 : 0), item.identifier);
+          for (const flag of [`--proxy-server=socks5://127.0.0.1:23456`, '--proxy-bypass-list=<-loopback>', webRTCPolicyArgument, '--no-sandbox',
             `--user-data-dir=${item.vscodeDirectories ? plan.UserDataAlias : plan.UserData}`, `--disk-cache-dir=${plan.Cache}`])
             assert.ok(plan.arguments.includes(flag), `${item.identifier}: ${flag}`);
           assert.equal(plan.arguments.some(argument => argument.startsWith('--extensions-dir=')), item.vscodeDirectories, item.identifier);

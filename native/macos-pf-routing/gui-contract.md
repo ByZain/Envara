@@ -210,12 +210,16 @@ primitive still has its original console-HOME/`LANG=C` environment; the producti
 factory does not use it as a fallback for an unsupported application. Proxy,
 `VSCODE_*` and loader variables are not inherited by the front adapter.
 
-The supported engine receives fixed SOCKS/user-data/cache/English-locale flags
-and, except for Claude Desktop's sealed bundle id, the fixed host-resolver rule;
-verified VS Code also receives extension/shared-data directory flags. Claude
-Desktop refuses to start with debugging or network-override switches, so its
-plan omits `--host-resolver-rules` and relies on the outer profile's 53/853/5353
-and mDNSResponder denials for DNS leak protection. The outer
+Every engine, Claude Desktop included, receives the fixed WebRTC
+`--force-webrtc-ip-handling-policy=disable_non_proxied_udp` switch, which is
+not among the debug or network-override switches Claude Desktop refuses. The
+supported engine also receives fixed SOCKS/user-data/cache/English-locale
+flags and, except for Claude Desktop's sealed bundle id, the fixed
+host-resolver rule; verified VS Code also receives extension/shared-data
+directory flags. Claude Desktop refuses to start with debugging or
+network-override switches, so its plan omits `--host-resolver-rules` and relies
+on the outer profile's 53/853/5353 and mDNSResponder denials for DNS leak
+protection. The outer
 Seatbelt profile permits only the private IPv4 TCP front and denies direct DNS,
 DNS-SD and known NSURLSession network-broker IPC. It also denies the named
 device-identifier reads and locationd/CoreLocation Mach services; these are

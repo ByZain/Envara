@@ -21,8 +21,8 @@ import { createPersistentPFNotionSessionClient, validatePFNotionSessionRequest,
 export const PF_ATTACH_POLL_INTERVAL_MS = 2000;
 
 export const PF_NOTION_TRIAL_CANDIDATE = Object.freeze({
-  authorizerSHA256: '0ab9ad913b51943fa37ccfd3b4bdc20f0138a1d2269abba0ba613706488e511d',
-  manifestSHA256: '10ffdaa1b43e79701e8b12dcb4ffa8235f5a1da64a3cc75ee895f22b8acf5322',
+  authorizerSHA256: '62d40c44e4af73519b286041c5d28961f6abbf0532f79a54222fcf5815b1bbda',
+  manifestSHA256: '39456950454eedd9ba4913bc3829f8ecdbfe661ad5ac7ea8e11ae1302ef92d6a',
 });
 /* The bundled carrier is named after the manifest it carries. Deriving the path
  * from the pin keeps a single source of truth: a pinned candidate with a stale

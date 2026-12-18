@@ -79,8 +79,11 @@ denials (`IOPlatformSerialNumber`, `IOPlatformUUID`, `IOMACAddress`,
 lookups on current and legacy service names, so location requests fail closed
 without changing host state. Denying locationd does not directly deny
 CoreWLAN's airportd/corewlan-xpc transport; SSID/BSSID behavior remains
-framework- and entitlement-dependent. Fixed SOCKS, `--no-sandbox` and fixed
-English locale arguments remain. Non-Claude engines also receive
+framework- and entitlement-dependent. Fixed SOCKS,
+`--force-webrtc-ip-handling-policy=disable_non_proxied_udp`, `--no-sandbox` and
+fixed English locale arguments remain. The WebRTC non-proxied-UDP switch is
+passed to every engine, Claude Desktop included, and is not among the switches
+that make Claude Desktop refuse startup. Non-Claude engines also receive
 `--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1`. Claude Desktop
 (sealed bundle id `com.anthropic.claudefordesktop`) refuses to start when its
 command line contains debugging or network-override switches, including that

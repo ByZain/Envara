@@ -11,11 +11,11 @@
  * denials and exceeds PATH_MAX. Every fixed argv slot uses this bounded
  * capacity so the profile remains NUL-terminated and arguments stay uniform. */
 #define ENVARA_NOTION_PROFILE_CAPACITY 4096
-/* Fixed argument plan: sandbox-exec/profile/executable, proxy flags, optional
- * resolver switch (omitted for Claude Desktop), scoped data flags, fixed
- * English locale arguments and the two VS Code directory flags. Keep the stage
- * copy in sync. */
-#define ENVARA_NOTION_ARGUMENT_CAPACITY 17
+/* Fixed argument plan: sandbox-exec/profile/executable, proxy and WebRTC
+ * flags, optional resolver switch (omitted for Claude Desktop), scoped data
+ * flags, fixed English locale arguments and the two VS Code directory flags.
+ * Keep the stage copy in sync. */
+#define ENVARA_NOTION_ARGUMENT_CAPACITY 18
 
 /* Native private context only. The live factory binds this port to a held-open
  * unique front listener, exact realm socket-GID FILTER admission, no lo0 skip,
@@ -74,8 +74,8 @@ int envara_notion_plan(const struct envara_app_registration *app,
     const struct envara_gui_request *request, const struct envara_notion_context *context,
     struct envara_notion_plan *out);
 /* Real cold stage via Apple sandbox-exec with fixed DNS broker exclusions and
- * fixed Electron SOCKS/user-data-dir/locale arguments (host-resolver except
- * Claude Desktop). The fixed
+ * fixed Electron SOCKS/WebRTC/user-data-dir/locale arguments (host-resolver
+ * except Claude Desktop). The fixed
  * native authority must re-attest actual front admission, realm deny, original
  * utun/core and session before fork; this library installs no PF or route.
  * Does not resume. Flags and profile coverage for the selected signed engine,
