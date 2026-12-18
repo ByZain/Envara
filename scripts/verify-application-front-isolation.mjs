@@ -29,6 +29,7 @@ const proof = { passed: false, runDir, platform: `${process.platform}-${process.
   ] };
 const children = new Set(), serverSockets = new Set(), servers = [], datagrams = [];
 const emittedSourceFiles = ['app-keychain.m', 'app-keychain.h', 'app-scope-proof.c', 'app-scope-proof.h', 'notion-launch.m', 'notion-launch.h', 'notion-launch-fixture.m', 'gui-launch.m', 'launcher.c', 'native.h'];
+const webRTCPolicyArgument = '--force-webrtc-ip-handling-policy=disable_non_proxied_udp';
 const sourceHashes = async () => Object.fromEntries(await Promise.all(emittedSourceFiles.map(async file => [file, createHash('sha256').update(await readFile(path.join(native, file))).digest('hex')])));
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const check = message => { proof.checks.push(message); console.log('PASS ' + message); };
@@ -131,6 +132,11 @@ try {
     assert(context.arguments.includes('--proxy-server=socks5://127.0.0.1:23456'));
     assert(context.arguments.includes('--proxy-bypass-list=<-loopback>'));
     assert(context.arguments.includes('--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'));
+    assert.equal(context.arguments.filter(argument => argument === webRTCPolicyArgument).length, 1);
+    const webRTCIndex = context.arguments.indexOf(webRTCPolicyArgument);
+    assert.equal(webRTCIndex, context.arguments.indexOf('--proxy-bypass-list=<-loopback>') + 1);
+    assert.equal(context.arguments.indexOf('--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'), webRTCIndex + 1);
+    assert.equal(context.arguments.length, 18);
     assert(context.arguments.includes('--lang=en-US'));
     for (const [flag, value] of [['-AppleLanguages', '(en-US)'], ['-AppleLocale', 'en_US']]) {
       const index = context.arguments.indexOf(flag); assert(index >= 0, flag); assert.equal(context.arguments[index + 1], value);
@@ -143,7 +149,7 @@ try {
   for (const context of contexts) { assert.equal(context.localeFallback, false); assert.equal(context.posixLocale, 'en_US.UTF-8'); }
   proof.generatedContexts = contexts;
   proof.limitations.push('Native path/argument/environment builders were exercised with separate environment and registration ids. No root-owned data allocation, filesystem containment or real application adoption of those settings is asserted.');
-  check('Actual native context builders produce independent UserData/Home/Cache/Temp/Extensions paths for each environment and registration, pass scoped arguments/environment, fixed English locale arguments and UTF-8 environment, and create no data directories.');
+  check('Actual native context builders produce independent UserData/Home/Cache/Temp/Extensions paths for each environment and registration, pass scoped arguments/environment, the unique WebRTC non-proxied-UDP switch, fixed English locale arguments and UTF-8 environment, and create no data directories.');
 
   const front = await tcpServer('127.0.0.1'); front.label = 'owned-front';
   const other = await tcpServer('127.0.0.1'); other.label = 'other-loopback-port';
