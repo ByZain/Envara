@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import path from 'node:path';
 import test from 'node:test';
-import { createSshChildEnvironment, describeSshSession, parseSshInvocation, runSshCommand, SSH_SESSION_SCHEMA, SSH_SESSION_VERSION } from '../electron/terminal-ssh-command.mjs';
+import { createSshChildEnvironment, describeSshSession, parseSshInvocation, passwordBrokerArguments, runSshCommand,
+  sshInvocationTty, SSH_SESSION_SCHEMA, SSH_SESSION_VERSION } from '../electron/terminal-ssh-command.mjs';
 
 const now = 1_800_000_000_000;
 const baseConnection = { id: 'ssh_fixture_a', name: 'Fixture server', alias: 'envara-123456789abc', host: 'ssh-fixture.invalid', port: 2222, user: 'fixture' };
@@ -181,14 +182,18 @@ test('unavailable alias observations require a unique known alias array', () => 
   }
 });
 
-test('alias, user@host and explicit -l requests map to the same saved configuration', () => {
-  for (const argv of [
-    [connection.alias], ['-p', '2222', '-l', 'fixture', connection.alias],
-    ['-p', '2222', 'fixture@ssh-fixture.invalid'], ['fixture@ssh-fixture.invalid', '-p', '2222'],
-    ['-p2222', 'fixture@SSH-Fixture.INVALID'], ['fixture@ssh-fixture.invalid', '-p2222'],
-    ['-l', 'fixture', '-p', '2222', 'ssh-fixture.invalid'], ['ssh-fixture.invalid', '-p2222', '-lfixture'],
-    ['-lfixture', '-p2222', 'fixture@ssh-fixture.invalid'],
-  ]) assert.deepEqual(parse(argv), { kind: 'connect', alias: connection.alias, flags: [], command: [] }, JSON.stringify(argv));
+test('alias, user@host and explicit -l requests map to the same saved configuration and keep option order', () => {
+  for (const [argv, flags] of [
+    [[connection.alias], []],
+    [['-p', '2222', '-l', 'fixture', connection.alias], ['-p', '2222', '-l', 'fixture']],
+    [['-p', '2222', 'fixture@ssh-fixture.invalid'], ['-p', '2222']],
+    [['fixture@ssh-fixture.invalid', '-p', '2222'], ['-p', '2222']],
+    [['-p2222', 'fixture@SSH-Fixture.INVALID'], ['-p2222']],
+    [['fixture@ssh-fixture.invalid', '-p2222'], ['-p2222']],
+    [['-l', 'fixture', '-p', '2222', 'ssh-fixture.invalid'], ['-l', 'fixture', '-p', '2222']],
+    [['ssh-fixture.invalid', '-p2222', '-lfixture'], ['-p2222', '-lfixture']],
+    [['-lfixture', '-p2222', 'fixture@ssh-fixture.invalid'], ['-lfixture', '-p2222']],
+  ]) assert.deepEqual(parse(argv), { kind: 'connect', alias: connection.alias, flags, command: [] }, JSON.stringify(argv));
   const defaultPort = { ...connection, port: 22 };
   assert.equal(parse(['fixture@ssh-fixture.invalid'], [defaultPort]).alias, connection.alias);
   assert.throws(() => parse(['fixture@ssh-fixture.invalid']), fail('SSH_TARGET_NOT_AUTHORIZED'));
@@ -197,7 +202,8 @@ test('alias, user@host and explicit -l requests map to the same saved configurat
 test('explicit environment capability permits new destinations without changing saved target selection', () => {
   const options = { connections: [connection], allowAdHoc: true };
   assert.deepEqual(parseSshInvocation(['-p2200', 'other@new.invalid', '-T', 'printf', '-oProxyCommand=remote-data'], options), {
-    kind: 'connect', alias: null, target: { host: 'new.invalid', port: 2200, user: 'other' }, flags: ['-T'], command: ['printf', '-oProxyCommand=remote-data'],
+    kind: 'connect', alias: null, target: { host: 'new.invalid', port: 2200, user: 'other' }, destination: 'other@new.invalid',
+    flags: ['-p2200', '-T'], command: ['printf', '-oProxyCommand=remote-data'],
   });
   assert.deepEqual(parseSshInvocation(['-lfixture', 'NEW.invalid'], { connections: [], allowAdHoc: true }).target,
     { host: 'new.invalid', port: 22, user: 'fixture' });
@@ -205,47 +211,85 @@ test('explicit environment capability permits new destinations without changing 
     { host: 'envara-server.invalid', port: 22, user: 'envara-user' });
   assert.deepEqual(parseSshInvocation(['fixture@[2001:db8::12]'], options).target,
     { host: '2001:db8::12', port: 22, user: 'fixture' });
+  assert.deepEqual(parseSshInvocation(['new.invalid'], { connections: [connection], allowAdHoc: true }), {
+    kind: 'connect', alias: null, target: { host: 'new.invalid', port: 22 }, destination: 'new.invalid', flags: [], command: [],
+  });
   assert.equal(parseSshInvocation(['-p2222', 'fixture@ssh-fixture.invalid'], options).alias, connection.alias);
   assert.equal(parseSshInvocation(['-p2223', 'fixture@ssh-fixture.invalid'], options).alias, null);
   for (const argv of [['-p2222', 'other@ssh-fixture.invalid'], [connection.alias, '-lother'], ['envara-deadbeefdead'], ['fixture@envara-deadbeefdead']]) {
     assert.throws(() => parseSshInvocation(argv, options), fail('SSH_TARGET_NOT_AUTHORIZED'));
   }
-  assert.throws(() => parseSshInvocation(['new.invalid'], options), fail('SSH_ARGUMENT_INVALID'));
-  assert.throws(() => parseSshInvocation(['fixture@new.invalid']), fail('SSH_CONNECTIONS_EMPTY'));
+  assert.throws(() => parseSshInvocation(['fixture@new.invalid'], { connections: [connection] }), fail('SSH_TARGET_NOT_AUTHORIZED'));
+  assert.throws(() => parseSshInvocation(['fixture@new.invalid'], { connections: [] }), fail('SSH_CONNECTIONS_EMPTY'));
   assert.throws(() => parseSshInvocation(['fixture@new.invalid'], { ...options, allowAdHoc: 'yes' }), fail('SSH_SESSION_INVALID'));
 });
 
-test('environment destinations keep the connection-option whitelist and opaque remote command boundary', () => {
-  for (const flag of ['-i/private/key', '-oProxyCommand=direct', '-F/custom', '-Jjump', '-A', '-L1234:x:22', '-s', '-tt']) {
-    for (const argv of [[flag, 'fixture@new.invalid'], ['fixture@new.invalid', flag]]) {
-      assert.throws(() => parseSshInvocation(argv, { allowAdHoc: true }), fail('SSH_OPTIONS_UNSUPPORTED'));
+test('native connection options pass through before and after the destination and the command boundary stays opaque', () => {
+  for (const option of [['-i/private/key'], ['-i', '/private/key'], ['-oProxyCommand=direct'], ['-o', 'ForwardAgent=no'],
+    ['-Jjump.invalid'], ['-A'], ['-L1234:x:22'], ['-s'], ['-tt']]) {
+    for (const argv of [[...option, 'fixture@new.invalid'], ['fixture@new.invalid', ...option]]) {
+      const parsed = parseSshInvocation(argv, { allowAdHoc: true });
+      assert.deepEqual(parsed.flags, option, JSON.stringify(argv));
+      assert.equal(parsed.destination, 'fixture@new.invalid');
+      assert.deepEqual(parsed.command, []);
     }
   }
   assert.deepEqual(parseSshInvocation(['fixture@new.invalid', '--', '-i', '/remote/path'], { allowAdHoc: true }).command,
     ['-i', '/remote/path']);
 });
 
+test('OpenSSH option grammar supports combined flags, value options, ssh:// destinations and --', () => {
+  assert.deepEqual(parseSshInvocation(['-vqN', 'fixture@new.invalid'], { allowAdHoc: true }), {
+    kind: 'connect', alias: null, target: { host: 'new.invalid', port: 22, user: 'fixture' }, destination: 'fixture@new.invalid',
+    flags: ['-vqN'], command: [],
+  });
+  assert.deepEqual(parseSshInvocation(['-NL', '8080:example.com:80', 'example.com'], { allowAdHoc: true }).flags,
+    ['-NL', '8080:example.com:80']);
+  assert.deepEqual(parseSshInvocation(['-L8080:example.com:80', 'example.com'], { allowAdHoc: true }).flags,
+    ['-L8080:example.com:80']);
+  assert.deepEqual(parseSshInvocation(['-oStrictHostKeyChecking=accept-new', 'example.com'], { allowAdHoc: true }).flags,
+    ['-oStrictHostKeyChecking=accept-new']);
+  assert.deepEqual(parseSshInvocation(['-o', 'StrictHostKeyChecking=accept-new', 'example.com'], { allowAdHoc: true }).flags,
+    ['-o', 'StrictHostKeyChecking=accept-new']);
+  assert.deepEqual(parseSshInvocation(['ssh://alice@192.0.2.10:2222'], { allowAdHoc: true }), {
+    kind: 'connect', alias: null, target: { host: '192.0.2.10', port: 2222, user: 'alice' },
+    destination: 'ssh://alice@192.0.2.10:2222', flags: [], command: [],
+  });
+  const ipv6 = parseSshInvocation(['-p2200', 'ssh://bob@[2001:db8::12]:2222', 'id'], { allowAdHoc: true });
+  assert.deepEqual(ipv6.target, { host: '2001:db8::12', port: 2200, user: 'bob' });
+  assert.equal(ipv6.destination, 'ssh://bob@[2001:db8::12]:2222');
+  assert.deepEqual(ipv6.command, ['id']);
+  assert.equal(parseSshInvocation(['ssh://alice@192.0.2.10:2222', '-p2223'], { allowAdHoc: true }).target.port, 2223);
+  assert.equal(parseSshInvocation(['ssh://alice@192.0.2.10:2222', '-lbob'], { allowAdHoc: true }).target.user, 'bob');
+  assert.deepEqual(parseSshInvocation(['--', '192.0.2.10', '-L', '1:2:3'], { allowAdHoc: true }), {
+    kind: 'connect', alias: null, target: { host: '192.0.2.10', port: 22 }, destination: '192.0.2.10',
+    flags: [], command: ['-L', '1:2:3'],
+  });
+  assert.throws(() => parseSshInvocation(['-vZ', 'example.com'], { allowAdHoc: true }), fail('SSH_ARGUMENT_INVALID'));
+  assert.throws(() => parseSshInvocation(['ssh://'], { allowAdHoc: true }), fail('SSH_ARGUMENT_INVALID'));
+  assert.throws(() => parseSshInvocation(['ssh://alice@192.0.2.10:2222/path'], { allowAdHoc: true }), fail('SSH_ARGUMENT_INVALID'));
+});
+
 test('an empty saved manifest can start only the fixed proxy configuration with explicit target arguments', async () => {
   const result = await invoke({ argv: ['-v', '-p2200', 'fixture@new.invalid', '-T', 'printf', '%s', 'remote data'],
     selected: manifest([]), configuredConnections: [], adHocConfigPath, childEnvironment: childContext });
   assert.equal(result.code, 0); assert.equal(result.calls.length, 1);
-  assert.deepEqual(result.calls[0][1], ['-F', adHocConfigPath, '-v', '-T', '-oBatchMode=yes', '-p', '2200', '-l', 'fixture', '--', 'new.invalid', 'printf', '%s', 'remote data']);
+  assert.deepEqual(result.calls[0][1], ['-F', adHocConfigPath, '-v', '-p2200', '-T', '--', 'fixture@new.invalid', 'printf', '%s', 'remote data']);
   assert.deepEqual(result.calls[0][2].env, createSshChildEnvironment(childContext));
   const refused = await invoke({ argv: ['fixture@new.invalid'], selected: manifest([]) });
   assert.equal(refused.calls.length, 0); assert.match(refused.stderr, /SSH_CONNECTIONS_EMPTY/);
 });
 
-test('new destinations require a local input and output TTY for manual authentication', async () => {
+test('native invocations never inject BatchMode and preserve explicit options for every TTY combination', async () => {
   for (const [inputTty, outputTty] of [[true, true], [true, false], [false, true], [false, false]]) {
     const result = await invoke({ argv: ['-T', 'fixture@new.invalid', 'true'], selected: manifest([]), adHocConfigPath,
       input: { isTTY: inputTty }, output: { isTTY: outputTty, write() {} } });
     assert.equal(result.code, 0);
-    assert.equal(result.calls[0][1].includes('-oBatchMode=yes'), !(inputTty && outputTty));
-    assert.ok(result.calls[0][1].includes('-T'));
+    assert.deepEqual(result.calls[0][1], ['-F', adHocConfigPath, '-T', '--', 'fixture@new.invalid', 'true']);
   }
   const saved = await invoke({ argv: [connection.alias], adHocConfigPath,
     input: { isTTY: false }, output: { isTTY: false, write() {} } });
-  assert.equal(saved.calls[0][1].includes('-oBatchMode=yes'), false);
+  assert.deepEqual(saved.calls[0][1], ['-F', path.resolve('owned-fixture-config'), '--', connection.alias]);
 });
 
 test('configured but locked targets never become environment destinations or borrow another identity', async () => {
@@ -297,17 +341,38 @@ test('proxy capability cannot reroute saved expiration, ambiguity or a mismatche
   assert.equal(selected.code, 0); assert.equal(selected.calls[0][1][1], path.resolve('owned-fixture-config'));
 });
 
-test('native child environment has only fixed runtime fields and explicitly issued capabilities', () => {
-  const value = createSshChildEnvironment({ ...childContext, USER: 'host-user', LOGNAME: 'host-user', HOSTNAME: 'host-name',
+test('native child environment forwards only terminal-facing caller settings and keeps Envara capabilities authoritative', () => {
+  assert.deepEqual(createSshChildEnvironment({ ...childContext, USER: 'host-user', LOGNAME: 'host-user', HOSTNAME: 'host-name',
     PWD: '/private/host', TZ: 'Private/Zone', DISPLAY: ':42', ANTHROPIC_API_KEY: 'host-secret', SSH_AUTH_SOCK: '/host-agent',
-    NODE_OPTIONS: '--require=host-code', LANG: 'host-locale', environment: process.env });
-  assert.deepEqual(value, { PATH: '/usr/bin:/bin:/usr/sbin:/sbin', HOME: childContext.home, LANG: 'C', LC_ALL: 'C', TERM: 'xterm-256color',
+    NODE_OPTIONS: '--require=host-code', LANG: 'host-locale' }), {
+    PATH: '/usr/bin:/bin:/usr/sbin:/sbin', HOME: childContext.home, LANG: 'C', LC_ALL: 'C', TERM: 'xterm-256color',
     SSH_ASKPASS_REQUIRE: 'never', SSH_ASKPASS: '/usr/bin/false', ENVARA_SSH_PROXY_URL: childContext.proxyUrl,
-    ENVARA_SSH_TARGETS: childContext.targetsPath, ENVARA_SSH_DIRECT_SOCKET: childContext.directSocket, ENVARA_SSH_DIRECT_TOKEN: childContext.directToken });
-  const askpass = createSshChildEnvironment({ ...childContext, askpassPath: '/private/tmp/owned/askpass',
-    askpassSocket: '/private/tmp/owned/auth.sock', askpassToken: 'b'.repeat(64) });
-  assert.equal(askpass.SSH_ASKPASS_REQUIRE, 'force'); assert.equal(askpass.SSH_ASKPASS, '/private/tmp/owned/askpass');
-  assert.equal(askpass.ENVARA_SSH_ASKPASS_SOCKET, '/private/tmp/owned/auth.sock'); assert.equal(askpass.ENVARA_SSH_ASKPASS_TOKEN, 'b'.repeat(64));
+    ENVARA_SSH_TARGETS: childContext.targetsPath, ENVARA_SSH_DIRECT_SOCKET: childContext.directSocket, ENVARA_SSH_DIRECT_TOKEN: childContext.directToken,
+  });
+  const value = createSshChildEnvironment({ ...childContext,
+    askpassPath: '/private/tmp/owned/askpass', askpassSocket: '/private/tmp/owned/auth.sock', askpassToken: 'b'.repeat(64),
+    environment: {
+      PATH: '/Users/fixture/.local/bin:/usr/bin', TERM: 'xterm-ghostty', LANG: 'zh_CN.UTF-8', LC_CTYPE: 'zh_CN.UTF-8',
+      LC_ALL: 'C.UTF-8', SSH_AUTH_SOCK: '/private/tmp/agent.sock', SSH_ASKPASS: '/host/askpass',
+      SSH_ASKPASS_REQUIRE: 'prefer', DISPLAY: ':42', HOME: '/host/home', USER: 'host-user', LOGNAME: 'host-user',
+      HOSTNAME: 'host-name', PWD: '/private/host', TZ: 'Private/Zone', ANTHROPIC_API_KEY: 'host-secret',
+      NODE_OPTIONS: '--require=host-code', ENVARA_SSH_PROXY_URL: 'http://evil.invalid', ENVARA_SSH_TARGETS: '/tmp/evil',
+      ENVARA_SSH_DIRECT_SOCKET: '/tmp/evil.sock', ENVARA_SSH_DIRECT_TOKEN: 'evil', ENVARA_CUSTOM: 'evil', IGNORED: 7,
+    } });
+  assert.deepEqual(value, {
+    PATH: '/Users/fixture/.local/bin:/usr/bin', HOME: childContext.home, LANG: 'zh_CN.UTF-8', TERM: 'xterm-ghostty',
+    SSH_ASKPASS_REQUIRE: 'force', SSH_ASKPASS: '/private/tmp/owned/askpass', SSH_AUTH_SOCK: '/private/tmp/agent.sock', DISPLAY: ':42',
+    LC_CTYPE: 'zh_CN.UTF-8', LC_ALL: 'C.UTF-8', ENVARA_SSH_PROXY_URL: childContext.proxyUrl,
+    ENVARA_SSH_TARGETS: childContext.targetsPath, ENVARA_SSH_DIRECT_SOCKET: childContext.directSocket,
+    ENVARA_SSH_DIRECT_TOKEN: childContext.directToken, ENVARA_SSH_ASKPASS_SOCKET: '/private/tmp/owned/auth.sock',
+    ENVARA_SSH_ASKPASS_TOKEN: 'b'.repeat(64),
+  });
+  const callerAskpass = createSshChildEnvironment({ ...childContext,
+    environment: { SSH_ASKPASS: '/custom/askpass', SSH_ASKPASS_REQUIRE: 'force' } });
+  assert.equal(callerAskpass.SSH_ASKPASS, '/custom/askpass'); assert.equal(callerAskpass.SSH_ASKPASS_REQUIRE, 'force');
+  assert.equal(callerAskpass.LC_ALL, 'C');
+  const localeOnly = createSshChildEnvironment({ ...childContext, environment: { LC_TIME: 'en_US.UTF-8' } });
+  assert.equal(localeOnly.LC_TIME, 'en_US.UTF-8'); assert.equal(Object.hasOwn(localeOnly, 'LC_ALL'), false);
 });
 
 test('invalid native capabilities and ad-hoc config paths fail before spawning or echoing values', async () => {
@@ -319,6 +384,9 @@ test('invalid native capabilities and ad-hoc config paths fail before spawning o
     const result = await invoke({ argv: [connection.alias], childEnvironment: value });
     assert.equal(result.calls.length, 0); assert.match(result.stderr, /SSH_SESSION_INVALID/); assert.doesNotMatch(result.stderr, /private-secret/);
   }
+  assert.throws(() => createSshChildEnvironment({ home: '/private/tmp/owned', environment: [] }), fail('SSH_SESSION_INVALID'));
+  const invalidCallerEnvironment = await invoke({ argv: [connection.alias], environment: [] });
+  assert.equal(invalidCallerEnvironment.calls.length, 0); assert.match(invalidCallerEnvironment.stderr, /SSH_SESSION_INVALID/);
   for (const config of [null, '', 'relative', '/private/../tmp/config', '/private/tmp/bad\nconfig']) {
     const result = await invoke({ argv: ['fixture@new.invalid'], adHocConfigPath: config });
     assert.equal(result.calls.length, 0); assert.match(result.stderr, /SSH_SESSION_INVALID/);
@@ -333,52 +401,95 @@ test('the first remote command token or explicit delimiter permanently ends conn
   assert.deepEqual(parse(['--', connection.alias, '-p', '9999']).command, ['-p', '9999']);
   assert.deepEqual(parse(['-T', connection.alias, '-vv', 'printf', '-t']).flags, ['-T', '-vv']);
   assert.deepEqual(parse(['-T', connection.alias, '-vv', 'printf', '-t']).command, ['printf', '-t']);
-  assert.throws(() => parse([connection.alias, '-oProxyCommand=synthetic']), fail('SSH_OPTIONS_UNSUPPORTED'));
+  assert.deepEqual(parse([connection.alias, '-oProxyCommand=synthetic']).flags, ['-oProxyCommand=synthetic']);
 });
 
-test('no unmatched target, conflicting option or ambiguous record can create native arguments', () => {
+test('no unmatched target, malformed option or ambiguous record can create native arguments', () => {
   for (const argv of [
     ['-p22', 'fixture@ssh-fixture.invalid'], ['-p2222', 'other@ssh-fixture.invalid'],
     ['-p2222', 'fixture@other.invalid'], [connection.alias, '-p22'], [connection.alias, '-lother'],
-  ]) assert.throws(() => parse(argv), fail('SSH_TARGET_NOT_AUTHORIZED'));
+    ['-lother', '-p2222', 'fixture@ssh-fixture.invalid'], ['ssh-fixture.invalid'],
+  ]) assert.throws(() => parse(argv), fail('SSH_TARGET_NOT_AUTHORIZED'), JSON.stringify(argv));
   for (const argv of [[], ['-p'], ['-p0', connection.alias], ['-p65536', connection.alias], ['-p22x', connection.alias],
-    ['-p2222', connection.alias, '-p2222'], ['-lfixture', connection.alias, '-lfixture'],
-    ['-lother', '-p2222', 'fixture@ssh-fixture.invalid'], ['-T', '-t', connection.alias],
-    ['ssh-fixture.invalid'], ['fixture@ssh-fixture.invalid:2222'], ['fixture@@ssh-fixture.invalid'], ['--']]) {
+    ['-p2222', connection.alias, '-p0'], ['fixture@ssh-fixture.invalid:2222'], ['fixture@@ssh-fixture.invalid'],
+    ['--'], ['-Z', connection.alias]]) {
     assert.throws(() => parse(argv), fail('SSH_ARGUMENT_INVALID'), JSON.stringify(argv));
   }
+  assert.equal(parse(['-p2222', connection.alias, '-p2222']).alias, connection.alias);
+  assert.equal(parse(['-lfixture', connection.alias, '-lfixture']).alias, connection.alias);
+  assert.deepEqual(parse(['-T', '-t', connection.alias]).flags, ['-T', '-t']);
   const second = { ...connection, id: 'ssh_fixture_b', name: 'Second identity', alias: 'envara-abcdef123456' };
   assert.throws(() => parse(['-p2222', 'fixture@ssh-fixture.invalid'], [connection, second]), fail('SSH_TARGET_AMBIGUOUS'));
   assert.equal(parse([second.alias], [connection, second]).alias, second.alias);
 });
 
-test('custom SSH connection and forwarding options are refused before and immediately after the destination', () => {
-  for (const argument of ['-i', '-i/private-fixture/key', '-o', '-oProxyCommand=synthetic', '-F', '-Jjump.invalid',
-    '-L8080:target.invalid:80', '-R8080:target.invalid:80', '-D8080', '-A', '-X', '-Y', '-Wtarget.invalid:22', '-N', '-S', '-G']) {
-    for (const argv of [[argument, connection.alias], [connection.alias, argument]]) {
-      assert.throws(() => parse(argv), fail('SSH_OPTIONS_UNSUPPORTED'), JSON.stringify(argv));
+test('only -F is rejected while identity, forwarding, jump and host-key options pass through unchanged', () => {
+  const options = [
+    ['-i', '/private/fixture/key'], ['-i/private/fixture/key'], ['-o', 'ProxyCommand=synthetic'], ['-oProxyCommand=synthetic'],
+    ['-J', 'jump.invalid'], ['-Jjump.invalid'], ['-L8080:target.invalid:80'], ['-R8080:target.invalid:80'], ['-D8080'],
+    ['-A'], ['-X'], ['-Y'], ['-W', 'target.invalid:22'], ['-N'], ['-S', '/private/control'], ['-G'],
+    ['-oHostKeyAlgorithms=ssh-rsa'], ['-o', 'StrictHostKeyChecking=accept-new'], ['-b', '192.0.2.10'],
+    ['-c', 'aes256-gcm@openssh.com'], ['-m', 'hmac-sha2-256'], ['-w', '0'], ['-B', '192.0.2.10'],
+  ];
+  for (const option of options) {
+    for (const argv of [[...option, 'fixture@new.invalid'], ['fixture@new.invalid', ...option]]) {
+      const parsed = parseSshInvocation(argv, { allowAdHoc: true });
+      assert.deepEqual(parsed.flags, option, JSON.stringify(argv));
+      assert.equal(parsed.destination, 'fixture@new.invalid');
     }
+  }
+  for (const argv of [
+    ['-F', '/private/fixture-config', 'fixture@new.invalid'], ['-F/private/fixture-config', 'fixture@new.invalid'],
+    ['fixture@new.invalid', '-F', '/private/fixture-config'], ['fixture@new.invalid', '-F/private/fixture-config'],
+    ['-vF/private/fixture-config', 'fixture@new.invalid'], ['-v', '-F/private/fixture-config', 'fixture@new.invalid'],
+  ]) {
+    assert.throws(() => parseSshInvocation(argv, { allowAdHoc: true }),
+      error => error.code === 'SSH_OPTIONS_UNSUPPORTED' && error.rejectedOption === '-F', JSON.stringify(argv));
   }
   for (const argv of [[null], ['bad\0value'], Array(513).fill('-v'), ['x'.repeat(64 * 1024 + 1)]]) {
     assert.throws(() => parse(argv), fail('SSH_ARGUMENT_INVALID'));
   }
 });
 
-test('unsupported-option message names only an eligible option and excludes its value', async () => {
-  for (const [args, suffix] of [
-    [['-i', '/private/fixture-key'], ' Rejected option -i.'],
-    [['-o', 'ProxyCommand=synthetic@fixture.invalid'], ' Rejected option -o ProxyCommand.'],
-    [['-oHostKeyAlgorithms ssh-rsa'], ' Rejected option -o HostKeyAlgorithms.'],
-    [['-o', 'fixture.invalid=value'], ' Rejected option -o.'],
-    [['-oKey123=synthetic-secret'], ''],
-    [['-i/private/fixture-key'], ''],
-    [['--custom=fixture.invalid'], ''],
-  ]) {
+test('rejection messages explain -F and password-broker limits without exposing option values', async () => {
+  for (const args of [['-F', '/private/fixture-config'], ['-vF/private/fixture-config']]) {
     const result = await invoke({ argv: [connection.alias, ...args] });
-    assert.equal(result.code, 2);
-    assert.equal(result.calls.length, 0);
-    assert.equal(result.stderr, 'Envara SSH [SSH_OPTIONS_UNSUPPORTED]: Custom connection options are not allowed. Use only -p PORT, -l USER, -T, -t, -v, -vv or -vvv. Run envara-ssh help for examples.' + suffix + '\n');
+    assert.equal(result.code, 2); assert.equal(result.calls.length, 0);
+    assert.match(result.stderr, /^Envara SSH \[SSH_OPTIONS_UNSUPPORTED\]: The -F option is not supported/);
+    assert.match(result.stderr, /~\/\.ssh\/config/);
+    assert.match(result.stderr, /Rejected option -F\.\n$/);
+    assert.doesNotMatch(result.stderr, /private\/fixture-config/);
   }
+  for (const args of [['-i', '/private/fixture-key'], ['-o', 'ProxyCommand=synthetic@fixture.invalid'],
+    ['-oHostKeyAlgorithms=ssh-rsa'], ['-A'], ['-L8080:fixture.invalid:80']]) {
+    let requests = 0;
+    const result = await invoke({ argv: [passwordConnection.alias, ...args], selected: manifest([passwordConnection]),
+      passwordBroker: { socket: '/private/tmp/fixture-command.sock', aliases: [passwordConnection.alias] },
+      passwordClient: async () => { requests++; return 0; } });
+    assert.equal(result.code, 2); assert.equal(result.calls.length, 0); assert.equal(requests, 0);
+    assert.match(result.stderr, /^Envara SSH \[SSH_PASSWORD_OPTIONS_UNSUPPORTED\]: Saved password connections accept only -p, -l, -T, -t and -v\./);
+    assert.match(result.stderr, /one-use askpass credential/);
+    assert.match(result.stderr, new RegExp(`Rejected option -${args[0][1]}\\.\\n$`));
+    assert.doesNotMatch(result.stderr, /fixture-key|ProxyCommand=|ssh-rsa/);
+  }
+});
+
+test('saved password broker arguments keep only the restricted option set and OpenSSH TTY precedence is native', () => {
+  const invocation = parse(['-vT', '-p', '2222', '-l', 'fixture', connection.alias, 'id']);
+  assert.deepEqual(passwordBrokerArguments(invocation), ['-vT', '-p', '2222', '-l', 'fixture']);
+  for (const argv of [['-A', connection.alias], ['-i/private/key', connection.alias],
+    ['-oPermitLocalCommand=yes', connection.alias], ['-L8080:host:80', connection.alias]]) {
+    assert.throws(() => passwordBrokerArguments(parse(argv)),
+      error => error.code === 'SSH_PASSWORD_OPTIONS_UNSUPPORTED' && /^-[A-Za-z]$/.test(error.rejectedOption));
+  }
+  assert.equal(sshInvocationTty({ flags: ['-T'], command: [] }, true), false);
+  assert.equal(sshInvocationTty({ flags: ['-t'], command: ['id'] }, false), true);
+  assert.equal(sshInvocationTty({ flags: ['-T', '-t'], command: ['id'] }, false), true);
+  assert.equal(sshInvocationTty({ flags: ['-t', '-T'], command: [] }, true), false);
+  assert.equal(sshInvocationTty({ flags: ['-vT'], command: [] }, true), false);
+  assert.equal(sshInvocationTty({ flags: ['-o', 'RequestTTY=yes'], command: ['id'] }, false), false);
+  assert.equal(sshInvocationTty({ flags: [], command: [] }, true), true);
+  assert.equal(sshInvocationTty({ flags: [], command: ['id'] }, true), false);
 });
 test('IPv6 destinations use validated host identity and a separately matched port', () => {
   const ipv6 = { ...connection, host: '2001:db8::12' };
@@ -388,12 +499,17 @@ test('IPv6 destinations use validated host identity and a separately matched por
   }
 });
 
-test('empty sessions expose read-only discovery and a precise refusal without starting native SSH', async () => {
+test('empty sessions allow local queries and discovery but refuse connection attempts without starting native SSH', async () => {
   for (const argv of [[], ['fixture@ssh-fixture.invalid'], ['-i', '/private-fixture/key', 'fixture@ssh-fixture.invalid']]) {
     const result = await invoke({ argv, selected: manifest([]) });
     assert.equal(result.code, 2); assert.equal(result.stdout, ''); assert.equal(result.calls.length, 0);
     assert.match(result.stderr, /SSH_CONNECTIONS_EMPTY.*Terminal > SSH connections.*new terminal session/);
     assert.doesNotMatch(result.stderr, /private-fixture/);
+  }
+  for (const flags of [['-V'], ['-Q', 'cipher']]) {
+    const result = await invoke({ argv: flags, selected: manifest([]) });
+    assert.equal(result.code, 0); assert.equal(result.stderr, ''); assert.equal(result.calls.length, 1);
+    assert.deepEqual(result.calls[0][1], ['-F', path.resolve('owned-fixture-config'), ...flags]);
   }
   for (const argv of [['list'], ['list', '--json'], ['help'], ['--help']]) {
     const result = await invoke({ argv, entry: 'envara-ssh', selected: manifest([]) });
@@ -401,6 +517,65 @@ test('empty sessions expose read-only discovery and a precise refusal without st
     if (argv.includes('--json')) assert.equal(JSON.parse(result.stdout).status, 'empty');
     else assert.match(result.stdout, /No saved SSH connections are loaded/);
   }
+});
+
+test('local -V, -Q and -G queries run natively with the protected config and caller environment', async () => {
+  for (const flags of [['-V'], ['-Q', 'cipher']]) {
+    const result = await invoke({ argv: flags, selected: manifest([]),
+      environment: { TERM: 'xterm-ghostty', PATH: '/custom/bin:/usr/bin', ENVARA_SSH_TARGETS: '/tmp/ignored' } });
+    assert.equal(result.code, 0); assert.equal(result.calls.length, 1);
+    assert.deepEqual(result.calls[0][1], ['-F', path.resolve('owned-fixture-config'), ...flags]);
+    assert.equal(result.calls[0][2].env.TERM, 'xterm-ghostty');
+    assert.equal(result.calls[0][2].env.PATH, '/custom/bin:/usr/bin');
+    assert.equal(result.calls[0][2].env.ENVARA_SSH_TARGETS, undefined);
+  }
+  const savedConfig = await invoke({ argv: ['-G', connection.alias] });
+  assert.equal(savedConfig.code, 0);
+  assert.deepEqual(savedConfig.calls[0][1], ['-F', path.resolve('owned-fixture-config'), '-G', '--', connection.alias]);
+  const adHocConfig = await invoke({ argv: ['-G', '-p2200', 'fixture@new.invalid'], selected: manifest([]), adHocConfigPath,
+    childEnvironment: childContext });
+  assert.equal(adHocConfig.code, 0);
+  assert.deepEqual(adHocConfig.calls[0][1], ['-F', adHocConfigPath, '-G', '-p2200', '--', 'fixture@new.invalid']);
+});
+
+test('scp and sftp -S argv parse and pass through to native SSH unchanged', async () => {
+  const cases = [
+    {
+      argv: ['-x', '-oForwardAgent=no', '-oPermitLocalCommand=no', '-oClearAllForwardings=yes', '-oRemoteCommand=none',
+        '-oRequestTTY=no', '-l', 'user', '-p', '22', '-s', '--', 'host', 'sftp'],
+      flags: ['-x', '-oForwardAgent=no', '-oPermitLocalCommand=no', '-oClearAllForwardings=yes', '-oRemoteCommand=none',
+        '-oRequestTTY=no', '-l', 'user', '-p', '22', '-s'],
+      command: ['sftp'],
+    },
+    {
+      argv: ['-x', '-oPermitLocalCommand=no', '-oClearAllForwardings=yes', '-oRemoteCommand=none', '-oRequestTTY=no',
+        '-oForwardAgent=no', '-l', 'user', '--', 'host', 'scp', '-t', '/path'],
+      flags: ['-x', '-oPermitLocalCommand=no', '-oClearAllForwardings=yes', '-oRemoteCommand=none', '-oRequestTTY=no',
+        '-oForwardAgent=no', '-l', 'user'],
+      command: ['scp', '-t', '/path'],
+    },
+  ];
+  for (const entry of cases) {
+    assert.deepEqual(parseSshInvocation(entry.argv, { connections: [], allowAdHoc: true }), {
+      kind: 'connect', alias: null, target: { host: 'host', port: 22, user: 'user' }, destination: 'host',
+      flags: entry.flags, command: entry.command,
+    });
+    const result = await invoke({ argv: entry.argv, selected: manifest([]), adHocConfigPath, childEnvironment: childContext });
+    assert.equal(result.code, 0); assert.equal(result.calls.length, 1);
+    assert.deepEqual(result.calls[0][1], ['-F', adHocConfigPath, ...entry.flags, '--', 'host', ...entry.command]);
+  }
+});
+
+test('help describes native options, -F exclusion, scp/sftp and the network fence', async () => {
+  const result = await invoke({ argv: ['help'], entry: 'envara-ssh', selected: manifest([]) });
+  assert.equal(result.code, 0); assert.equal(result.calls.length, 0);
+  assert.match(result.stdout, /Native OpenSSH options are passed through/);
+  assert.match(result.stdout, /-V, -Q and -G local queries also work/);
+  assert.match(result.stdout, /-F is not accepted/);
+  assert.match(result.stdout, /scp and sftp are available from the session PATH/);
+  assert.match(result.stdout, /ssh:\/\/\[user@\]host\[:port\]/);
+  assert.match(result.stdout, /ping and nc remains blocked by the network fence/);
+  assert.match(result.stdout, /Saved password connections accept only -p, -l, -T, -t and -v/);
 });
 
 test('expiration blocks execution but keeps the fixed session discovery readable', async () => {
@@ -473,15 +648,27 @@ test('text discovery handles every positive safe integer deadline without a Date
   }
 });
 
-test('native invocation receives only the fixed config, allowed flags, matched alias and opaque command', async () => {
+test('native invocation passes every option through after -F and keeps the saved alias routing unchanged', async () => {
   const command = ['printf', '%s', '-oProxyCommand=remote-data'];
-  const result = await invoke({ argv: ['-v', 'fixture@ssh-fixture.invalid', '-p2222', '-T', ...command] });
+  const result = await invoke({ argv: ['-v', 'fixture@ssh-fixture.invalid', '-p2222', '-T', ...command],
+    environment: { TERM: 'xterm-ghostty', PATH: '/custom/bin:/usr/bin', ENVARA_SSH_PROXY_URL: 'http://caller.invalid' } });
   assert.equal(result.code, 0); assert.equal(result.calls.length, 1); assert.equal(result.stderr, '');
   const [executable, argv, options] = result.calls[0];
   assert.equal(executable, '/usr/bin/ssh');
-  assert.deepEqual(argv, ['-F', path.resolve('owned-fixture-config'), '-v', '-T', '--', connection.alias, ...command]);
+  assert.deepEqual(argv, ['-F', path.resolve('owned-fixture-config'), '-v', '-p2222', '-T', '--', connection.alias, ...command]);
   assert.equal(options.stdio, 'inherit'); assert.equal(options.env.SSH_ASKPASS_REQUIRE, 'never');
+  assert.equal(options.env.TERM, 'xterm-ghostty'); assert.equal(options.env.PATH, '/custom/bin:/usr/bin');
+  assert.equal(options.env.ENVARA_SSH_PROXY_URL, undefined);
   for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) assert.equal(result.signals.listenerCount(signal), 0);
+
+  const adHoc = await invoke({ argv: ['-o', 'StrictHostKeyChecking=accept-new', '-v', 'fixture@new.invalid',
+    '-L', '8080:example.com:80', 'id'], selected: manifest([]), adHocConfigPath, childEnvironment: childContext });
+  assert.deepEqual(adHoc.calls[0][1], ['-F', adHocConfigPath, '-o', 'StrictHostKeyChecking=accept-new', '-v',
+    '-L', '8080:example.com:80', '--', 'fixture@new.invalid', 'id']);
+  assert.equal(adHoc.calls[0][2].env.ENVARA_SSH_PROXY_URL, childContext.proxyUrl);
+  const uri = await invoke({ argv: ['ssh://alice@new.invalid:2200'], selected: manifest([]), adHocConfigPath,
+    childEnvironment: childContext });
+  assert.deepEqual(uri.calls[0][1], ['-F', adHocConfigPath, '--', 'ssh://alice@new.invalid:2200']);
 });
 
 test('native signals and failures are cleaned up without exposing underlying exception text', async () => {
@@ -502,6 +689,8 @@ test('password dispatch keeps its fixed broker capability and chooses raw mode o
   for (const [argv, localTty, expectedTty] of [
     [[connection.alias], true, true], [[connection.alias, 'sleep', '10'], true, false],
     [['-T', connection.alias], true, false], [['-t', connection.alias, 'id'], false, true],
+    [['-T', '-t', connection.alias, 'id'], false, true], [['-t', '-T', connection.alias], true, false],
+    [['-vT', connection.alias], true, false], [['-p', '2222', '-l', 'fixture', connection.alias], true, true],
     [[connection.alias], false, false],
   ]) {
     const calls = [], output = { ...recorder(), isTTY: localTty, columns: 100, rows: 40 }, errorOutput = recorder();

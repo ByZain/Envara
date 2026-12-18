@@ -17,6 +17,9 @@ const MAX_CONNECTION_BYTES = 1024 * 1024;
 const MAX_LAUNCH_STATE_BYTES = 4 * MAX_CONNECTION_BYTES;
 const USER = /^[A-Za-z_][A-Za-z0-9_.-]{0,63}$/;
 const ALIAS = /^envara-[a-f0-9]{12}$/;
+const NO_ARGUMENT_OPTIONS = new Set('46AaCfGgKkMNnqsTtVvXxYy');
+const VALUE_OPTIONS = new Set('BbcDEeFIiJLlmOoPpQRSWw');
+const PASSWORD_BROKER_OPTIONS = new Set(['p', 'l', 'T', 't', 'v']);
 const MESSAGES = Object.freeze({
   ...sshCommandMessages,
   SSH_SESSION_INVALID: 'The protected SSH session is unavailable. Start a new terminal session.',
@@ -28,20 +31,17 @@ const failure = code => Object.assign(new Error(MESSAGES[code] ?? MESSAGES.SSH_S
 const rejectedOptionSuffix = option => typeof option === 'string' && /^-(?:[A-Za-z]|o [A-Za-z]{1,40})$/.test(option)
   ? ` Rejected option ${option}.` : '';
 
-function unsupportedOption(argument, next) {
+function configOptionError() {
   const error = failure('SSH_OPTIONS_UNSUPPORTED');
-  const option = argument === '-o' ? next : argument.startsWith('-o') ? argument.slice(2) : undefined;
-  const key = /^([A-Za-z]{1,40})(?=[= \t]|$)/.exec(option ?? '')?.[1];
-  error.rejectedOption = key ? `-o ${key}` : argument.length === 2 ? argument : undefined;
-  error.message += rejectedOptionSuffix(error.rejectedOption);
+  error.rejectedOption = '-F';
   return error;
 }
 
 const usage = () => ({
   list: 'envara-ssh list [--json]',
-  alias: 'ssh [-T|-t] [-v|-vv|-vvv] SAVED_ALIAS [COMMAND ...]',
-  target: 'ssh [-p PORT] [-l USER] USER@HOST [COMMAND ...]',
-  options: 'Connection options may also follow the destination until the first command argument. Use -- to end connection options explicitly. Later command arguments are preserved unchanged.',
+  alias: 'ssh [OPENSSH_OPTIONS] SAVED_ALIAS [COMMAND ...]',
+  target: 'ssh [OPENSSH_OPTIONS] [USER@]HOST [COMMAND ...]',
+  options: 'Native OpenSSH options are passed through in order, including combined flags, -o, forwarding, jump hosts, identity files and ssh://[user@]host[:port] destinations; -V, -Q and -G local queries also work. Options may follow the destination until the command, and -- ends options. -F is not accepted because Envara\'s config supplies the network route; put settings in -o or the environment\'s ~/.ssh/config. scp and sftp are available from the session PATH.',
   setup: 'Open Terminal > SSH connections to save or unlock a connection. A connection that cannot be loaded live requires a new terminal session. Saved connections use their selected network route. Other explicit USER@HOST destinations use the current terminal environment proxy. A failed saved route never switches to another network.',
   hostNetwork: 'A connection with hostNetworkAccess set to all-ports-via-proxy allows proxy-aware TCP traffic to its saved host over the host network on any port. Raw off-loopback traffic from tools such as ping and nc remains blocked by the network fence.',
 });
@@ -49,13 +49,29 @@ const usage = () => ({
 const absolutePath = value => typeof value === 'string' && path.isAbsolute(value) && path.normalize(value) === value
   && value.length <= 4096 && !/[\x00-\x1f\x7f]/.test(value);
 
-/** Native SSH receives only the owned runtime and explicitly issued session
- * capabilities. Never forward a caller's account, host identity or locale. */
+/** Native SSH receives the owned runtime, explicitly issued session capabilities
+ * and the caller's terminal-facing locale, display, agent and PATH choices.
+ * Never forward a caller's account, host identity or arbitrary Envara overrides. */
 export function createSshChildEnvironment({ home, proxyUrl, targetsPath, directSocket, directToken,
-  askpassPath, askpassSocket, askpassToken } = {}) {
+  askpassPath, askpassSocket, askpassToken, environment: callerEnvironment = {} } = {}) {
   if (!absolutePath(home)) throw failure('SSH_SESSION_INVALID');
+  if (!callerEnvironment || typeof callerEnvironment !== 'object' || Array.isArray(callerEnvironment)) {
+    throw failure('SSH_SESSION_INVALID');
+  }
   const environment = { PATH: '/usr/bin:/bin:/usr/sbin:/sbin', HOME: home, LANG: 'C', LC_ALL: 'C', TERM: 'xterm-256color',
     SSH_ASKPASS_REQUIRE: 'never', SSH_ASKPASS: '/usr/bin/false' };
+  const callerValue = key => Object.hasOwn(callerEnvironment, key) && typeof callerEnvironment[key] === 'string'
+    ? callerEnvironment[key] : undefined;
+  const hasCallerLocale = callerValue('LANG') !== undefined
+    || Object.entries(callerEnvironment).some(([key, value]) => key.startsWith('LC_') && typeof value === 'string');
+  if (hasCallerLocale) delete environment.LC_ALL;
+  for (const key of ['PATH', 'TERM', 'LANG', 'SSH_ASKPASS', 'SSH_ASKPASS_REQUIRE', 'DISPLAY', 'SSH_AUTH_SOCK']) {
+    const value = callerValue(key);
+    if (value !== undefined) environment[key] = value;
+  }
+  for (const [key, value] of Object.entries(callerEnvironment)) {
+    if (key.startsWith('LC_') && typeof value === 'string') environment[key] = value;
+  }
   if (proxyUrl !== undefined) {
     try { validateSshProxyUrl(proxyUrl); } catch { throw failure('SSH_SESSION_INVALID'); }
     environment.ENVARA_SSH_PROXY_URL = proxyUrl;
@@ -173,71 +189,189 @@ function discoveryInvocation(argv, entry) {
   return null;
 }
 
-/** No caller-supplied option reaches native SSH except the small flags below.
+function parseSshUri(token) {
+  const rest = token.slice('ssh://'.length);
+  if (!rest || /[/?#\\]/.test(rest)) throw failure('SSH_ARGUMENT_INVALID');
+  let authority = rest, user = null;
+  const at = rest.indexOf('@');
+  if (at !== -1) {
+    if (at === 0 || rest.indexOf('@', at + 1) !== -1) throw failure('SSH_ARGUMENT_INVALID');
+    user = rest.slice(0, at);
+    if (!USER.test(user)) throw failure('SSH_ARGUMENT_INVALID');
+    authority = rest.slice(at + 1);
+  }
+  if (!authority) throw failure('SSH_ARGUMENT_INVALID');
+  let host = authority, port = null;
+  if (authority.startsWith('[')) {
+    const close = authority.indexOf(']');
+    if (close === -1) throw failure('SSH_ARGUMENT_INVALID');
+    host = authority.slice(0, close + 1);
+    const suffix = authority.slice(close + 1);
+    if (suffix) {
+      if (!/^:\d{1,5}$/.test(suffix)) throw failure('SSH_ARGUMENT_INVALID');
+      port = Number(suffix.slice(1));
+    }
+  } else {
+    const colon = authority.indexOf(':');
+    if (colon !== -1) {
+      if (authority.indexOf(':', colon + 1) !== -1) throw failure('SSH_ARGUMENT_INVALID');
+      host = authority.slice(0, colon);
+      const portText = authority.slice(colon + 1);
+      if (!/^\d{1,5}$/.test(portText)) throw failure('SSH_ARGUMENT_INVALID');
+      port = Number(portText);
+    }
+  }
+  if (!host || port !== null && (port < 1 || port > 65535)) throw failure('SSH_ARGUMENT_INVALID');
+  return { host, port, user };
+}
+
+/** Parse OpenSSH's option grammar while preserving every option token verbatim.
  * Once a remote command begins, its remaining arguments are opaque data. */
 export function parseSshInvocation(argv, { connections = [], entry = 'ssh', allowAdHoc = false } = {}) {
   if (typeof allowAdHoc !== 'boolean') throw failure('SSH_SESSION_INVALID');
   const discovery = discoveryInvocation(argv, entry);
   if (discovery) return discovery;
   const records = publicConnections(connections);
-  if (!records.length && !allowAdHoc) throw failure('SSH_CONNECTIONS_EMPTY');
-  let targetToken = null, selectedPort = null, selectedUser = null, terminalFlag = null;
+  let destination = null, explicitPort = null, explicitUser = null, localQuery = false;
   let index = 0, command = [];
   const flags = [];
   while (index < argv.length) {
-    const argument = argv[index++];
-    if (argument === '--') {
-      if (targetToken === null) targetToken = argv[index++] ?? null;
+    const token = argv[index++];
+    if (token === '--') {
+      if (destination === null && index < argv.length) destination = argv[index++];
       command = argv.slice(index);
       break;
     }
-    if (argument.startsWith('-')) {
-      if (argument === '-T' || argument === '-t') {
-        if (terminalFlag && terminalFlag !== argument) throw failure('SSH_ARGUMENT_INVALID');
-        terminalFlag = argument; flags.push(argument); continue;
+    if (token.startsWith('-') && token.length > 1) {
+      flags.push(token);
+      let offset = 1;
+      while (offset < token.length) {
+        const letter = token[offset];
+        if (NO_ARGUMENT_OPTIONS.has(letter)) {
+          if (letter === 'V') localQuery = true;
+          offset++;
+          continue;
+        }
+        if (!VALUE_OPTIONS.has(letter)) throw failure('SSH_ARGUMENT_INVALID');
+        if (letter === 'F') throw configOptionError();
+        let value;
+        if (offset + 1 < token.length) value = token.slice(offset + 1);
+        else {
+          if (index >= argv.length) throw failure('SSH_ARGUMENT_INVALID');
+          value = argv[index++];
+          flags.push(value);
+        }
+        if (letter === 'p') {
+          if (!/^\d{1,5}$/.test(value) || Number(value) < 1 || Number(value) > 65535) throw failure('SSH_ARGUMENT_INVALID');
+          if (explicitPort === null) explicitPort = Number(value);
+        } else if (letter === 'l') {
+          if (!USER.test(value)) throw failure('SSH_ARGUMENT_INVALID');
+          if (explicitUser === null) explicitUser = value;
+        } else if (letter === 'Q') {
+          localQuery = true;
+        }
+        break;
       }
-      if (['-v', '-vv', '-vvv'].includes(argument)) { flags.push(argument); continue; }
-      if (argument === '-p' || argument.startsWith('-p')) {
-        if (selectedPort !== null) throw failure('SSH_ARGUMENT_INVALID');
-        const value = argument === '-p' ? argv[index++] : argument.slice(2);
-        if (typeof value !== 'string' || !/^\d{1,5}$/.test(value) || Number(value) < 1 || Number(value) > 65535) throw failure('SSH_ARGUMENT_INVALID');
-        selectedPort = Number(value); continue;
-      }
-      if (argument === '-l' || argument.startsWith('-l')) {
-        if (selectedUser !== null) throw failure('SSH_ARGUMENT_INVALID');
-        const value = argument === '-l' ? argv[index++] : argument.slice(2);
-        if (typeof value !== 'string' || !USER.test(value)) throw failure('SSH_ARGUMENT_INVALID');
-        selectedUser = value; continue;
-      }
-      throw unsupportedOption(argument, argv[index]);
+      continue;
     }
-    if (targetToken === null) { targetToken = argument; continue; }
+    if (destination === null) { destination = token; continue; }
     command = argv.slice(index - 1);
     break;
   }
-  if (!targetToken || targetToken.startsWith('-')) throw failure('SSH_ARGUMENT_INVALID');
-  let selected = records.find(record => record.alias === targetToken);
+  if (localQuery) return { kind: 'local', alias: null, flags, command: [] };
+  if (!records.length && !allowAdHoc) throw failure('SSH_CONNECTIONS_EMPTY');
+  if (!destination || destination.startsWith('-')) throw failure('SSH_ARGUMENT_INVALID');
+  const selected = records.find(record => record.alias === destination);
   if (selected) {
-    if (selectedPort !== null && selectedPort !== selected.port || selectedUser !== null && selectedUser !== selected.user) throw failure('SSH_TARGET_NOT_AUTHORIZED');
-  } else {
-    if (ALIAS.test(targetToken)) throw failure('SSH_TARGET_NOT_AUTHORIZED');
-    const parts = targetToken.split('@');
-    if (parts.length > 2) throw failure('SSH_ARGUMENT_INVALID');
-    const user = parts.length === 2 ? parts[0] : selectedUser;
-    const host = parts.at(-1);
-    if (typeof user !== 'string' || !USER.test(user) || selectedUser !== null && selectedUser !== user) throw failure('SSH_ARGUMENT_INVALID');
-    let target;
-    try { target = validateSshTarget(host, selectedPort ?? 22); } catch { throw failure('SSH_ARGUMENT_INVALID'); }
-    if (ALIAS.test(target.host)) throw failure('SSH_TARGET_NOT_AUTHORIZED');
-    const matches = records.filter(record => sameSshTarget(record, target) && record.user === user);
-    if (!matches.length) {
-      if (!allowAdHoc || records.some(record => sameSshTarget(record, target))) throw failure('SSH_TARGET_NOT_AUTHORIZED');
-      return { kind: 'connect', alias: null, target: { ...target, user }, flags, command };
-    }
-    if (matches.length > 1) throw failure('SSH_TARGET_AMBIGUOUS');
-    [selected] = matches;
+    if (explicitPort !== null && explicitPort !== selected.port || explicitUser !== null && explicitUser !== selected.user) throw failure('SSH_TARGET_NOT_AUTHORIZED');
+    return { kind: 'connect', alias: selected.alias, flags, command };
   }
-  return { kind: 'connect', alias: selected.alias, flags, command };
+  if (ALIAS.test(destination)) throw failure('SSH_TARGET_NOT_AUTHORIZED');
+  let hostToken = destination, embeddedUser = null, uriPort = null;
+  if (destination.startsWith('ssh://')) ({ host: hostToken, user: embeddedUser, port: uriPort } = parseSshUri(destination));
+  else {
+    const parts = destination.split('@');
+    if (parts.length > 2) throw failure('SSH_ARGUMENT_INVALID');
+    if (parts.length === 2) {
+      embeddedUser = parts[0];
+      if (!USER.test(embeddedUser)) throw failure('SSH_ARGUMENT_INVALID');
+      hostToken = parts[1];
+    }
+  }
+  const targetUser = explicitUser ?? embeddedUser;
+  const targetPort = explicitPort ?? uriPort ?? 22;
+  let target;
+  try { target = validateSshTarget(hostToken, targetPort); } catch { throw failure('SSH_ARGUMENT_INVALID'); }
+  if (ALIAS.test(target.host)) throw failure('SSH_TARGET_NOT_AUTHORIZED');
+  const matches = targetUser === null ? [] : records.filter(record => sameSshTarget(record, target) && record.user === targetUser);
+  if (matches.length > 1) throw failure('SSH_TARGET_AMBIGUOUS');
+  if (matches.length === 1) return { kind: 'connect', alias: matches[0].alias, flags, command };
+  if (!allowAdHoc || records.some(record => sameSshTarget(record, target))) throw failure('SSH_TARGET_NOT_AUTHORIZED');
+  return { kind: 'connect', alias: null, target: { ...target, ...(targetUser === null ? {} : { user: targetUser }) }, destination, flags, command };
+}
+
+/** Saved password connections keep the current restricted option set because
+ * arbitrary helpers must not inherit the broker's one-use askpass capability. */
+export function passwordBrokerArguments(invocation) {
+  if (!invocation || invocation.kind !== 'connect' || typeof invocation.alias !== 'string') throw failure('SSH_TARGET_NOT_AUTHORIZED');
+  const input = Array.isArray(invocation.flags) ? invocation.flags : [];
+  const flags = [];
+  for (let index = 0; index < input.length;) {
+    const token = input[index++];
+    if (typeof token !== 'string' || !token.startsWith('-') || token.length < 2) throw failure('SSH_ARGUMENT_INVALID');
+    let kept = '', offset = 1;
+    while (offset < token.length) {
+      const letter = token[offset];
+      if (!NO_ARGUMENT_OPTIONS.has(letter) && !VALUE_OPTIONS.has(letter)) throw failure('SSH_ARGUMENT_INVALID');
+      if (!PASSWORD_BROKER_OPTIONS.has(letter)) {
+        const error = failure('SSH_PASSWORD_OPTIONS_UNSUPPORTED');
+        error.rejectedOption = `-${letter}`;
+        throw error;
+      }
+      if (NO_ARGUMENT_OPTIONS.has(letter)) {
+        kept += letter;
+        offset++;
+        continue;
+      }
+      let value;
+      if (offset + 1 < token.length) value = token.slice(offset + 1);
+      else {
+        if (index >= input.length || typeof input[index] !== 'string') throw failure('SSH_ARGUMENT_INVALID');
+        value = input[index++];
+      }
+      if (letter === 'p' && (!/^\d{1,5}$/.test(value) || Number(value) < 1 || Number(value) > 65535)) throw failure('SSH_ARGUMENT_INVALID');
+      if (letter === 'l' && !USER.test(value)) throw failure('SSH_ARGUMENT_INVALID');
+      if (offset + 1 < token.length) flags.push(`-${kept}${letter}${value}`);
+      else { flags.push(`-${kept}${letter}`); flags.push(value); }
+      kept = ''; offset = token.length;
+      break;
+    }
+    if (kept) flags.push(`-${kept}`);
+  }
+  return flags;
+}
+
+export function sshInvocationTty(invocation, localTty = false) {
+  let mode = -1;
+  const input = Array.isArray(invocation?.flags) ? invocation.flags : [];
+  for (let index = 0; index < input.length;) {
+    const token = input[index++];
+    if (typeof token !== 'string' || !token.startsWith('-') || token.length < 2) continue;
+    for (let offset = 1; offset < token.length;) {
+      const letter = token[offset];
+      if (letter === 'T') { mode = 0; offset++; continue; }
+      if (letter === 't') { mode = mode < 0 ? 1 : mode + 1; offset++; continue; }
+      if (NO_ARGUMENT_OPTIONS.has(letter)) { offset++; continue; }
+      if (VALUE_OPTIONS.has(letter)) {
+        if (offset + 1 >= token.length) index++;
+        break;
+      }
+      break;
+    }
+  }
+  if (mode > 0) return true;
+  if (mode === 0) return false;
+  return localTty === true && !(Array.isArray(invocation?.command) && invocation.command.length);
 }
 
 function describeText(description) {
@@ -260,9 +394,9 @@ function describeText(description) {
 }
 
 function helpText(description) {
-  return `${describeText(description)}\nUsage:\n  ${description.usage.list}\n  ${description.usage.alias}\n  ${description.usage.target}\n${description.usage.options}\n${description.usage.hostNetwork}\n` +
-    'Saved hosts, ports and users select their fixed connection. Other USER@HOST destinations use the environment proxy when this terminal supports it. An unavailable saved connection never changes routes. Without -p, a host target uses port 22; aliases keep their saved port and user. IPv6 hosts may use brackets; inline host:port is not supported.\n' +
-    'Custom key/configuration/proxy options, jump hosts, forwarding, scp and sftp are not supported. No direct-network fallback is used.\n';
+  return `${describeText(description)}\nUsage:\n  ${description.usage.list}\n  ${description.usage.alias}\n  ${description.usage.target}\n${description.usage.options}\n${description.usage.setup}\n${description.usage.hostNetwork}\n` +
+    'Saved hosts, ports and users select their fixed connection. Other destinations use the environment proxy when this terminal supports it. An unavailable saved connection never changes routes. Without -p, a host target uses port 22; aliases keep their saved port and user. IPv6 hosts may use brackets; plain inline host:port is not supported.\n' +
+    'Saved password connections accept only -p, -l, -T, -t and -v because the protected password broker cannot expose its one-use askpass capability to arbitrary helpers. No direct-network fallback is used.\n';
 }
 
 const isObject = value => !!value && typeof value === 'object' && !Array.isArray(value);
@@ -319,7 +453,8 @@ function checkPasswordBroker(passwordBroker, manifest) {
 }
 
 /** Only the protected launch script supplies statePath. The shell environment
- * supplies the ad-hoc proxy transport. Launch authority comes from state. */
+ * supplies terminal-facing settings and the ad-hoc proxy transport. Launch
+ * authority comes from state. */
 export async function runSshLauncher({ statePath, argv = process.argv.slice(3), entry = process.argv[2],
   env = process.env, errorOutput = process.stderr, ...options } = {}) {
   try {
@@ -334,7 +469,7 @@ export async function runSshLauncher({ statePath, argv = process.argv.slice(3), 
     if (childEnvironment.home !== directory || childEnvironment.targetsPath !== path.join(directory, 'targets.json')
         || childEnvironment.directSocket !== undefined && childEnvironment.directSocket !== path.join(leaseDirectory, 'transport.sock')
         || manifest.connections.length && childEnvironment.directSocket === undefined
-        || ['askpassPath', 'askpassSocket', 'askpassToken', 'proxyUrl'].some(key => Object.hasOwn(childEnvironment, key))
+        || ['askpassPath', 'askpassSocket', 'askpassToken', 'proxyUrl', 'environment'].some(key => Object.hasOwn(childEnvironment, key))
         || adHocConfigPath !== undefined && adHocConfigPath !== path.join(directory, 'environment-ssh-config')
         || (passwordBroker === null ? passwordCount !== 0
           : passwordBroker?.socket !== path.join(leaseDirectory, 'command.sock') || passwordBroker.aliases?.length !== passwordCount)) {
@@ -342,7 +477,8 @@ export async function runSshLauncher({ statePath, argv = process.argv.slice(3), 
     }
     createSshChildEnvironment(childEnvironment);
     return await runSshCommand({ ...options, argv, entry, errorOutput, manifest, configuredConnections, passwordBroker,
-      childEnvironment, configPath: path.join(directory, 'config'), adHocConfigPath, adHocProxyUrl: env.ENVARA_SSH_PROXY_URL ?? null });
+      childEnvironment, environment: env, configPath: path.join(directory, 'config'), adHocConfigPath,
+      adHocProxyUrl: env.ENVARA_SSH_PROXY_URL ?? null });
   } catch {
     errorOutput.write(`Envara SSH [SSH_SESSION_INVALID]: ${MESSAGES.SSH_SESSION_INVALID}\n`);
     return 2;
@@ -351,9 +487,30 @@ export async function runSshLauncher({ statePath, argv = process.argv.slice(3), 
 
 export async function runSshCommand({ argv = [], entry = 'ssh', manifest, configPath,
   adHocConfigPath, configuredConnections, childEnvironment, adHocProxyUrl = childEnvironment?.proxyUrl,
-  passwordBroker = null, passwordClient = runPasswordSshClient, input = process.stdin,
+  environment = {}, passwordBroker = null, passwordClient = runPasswordSshClient, input = process.stdin,
   unavailableAliases = [], now = Date.now, spawn = spawnChild, output = process.stdout, errorOutput = process.stderr, signals = process } = {}) {
   const writeError = (code, message = MESSAGES[code] ?? MESSAGES.SSH_SESSION_INVALID) => errorOutput.write(`Envara SSH [${code}]: ${message}\n`);
+  const runNative = (nativeArguments, nativeEnvironment) => new Promise(resolve => {
+    let child, settled = false;
+    const listeners = new Map();
+    const finish = code => {
+      if (settled) return;
+      settled = true;
+      for (const [signal, handler] of listeners) signals.off(signal, handler);
+      resolve(code);
+    };
+    try {
+      child = spawn('/usr/bin/ssh', nativeArguments, {
+        stdio: 'inherit', env: nativeEnvironment,
+      });
+      for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
+        const handler = () => { try { child.kill(signal); } catch {} };
+        listeners.set(signal, handler); signals.on(signal, handler);
+      }
+      child.once('error', () => { writeError('SSH_CLIENT_UNAVAILABLE'); finish(1); });
+      child.once('exit', (code, signal) => finish(!signal && Number.isInteger(code) ? code : 1));
+    } catch { writeError('SSH_CLIENT_UNAVAILABLE'); finish(1); }
+  });
   try {
     const description = describeSshSession(manifest, typeof now === 'function' ? now() : now, { unavailableAliases });
     const configured = checkedConfiguredConnections(manifest, configuredConnections, description.connections);
@@ -365,20 +522,24 @@ export async function runSshCommand({ argv = [], entry = 'ssh', manifest, config
       return 0;
     }
     if (adHocConfigPath !== undefined && !absolutePath(adHocConfigPath)) throw failure('SSH_SESSION_INVALID');
-    if (description.status === 'empty' && !adHocConfigPath && !configured.length) throw failure('SSH_CONNECTIONS_EMPTY');
     if (description.status === 'closed' || description.status === 'unavailable' && !description.connections.length) throw failure('SSH_SESSION_INVALID');
     const invocation = parseSshInvocation(argv, { connections: configured, entry, allowAdHoc: adHocConfigPath !== undefined });
+    if (!absolutePath(configPath)) throw failure('SSH_SESSION_INVALID');
+    if (invocation.kind === 'local') {
+      const localContext = childEnvironment ?? { home: path.dirname(configPath) };
+      const localEnvironment = createSshChildEnvironment({ ...localContext, environment });
+      return await runNative(['-F', configPath, ...invocation.flags], localEnvironment);
+    }
     const selected = description.connections.find(record => record.alias === invocation.alias);
     if (invocation.alias && !selected) throw failure('SSH_SAVED_CONNECTION_UNAVAILABLE');
     const selectedStatus = !selected ? 'ready' : description.version === 1
       ? unavailableAliases.includes(invocation.alias) ? 'unavailable' : description.status : selected.status;
     if (selectedStatus === 'expired') throw failure('SSH_AUTHORIZATION_EXPIRED');
     if (selectedStatus === 'unavailable') throw failure(selected.reason === 'route-lost' ? 'SSH_ROUTE_LOST' : 'SSH_SESSION_INVALID');
-    if (!absolutePath(configPath)) throw failure('SSH_SESSION_INVALID');
     if (passwordBroker?.aliases.includes(invocation.alias)) {
+      passwordBrokerArguments(invocation);
       return await passwordClient({ socket: passwordBroker.socket, argv: [...argv], input, output, errorOutput, signals,
-        tty: !invocation.flags.includes('-T') && (invocation.flags.includes('-t')
-          || !invocation.command.length && input.isTTY === true && output.isTTY === true),
+        tty: sshInvocationTty(invocation, input.isTTY === true && output.isTTY === true),
         cols: Number.isInteger(output.columns) && output.columns >= 1 && output.columns <= 1000 ? output.columns : 80,
         rows: Number.isInteger(output.rows) && output.rows >= 1 && output.rows <= 1000 ? output.rows : 24 });
     }
@@ -386,36 +547,16 @@ export async function runSshCommand({ argv = [], entry = 'ssh', manifest, config
     const nativeConfig = selected ? configPath : adHocConfigPath;
     if (!absolutePath(nativeConfig)) throw failure('SSH_SESSION_INVALID');
     const childContext = childEnvironment ?? { home: path.dirname(nativeConfig) };
-    const nativeEnvironment = createSshChildEnvironment(selected ? childContext : { ...childContext, proxyUrl: adHocProxyUrl });
-    const nativeTarget = selected ? [invocation.alias]
-      : [invocation.target.host];
-    const nativeArguments = ['-F', nativeConfig, ...invocation.flags,
-      ...(!selected && (input.isTTY !== true || output.isTTY !== true) ? ['-oBatchMode=yes'] : []),
-      ...(!selected ? ['-p', String(invocation.target.port), '-l', invocation.target.user] : []), '--', ...nativeTarget, ...invocation.command];
-    return await new Promise(resolve => {
-      let child, settled = false;
-      const listeners = new Map();
-      const finish = code => {
-        if (settled) return;
-        settled = true;
-        for (const [signal, handler] of listeners) signals.off(signal, handler);
-        resolve(code);
-      };
-      try {
-        child = spawn('/usr/bin/ssh', nativeArguments, {
-          stdio: 'inherit', env: nativeEnvironment,
-        });
-        for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
-          const handler = () => { try { child.kill(signal); } catch {} };
-          listeners.set(signal, handler); signals.on(signal, handler);
-        }
-        child.once('error', () => { writeError('SSH_CLIENT_UNAVAILABLE'); finish(1); });
-        child.once('exit', (code, signal) => finish(!signal && Number.isInteger(code) ? code : 1));
-      } catch { writeError('SSH_CLIENT_UNAVAILABLE'); finish(1); }
+    const nativeEnvironment = createSshChildEnvironment({
+      ...(selected ? childContext : { ...childContext, proxyUrl: adHocProxyUrl }), environment,
     });
+    const destination = selected ? invocation.alias : invocation.destination;
+    const nativeArguments = ['-F', nativeConfig, ...invocation.flags, '--', destination, ...invocation.command];
+    return await runNative(nativeArguments, nativeEnvironment);
   } catch (error) {
     const code = Object.hasOwn(MESSAGES, error?.code ?? '') ? error.code : 'SSH_SESSION_INVALID';
-    writeError(code, code === 'SSH_OPTIONS_UNSUPPORTED' ? MESSAGES[code] + rejectedOptionSuffix(error.rejectedOption) : undefined);
+    writeError(code, ['SSH_OPTIONS_UNSUPPORTED', 'SSH_PASSWORD_OPTIONS_UNSUPPORTED'].includes(code)
+      ? MESSAGES[code] + rejectedOptionSuffix(error.rejectedOption) : undefined);
     return 2;
   }
 }

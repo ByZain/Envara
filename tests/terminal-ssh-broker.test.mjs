@@ -223,14 +223,32 @@ test('broker reparses authorization, launches fixed password-only SSH and delive
   assert.doesNotMatch(JSON.stringify(c.frames), new RegExp(secret));
 });
 
+test('broker passes only restricted connection flags through and computes TTY like OpenSSH', async t => {
+  const f = await fixture(t);
+  const first = await connect(f, ['-p', '2222', '-l', 'fixture', '-vT', '-t', connection.alias, 'id'], { tty: false });
+  await waitFor(() => first.frames[0]?.type === 'ready');
+  assert.deepEqual(f.wrapped[0].command.args.slice(-10),
+    ['-p', '2222', '-l', 'fixture', '-vT', '-t', '-tt', '--', connection.alias, 'id']);
+  const second = await connect(f, ['-t', '-T', connection.alias], { tty: true });
+  await waitFor(() => second.frames[0]?.type === 'ready');
+  assert.deepEqual(f.wrapped[1].command.args.slice(-5), ['-t', '-T', '-T', '--', connection.alias]);
+  first.channel.destroy(); second.channel.destroy();
+  await waitFor(() => f.children.every(child => child.finished));
+});
+
 test('untrusted arguments, wrong targets, extra start authority and non-password aliases never spawn', async t => {
   const f = await fixture(t);
-  for (const [argv, extra] of [
-    [['-oProxyCommand=untrusted', connection.alias], {}], [['other@ssh-fixture.invalid', '-p2222'], {}],
-    [[connection.alias], { environment: { SSH_ASKPASS: '/untrusted' } }], [['help'], {}],
+  for (const [argv, extra, code] of [
+    [['-oProxyCommand=untrusted', connection.alias], {}, 'SSH_PASSWORD_OPTIONS_UNSUPPORTED'],
+    [['-L8080:fixture.invalid:80', connection.alias], {}, 'SSH_PASSWORD_OPTIONS_UNSUPPORTED'],
+    [['-A', connection.alias], {}, 'SSH_PASSWORD_OPTIONS_UNSUPPORTED'],
+    [['other@ssh-fixture.invalid', '-p2222'], {}, 'SSH_TARGET_NOT_AUTHORIZED'],
+    [[connection.alias], { environment: { SSH_ASKPASS: '/untrusted' } }, 'SSH_BROKER_INVALID'],
+    [['help'], {}, 'SSH_TARGET_NOT_AUTHORIZED'],
   ]) {
     const c = await connect(f, argv, extra);
     await waitFor(() => c.frames.some(frame => frame.type === 'error'));
+    assert.equal(c.frames.at(-1).code, code, JSON.stringify(argv));
     assert.equal(f.children.length, 0); c.channel.destroy();
   }
 });
