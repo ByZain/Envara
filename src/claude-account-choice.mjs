@@ -67,7 +67,7 @@ export function claudeSessionForRequest(profiles, profileId, requestId) {
 }
 
 export function claudeInstallPresentation(installation) {
-  const label = { metadata: '准备安装 Claude…', downloading: '下载 Claude…', verifying: '验证安装包…', installing: '安装 Claude…' }[installation?.phase];
+  const label = { metadata: '准备安装 Claude…', reusing: '复用其他环境的 Claude，正在核对官方校验…', downloading: '下载 Claude…', verifying: '验证安装包…', installing: '安装 Claude…' }[installation?.phase];
   if (!label) return null;
   const received = Number(installation.receivedBytes), total = Number(installation.totalBytes);
   const percent = installation.phase === 'downloading' && Number.isFinite(received) && received >= 0 && Number.isFinite(total) && total > 0

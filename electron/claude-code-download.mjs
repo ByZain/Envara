@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { constants } from 'node:fs';
-import { lstat, open, realpath, rm } from 'node:fs/promises';
+import { copyFile, lstat, open, realpath, rm } from 'node:fs/promises';
 import { HttpsProxyAgent } from 'https-proxy-agent';
 
 export const CLAUDE_RELEASE_BASE = 'https://downloads.claude.ai/claude-code-releases/';
@@ -42,7 +42,7 @@ export function createClaudeNativeDownloader({ baseURL = CLAUDE_RELEASE_BASE, tl
   deadlineMs = 10 * 60 * 1000 } = {}) {
   const base = new URL(baseURL);
   if (base.protocol !== 'https:' || base.username || base.password || base.search || base.hash || !base.pathname.endsWith('/')) throw failure('CLAUDE_CODE_DOWNLOAD_FAILED');
-  return async function download({ destination, proxyUrl, signal, onProgress, platform = process.platform, arch = process.arch }) {
+  return async function download({ destination, proxyUrl, signal, onProgress, platform = process.platform, arch = process.arch, seeds = [] }) {
     // Dedicated terminals currently have native acceptance on macOS. Avoid
     // downloading an unverified executable/installer for another platform.
     if (platform !== 'darwin' || !['arm64', 'x64'].includes(arch)) throw failure('CLAUDE_CODE_PLATFORM_UNSUPPORTED');
@@ -80,21 +80,68 @@ export function createClaudeNativeDownloader({ baseURL = CLAUDE_RELEASE_BASE, tl
       }
       return Buffer.concat(chunks).toString('utf8');
     };
-    try {
-      agent = proxyAgent(proxyUrl, controller.signal);
-      if (typeof destination !== 'string' || !path.isAbsolute(destination) || /[\0\r\n]/.test(destination)) throw failure('CLAUDE_CODE_DOWNLOAD_FAILED');
-      const parent = path.dirname(destination), info = await lstat(parent);
-      if (!info.isDirectory() || info.isSymbolicLink() || info.mode & 0o022 || await realpath(parent) !== parent) throw failure('CLAUDE_CODE_DOWNLOAD_FAILED');
-      report({ phase: 'metadata' });
-      const version = (await metadata('latest', 256)).trim();
-      if (version.length > 80 || !VERSION.test(version)) throw failure('CLAUDE_CODE_DOWNLOAD_INTEGRITY_FAILED');
+    const manifestEntry = async version => {
       let manifest;
       try { manifest = JSON.parse(await metadata(`${version}/manifest.json`, 128 * 1024)); }
       catch (error) { if (error.code?.startsWith('CLAUDE_CODE_')) throw error; throw failure('CLAUDE_CODE_DOWNLOAD_INTEGRITY_FAILED'); }
       const target = `${platform}-${arch}`, entry = manifest?.platforms?.[target];
       if (manifest?.version !== version || entry?.binary !== 'claude' || !/^[a-f0-9]{64}$/.test(entry?.checksum)
         || !Number.isSafeInteger(entry?.size) || entry.size <= 0 || entry.size > MAX_BINARY) throw failure('CLAUDE_CODE_DOWNLOAD_INTEGRITY_FAILED');
+      return entry;
+    };
+    const removeOwned = async candidate => {
+      if (!candidate) return;
+      const current = await lstat(destination).catch(() => null);
+      if (current?.isFile() && current.dev === candidate.dev && current.ino === candidate.ino) await rm(destination);
+    };
+    const hashCopy = async (filename, expected, size) => {
+      const handle = await open(filename, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+      try {
+        const info = await handle.stat();
+        if (!info.isFile() || info.dev !== expected.dev || info.ino !== expected.ino || info.size !== size)
+          throw failure('CLAUDE_CODE_DOWNLOAD_INTEGRITY_FAILED');
+        const hash = createHash('sha256');
+        for await (const chunk of handle.createReadStream({ autoClose: false })) { check(); hash.update(chunk); }
+        return hash.digest('hex');
+      } finally { await handle.close(); }
+    };
+    try {
+      agent = proxyAgent(proxyUrl, controller.signal);
+      if (typeof destination !== 'string' || !path.isAbsolute(destination) || /[\0\r\n]/.test(destination)) throw failure('CLAUDE_CODE_DOWNLOAD_FAILED');
+      const parent = path.dirname(destination), info = await lstat(parent);
+      if (!info.isDirectory() || info.isSymbolicLink() || info.mode & 0o022 || await realpath(parent) !== parent) throw failure('CLAUDE_CODE_DOWNLOAD_FAILED');
+      for (const seed of (Array.isArray(seeds) ? seeds.slice(0, 3) : [])) {
+        const version = seed?.version;
+        if (typeof version !== 'string' || !VERSION.test(version)
+          || typeof seed?.path !== 'string' || !path.isAbsolute(seed.path) || /[\0\r\n]/.test(seed.path)) continue;
+        let ownedCopy;
+        try {
+          const entry = await manifestEntry(version);
+          report({ phase: 'reusing', version });
+          check();
+          await copyFile(seed.path, destination, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE);
+          ownedCopy = await lstat(destination);
+          check();
+          if (!ownedCopy.isFile() || ownedCopy.isSymbolicLink() || ownedCopy.size !== entry.size)
+            throw failure('CLAUDE_CODE_DOWNLOAD_INTEGRITY_FAILED');
+          if (await hashCopy(destination, ownedCopy, entry.size) !== entry.checksum)
+            throw failure('CLAUDE_CODE_DOWNLOAD_INTEGRITY_FAILED');
+          check();
+          await verifySignature(destination, { signal: controller.signal }); check();
+          complete = true;
+          return { version, checksum: entry.checksum, size: entry.size, reused: true };
+        } catch (error) {
+          await removeOwned(ownedCopy);
+          if (controller.signal.aborted) throw controller.signal.reason;
+          if (error?.code === 'CLAUDE_CODE_DOWNLOAD_CANCELLED' || error?.code === 'CLAUDE_CODE_DOWNLOAD_TIMEOUT') throw error;
+        }
+      }
+      report({ phase: 'metadata' });
+      const version = (await metadata('latest', 256)).trim();
+      if (version.length > 80 || !VERSION.test(version)) throw failure('CLAUDE_CODE_DOWNLOAD_INTEGRITY_FAILED');
+      const entry = await manifestEntry(version);
       check();
+      const target = `${platform}-${arch}`;
       file = await open(destination, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0), 0o600);
       owned = await file.stat();
       const response = await responseFor(new URL(`${version}/${target}/claude`, base));
@@ -125,10 +172,7 @@ export function createClaudeNativeDownloader({ baseURL = CLAUDE_RELEASE_BASE, tl
     } finally {
       clearTimeout(timeout); signal?.removeEventListener('abort', cancelled);
       controller.abort(); agent?.destroy(); await file?.close();
-      if (!complete && owned) {
-        const current = await lstat(destination).catch(() => null);
-        if (current?.isFile() && current.dev === owned.dev && current.ino === owned.ino) await rm(destination);
-      }
+      if (!complete && owned) await removeOwned(owned);
     }
   };
 }

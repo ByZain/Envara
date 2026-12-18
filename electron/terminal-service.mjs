@@ -9,7 +9,7 @@ import { captureTerminalProcess, closeTerminalProcess } from './terminal-process
 import { TerminalNetworkFence } from './terminal-network-fence.mjs';
 import { findClaudeExecutable, prepareClaudeSession } from './claude-code-session.mjs';
 import { ClaudeKeychainManager, sanitizeClaudeKeychainDiagnostic } from './claude-keychain.mjs';
-import { ensureClaudeInstallation, claudeInstallationStatus as inspectClaudeInstallation } from './claude-code-installation.mjs';
+import { ensureClaudeInstallation, claudeInstallationStatus as inspectClaudeInstallation, resolveClaudeInstallation } from './claude-code-installation.mjs';
 import { ClaudeAccountStore, DEFAULT_CLAUDE_ACCOUNT, claudeAccountId as validateClaudeAccountId } from './claude-account-store.mjs';
 import { TerminalEntryStore } from './terminal-entry-store.mjs';
 import { installedProcessLocales, resolveProcessLanguage } from './workspace-context.mjs';
@@ -599,6 +599,30 @@ export class TerminalService {
     validId(id); await this.ready;
     return inspectClaudeInstallation({ home: path.join(this.profilesDir, id, 'home') });
   }
+  async siblingClaudeExecutables(currentId) {
+    let entries;
+    try { entries = await readdir(this.profilesDir, { withFileTypes: true }); }
+    catch { return []; }
+    const versions = new Map();
+    for (const entry of entries) {
+      if (entry.name === currentId || !entry.isDirectory() || entry.isSymbolicLink()) continue;
+      try {
+        const executable = await resolveClaudeInstallation({ home: path.join(this.profilesDir, entry.name, 'home') });
+        const version = path.basename(executable);
+        if (!versions.has(version)) versions.set(version, executable);
+      } catch { /* Broken or absent sibling installs are never reused. */ }
+    }
+    const numericParts = version => version.split('-')[0].split('+')[0].split('.').map(Number);
+    const compare = (left, right) => {
+      const a = numericParts(left), b = numericParts(right);
+      for (let index = 0; index < Math.max(a.length, b.length); index++) {
+        const difference = (a[index] ?? 0) - (b[index] ?? 0);
+        if (difference) return difference;
+      }
+      return 0;
+    };
+    return [...versions].sort(([left], [right]) => compare(right, left)).map(([, executable]) => executable);
+  }
   createClaudeAccount({ id, name }) {
     return this.serialized(id, async () => {
       if (this.closed) throw codeError('应用正在退出。', 'APP_CLOSING');
@@ -921,7 +945,7 @@ export class TerminalService {
   }
   installProgress(session, progress) {
     if (session.status !== 'starting' || session.startCancelled || session.finished || this.closed
-      || !['metadata', 'downloading', 'verifying', 'installing'].includes(progress?.phase)) return;
+      || !['metadata', 'reusing', 'downloading', 'verifying', 'installing'].includes(progress?.phase)) return;
     const safe = { phase: progress.phase };
     for (const key of ['receivedBytes', 'totalBytes']) if (Number.isSafeInteger(progress[key]) && progress[key] >= 0) safe[key] = progress[key];
     if (typeof progress.version === 'string' && /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(progress.version) && progress.version.length <= 80) safe.version = progress.version;
@@ -1097,6 +1121,7 @@ export class TerminalService {
       if (kind === 'claude-code') {
         const installation = await this.claudeInstaller({ home: directories.home, source: session.claudeInstallSource,
           findHostExecutable: () => this.claudeExecutableResolver({ hostHome: this.hostHome, platform: process.platform, additionalExecutablePaths: this.additionalExecutablePaths }),
+          findSiblingExecutables: () => this.siblingClaudeExecutables(id),
           downloadContext: { proxyUrl: upstreamOnlyEndpoint, signal: session.abortController.signal },
           onProgress: progress => this.installProgress(session, progress) });
         this.assertStarting(session);

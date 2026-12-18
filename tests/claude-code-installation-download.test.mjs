@@ -53,6 +53,30 @@ test('a suitable native host is copied without any download', async t => {
   assert.notEqual((await lstat(await resolveClaudeInstallation(installation))).ino, (await lstat(host)).ino);
 });
 
+test('a download passes validated sibling installations as seeds and installs an independent inode', async t => {
+  const f = await fixture(t);
+  const sibling = path.join(f.root, '2.1.299');
+  const invalidVersion = path.join(f.root, 'not-a-version');
+  const invalidNative = path.join(f.root, '2.1.298');
+  for (const candidate of [sibling, invalidVersion]) { await copyFile('/usr/bin/true', candidate); await chmod(candidate, 0o700); }
+  await writeFile(invalidNative, '#!/bin/sh\nexit 1\n', { mode: 0o700 });
+  let captured;
+  const downloadNative = async options => {
+    captured = options;
+    const [seed] = options.seeds;
+    await copyFile(seed.path, options.destination);
+    return { version: seed.version, checksum: f.checksum, size: f.binary.length, reused: true };
+  };
+  const installation = await ensureClaudeInstallation({ ...f, source: 'download', downloadNative,
+    findSiblingExecutables: async () => [invalidVersion, invalidNative, path.join(f.root, 'missing/2.1.297'), 'relative/2.1.296', sibling] });
+  assert.deepEqual(captured.seeds, [{ version: '2.1.299', path: await realpath(sibling) }]);
+  const executable = await resolveClaudeInstallation(installation);
+  assert.equal(executable, path.join(f.versions, '2.1.299'));
+  assert.notEqual((await lstat(executable)).ino, (await lstat(sibling)).ino);
+  assert.equal((await lstat(executable)).nlink, 1);
+  assert.deepEqual(await readFile(executable), f.binary);
+});
+
 test('failed or cancelled downloads leave no temporary file or native entry and can retry', async t => {
   for (const code of ['CLAUDE_CODE_DOWNLOAD_FAILED', 'CLAUDE_CODE_DOWNLOAD_CANCELLED']) {
     const f = await fixture(t);

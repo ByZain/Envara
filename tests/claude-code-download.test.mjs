@@ -72,6 +72,59 @@ for (const arch of ['arm64', 'x64']) test(`download success for ${arch} uses aut
   for (const secret of [proxyUsername, proxyPassword, proxyAuth]) assert.equal(output.includes(secret), false);
 });
 
+test('a matching sibling seed is reused without downloading latest or the binary', async t => {
+  const verified = [];
+  const fixture = await setup(t, {}, { verifySignature: async (filename, { signal }) => {
+    verified.push({ filename, aborted: signal.aborted, contents: await readFile(filename) });
+  } });
+  const seed = path.join(fixture.root, 'sibling-claude');
+  await writeFile(seed, fixture.binary, { mode: 0o700 });
+  const result = await fixture.run({ seeds: [{ version: '2.1.300', path: seed }] });
+  assert.deepEqual(result, { version: '2.1.300', checksum: fixture.checksum, size: fixture.binary.length, reused: true });
+  assert.deepEqual(fixture.requests.map(request => request.url), ['/releases/2.1.300/manifest.json']);
+  assert.equal(fixture.connects.length, 1);
+  assert.deepEqual(await readFile(fixture.destination), fixture.binary);
+  assert.notEqual((await lstat(fixture.destination)).ino, (await lstat(seed)).ino);
+  assert.deepEqual(fixture.progress.map(update => update.phase), ['reusing']);
+  assert.deepEqual(verified.map(item => ({ filename: item.filename, aborted: item.aborted })),
+    [{ filename: fixture.destination, aborted: false }]);
+  assert.deepEqual(verified[0].contents, fixture.binary);
+});
+
+test('a seed with a wrong checksum is discarded before falling back to the latest download', async t => {
+  const fixture = await setup(t);
+  const seed = path.join(fixture.root, 'corrupt-sibling-claude');
+  const corrupt = Buffer.from(fixture.binary);
+  corrupt[0] ^= 0xff;
+  await writeFile(seed, corrupt, { mode: 0o700 });
+  const result = await fixture.run({ seeds: [{ version: '2.1.300', path: seed }] });
+  assert.deepEqual(result, { version: '2.1.300', checksum: fixture.checksum, size: fixture.binary.length });
+  assert.deepEqual(fixture.requests.map(request => request.url), [
+    '/releases/2.1.300/manifest.json',
+    '/releases/latest',
+    '/releases/2.1.300/manifest.json',
+    '/releases/2.1.300/darwin-arm64/claude',
+  ]);
+  assert.deepEqual(await readFile(fixture.destination), fixture.binary);
+  assert.notEqual((await lstat(fixture.destination)).ino, (await lstat(seed)).ino);
+  assert.equal(fixture.signatures.length, 1);
+  assert.ok(fixture.progress.some(update => update.phase === 'reusing'));
+});
+
+test('cancellation during seed reuse propagates and removes the copied staging file', async t => {
+  const controller = new AbortController();
+  const fixture = await setup(t, {}, { verifySignature: async () => { controller.abort(); } });
+  const seed = path.join(fixture.root, 'cancelled-sibling-claude');
+  await writeFile(seed, fixture.binary, { mode: 0o700 });
+  await rejectedCleanly(fixture, 'CLAUDE_CODE_DOWNLOAD_CANCELLED', {
+    signal: controller.signal,
+    seeds: [{ version: '2.1.300', path: seed }],
+  });
+  assert.equal(fixture.requests.length, 1);
+  assert.equal(fixture.requests[0].url, '/releases/2.1.300/manifest.json');
+  assert.ok(fixture.progress.some(update => update.phase === 'reusing' && update.version === '2.1.300'));
+});
+
 test('missing, nonlocal, malformed and unsupported proxy routes refuse without requests', async t => {
   const fixture = await setup(t);
   for (const proxyUrl of [undefined, '', 'http://localhost:8080', 'http://192.0.2.1:8080', 'https://127.0.0.1:8080',
