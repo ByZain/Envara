@@ -340,7 +340,9 @@ export async function runCandidateDesktop(input, state) {
       return !!contents && !!BrowserWindow.fromWebContents(contents); })()`);
     check(rendererOwned === true, 'CANDIDATE_BOOTSTRAP_FAILED');
     page.setDefaultTimeout(10000);
-    phase = 'first-launch-ui'; await page.locator('.language-welcome-card').waitFor();
+    phase = 'first-launch-ui';
+    await page.locator('.app-shell.is-desktop #workspace-navigation').waitFor();
+    check(await page.locator('.language-welcome-card').count() === 0, 'CANDIDATE_GUI_FAILED');
     const windowState = await inspector.evaluate(`(() => { const {app,BrowserWindow}=require('electron'); return {
       packaged:app.isPackaged, appPath:app.getAppPath(), userData:app.getPath('userData'),
       windows:BrowserWindow.getAllWindows().filter(w=>w.isVisible()&&!w.isDestroyed()).length}; })()`);
@@ -352,10 +354,6 @@ export async function runCandidateDesktop(input, state) {
     check(snapshot.profiles?.length === 0 && snapshot.proxies?.length === 0 && snapshot.applications?.length === 0
       && snapshot.settings?.language === undefined, 'CANDIDATE_GUI_FAILED');
     checks.push({ id: 'desktop-service-ready', passed: true });
-    phase = 'language-selection'; check(await page.locator('.language-choice-input').count() === 9, 'CANDIDATE_GUI_FAILED');
-    await page.locator('.language-choice-input[value="en"]').check(); await page.locator('.language-start-button').click();
-    await page.locator('.language-welcome-layer').waitFor({ state: 'hidden' });
-    check((await call('snapshot')).settings.language === 'en', 'CANDIDATE_GUI_FAILED');
     phase = 'first-launch-screenshot'; const screenshot = await page.screenshot({ animations: 'disabled' });
     await fs.writeFile(path.join(input.evidence, 'candidate-first-launch.png'), screenshot, { mode: 0o600, flag: 'wx' });
     checks.push({ id: 'clean-first-launch', passed: true, details: { screenshotSHA256: hash(screenshot) } });
