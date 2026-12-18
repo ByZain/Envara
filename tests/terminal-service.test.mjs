@@ -890,3 +890,37 @@ test('a managed context without an available route fails with a clear network er
     return true;
   });
 });
+
+test('sibling Claude executables skip the current profile, ignore invalid entries and sort newest first', async t => {
+  const f = await fixture(t);
+  const installHome = async (home, version) => {
+    for (const relative of ['', '.local', '.local/bin', '.local/share', '.local/share/claude', '.local/share/claude/versions']) {
+      await mkdir(relative ? path.join(home, relative) : home, { recursive: true, mode: 0o700 });
+    }
+    const executable = path.join(home, '.local/share/claude/versions', version);
+    await copyFile('/usr/bin/true', executable);
+    await chmod(executable, 0o700);
+    await symlink(`../share/claude/versions/${version}`, path.join(home, '.local/bin/claude'));
+    return executable;
+  };
+  const installProfile = (id, version) => installHome(path.join(f.service.profilesDir, id, 'home'), version);
+  const current = await installProfile('current', '9.9.9');
+  const oldest = await installProfile('oldest', '2.1.9');
+  const middleA = await installProfile('middle_a', '2.1.10');
+  const middleB = await installProfile('middle_b', '2.1.10');
+  const newest = await installProfile('newest', '2.1.100');
+  const broken = await installProfile('broken', '2.1.200');
+  await rm(path.join(f.service.profilesDir, 'broken', 'home', '.local/bin/claude'));
+  const external = await installHome(path.join(f.root, 'external-home'), '2.1.999');
+  await symlink(path.join(f.root, 'external-home'), path.join(f.service.profilesDir, 'linked'));
+  await writeFile(path.join(f.service.profilesDir, 'not-a-profile'), 'not a directory');
+
+  const result = await f.service.siblingClaudeExecutables('current');
+  assert.deepEqual(result.map(file => path.basename(file)), ['2.1.100', '2.1.10', '2.1.9']);
+  assert.ok(result.includes(newest));
+  assert.ok(result.includes(oldest));
+  assert.equal([middleA, middleB].filter(file => result.includes(file)).length, 1);
+  assert.equal(result.includes(current), false);
+  assert.equal(result.includes(external), false);
+  assert.equal(result.includes(broken), false);
+});

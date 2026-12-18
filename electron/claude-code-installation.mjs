@@ -122,7 +122,7 @@ export async function claudeInstallationStatus({ home } = {}) {
   }
 }
 
-async function ensureInstallation({ home, findHostExecutable, downloadContext, onProgress, downloadNative, source = 'auto' }) {
+async function ensureInstallation({ home, findHostExecutable, findSiblingExecutables, downloadContext, onProgress, downloadNative, source = 'auto' }) {
   if (!['auto', 'download', 'local'].includes(source)) throw Object.assign(new Error('Claude 安装来源无效，请重新选择。'), { code: 'CLAUDE_CODE_INSTALL_SOURCE_INVALID' });
   const installation = layout(home);
   await directory(home);
@@ -167,7 +167,24 @@ async function ensureInstallation({ home, findHostExecutable, downloadContext, o
       // Dynamic import keeps the runtime entry checker self-contained: it never
       // imports network dependencies or initiates a download on CLI invocation.
       const downloader = downloadNative ?? (await import('./claude-code-download.mjs')).downloadClaudeNative;
-      const release = await downloader({ destination: staged, proxyUrl: downloadContext.proxyUrl, signal: downloadContext.signal, onProgress });
+      const seeds = [];
+      if (typeof findSiblingExecutables === 'function') {
+        try {
+          const candidates = await findSiblingExecutables();
+          if (Array.isArray(candidates)) {
+            for (const candidate of candidates) {
+              if (typeof candidate !== 'string' || !path.isAbsolute(candidate) || /[\0\r\n]/.test(candidate)) continue;
+              try {
+                const found = await realpath(candidate), version = path.basename(found);
+                if (!versionName(version)) continue;
+                await nativeFile(found);
+                seeds.push({ version, path: found });
+              } catch { /* Skip an invalid or inaccessible sibling installation. */ }
+            }
+          }
+        } catch { /* Sibling reuse is a best-effort optimization. */ }
+      }
+      const release = await downloader({ destination: staged, proxyUrl: downloadContext.proxyUrl, signal: downloadContext.signal, onProgress, seeds });
       if (!versionName(release?.version ?? '')) throw invalid();
       name = release.version; expectedChecksum = release.checksum;
     }
