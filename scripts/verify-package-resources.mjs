@@ -139,6 +139,79 @@ export function packagedResourceEntries(build, platform, arch) {
   }));
 }
 
+/** Verify unpacked native modules retain executable bits (such as node-pty's spawn-helper). */
+export async function inspectUnpackedNativeResources({ resources, platform, arch, sourceRoot = projectRoot, hostPlatform = process.platform } = {}) {
+  assert.ok(path.isAbsolute(resources ?? ''), 'Packaged resources directory must be absolute');
+  assert.ok(['darwin', 'win32', 'linux'].includes(platform), 'Unsupported target platform');
+  assert.ok(['arm64', 'x64', 'ia32'].includes(arch), 'Unsupported target architecture');
+  const unpackedRoot = path.join(resources, 'app.asar.unpacked');
+  const rootInfo = await lstat(unpackedRoot);
+  assert.ok(rootInfo.isDirectory() && !rootInfo.isSymbolicLink(), 'app.asar.unpacked must be a regular directory');
+  const rows = await inventory(unpackedRoot);
+  let fileCount = 0;
+  let executableCount = 0;
+  const spawnHelpers = [];
+  const failures = [];
+  for (const row of rows) {
+    if (!row.relative) continue;
+    const full = path.join(unpackedRoot, row.relative);
+    if (row.kind === 'symlink') {
+      assert.ok(!(row.relative.startsWith('node_modules/node-pty/') && path.posix.basename(row.relative) === 'spawn-helper'), `Unpacked spawn-helper must be a regular file: ${row.relative}`);
+      assert.ok(!path.isAbsolute(row.link) && within(unpackedRoot, path.resolve(path.dirname(full), row.link)), `Packaged unpacked symlink escapes app.asar.unpacked: ${row.relative}`);
+      assert.ok(within(unpackedRoot, await realpath(full)), `Packaged unpacked symlink resolves outside app.asar.unpacked: ${row.relative}`);
+      continue;
+    }
+    assert.ok(['file', 'directory'].includes(row.kind), `Unsupported entry in app.asar.unpacked: ${row.relative}`);
+    if (row.kind !== 'file') continue;
+    fileCount++;
+    const bits = Number.parseInt(row.mode, 8);
+    let failed = false;
+    if (row.relative.startsWith('node_modules/node-pty/') && path.posix.basename(row.relative) === 'spawn-helper') {
+      spawnHelpers.push({ path: row.relative, mode: row.mode });
+      if (platform !== 'win32' && hostPlatform !== 'win32' && (bits & 0o111) !== 0o111) {
+        failures.push(`${row.relative} must be executable (actual mode ${row.mode}, expected 0755)`);
+        failed = true;
+      }
+    }
+    if (!failed && platform !== 'win32' && hostPlatform !== 'win32') {
+      const sourcePath = path.join(sourceRoot, row.relative);
+      let sourceInfo = null;
+      try { sourceInfo = await lstat(sourcePath); }
+      catch (error) { if (!['ENOENT', 'ENOTDIR'].includes(error.code)) throw error; }
+      if (sourceInfo?.isFile() && (sourceInfo.mode & 0o100) !== 0) {
+        executableCount++;
+        const expectedMode = packagedFileMode(mode(sourceInfo));
+        if ((bits & 0o111) !== 0o111 || row.mode !== expectedMode) {
+          failures.push(`${row.relative} lost executable permissions (actual mode ${row.mode}, expected ${expectedMode})`);
+        }
+      }
+    } else if (failed) {
+      executableCount++;
+    }
+  }
+  const packagedPtyPkg = path.join(unpackedRoot, 'node_modules/node-pty/package.json');
+  const packagedPtyInfo = await lstat(packagedPtyPkg);
+  assert.ok(packagedPtyInfo.isFile() && !packagedPtyInfo.isSymbolicLink(), 'Unpacked node-pty package.json is missing');
+  const packagedPty = JSON.parse(await readFile(packagedPtyPkg, 'utf8'));
+  const sourcePtyPkg = path.join(sourceRoot, 'node_modules/node-pty/package.json');
+  try {
+    const sourcePty = JSON.parse(await readFile(sourcePtyPkg, 'utf8'));
+    assert.equal(packagedPty.version, sourcePty.version, 'Unpacked node-pty version differs from source');
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+  if (platform !== 'win32') {
+    const requiredTargets = new Set([
+      'node_modules/node-pty/build/Release/spawn-helper',
+      `node_modules/node-pty/prebuilds/${platform}-${arch}/spawn-helper`,
+    ]);
+    assert.ok(spawnHelpers.some(item => requiredTargets.has(item.path)),
+      `Missing unpacked node-pty spawn-helper for ${platform}-${arch}`);
+  }
+  assert.equal(failures.length, 0, [...new Set(failures)].join('; '));
+  return { verified: true, fileCount, executableCount, spawnHelpers };
+}
+
 /** Resource integrity only: never installs, activates, or executes the PF payload. */
 export async function inspectPFRoutingResources({ resourceRoot, arch = process.arch, sourceRoot = projectRoot } = {}) {
   assert.ok(path.isAbsolute(resourceRoot ?? ''), 'PF resource root must be absolute');
@@ -339,6 +412,10 @@ async function verify(options) {
     for (const filename of ['LICENSE', 'THIRD_PARTY_NOTICES.md', 'build/icon.png']) await verifyArchiveEntry(filename);
     report.checks.push('All owned Electron production modules, shared language catalog, macOS local-routing modules, explicitly packaged macOS PF .mjs modules and all generated dist/client files compared by SHA-256; development smoke files excluded');
 
+    await check('app.asar.unpacked/permissions', async () => {
+      report.unpackedNative = await inspectUnpackedNativeResources({ resources: target.resources, platform: target.platform, arch: target.arch, sourceRoot: projectRoot });
+      report.checks.push('Unpacked native modules in app.asar.unpacked retain executable permissions, including node-pty spawn-helper');
+    });
     await check('resources/licenses/electron', async () => {
       report.electronLicenses = await inspectElectronLicenseResources({ sourceRoot: projectRoot, resourceRoot: target.resources });
       report.checks.push('Both mandatory Electron notice mappings, exact installed/distribution version and complete regular-file bytes verified');
