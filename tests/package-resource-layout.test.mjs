@@ -1,13 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import os from 'node:os';
 import path from 'node:path';
-import { readFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { minimatch } from 'minimatch';
 import { getFileMatchers } from 'app-builder-lib/out/fileMatcher.js';
 import { bundledPFRoutingPaths } from '../electron/macos-pf-resources.mjs';
 import { PF_NOTION_TRIAL_CARRIER } from '../electron/macos-pf-notion-trial.mjs';
 import { PF_AUTHORIZATION_PACKAGE_DIRECTORY } from '../scripts/macos-pf-package-contract.mjs';
-import { packagedResourceEntries } from '../scripts/verify-package-resources.mjs';
+import { inspectUnpackedNativeResources, packagedResourceEntries } from '../scripts/verify-package-resources.mjs';
 
 const root = path.resolve(import.meta.dirname, '..');
 const config = JSON.parse(await readFile(path.join(root, 'package.json'), 'utf8')).build;
@@ -55,4 +56,63 @@ test('resource verification follows electron-builder common plus platform entry 
     const expected = packagedResourceEntries(config, platform, arch);
     assert.deepEqual(actual.map(entry => [entry.from, entry.to, entry.patterns]), expected.map(entry => [path.join(root, entry.from), path.join(destination, entry.to), entry.filter ?? []]));
   }
+});
+
+test('unpacked native resource verification requires executable spawn-helper and unpacked executables on Unix', { skip: process.platform === 'win32' }, async t => {
+  const tempRoot = await mkdtemp(path.join(os.tmpdir(), 'envara-unpacked-check-'));
+  t.after(() => rm(tempRoot, { recursive: true, force: true }));
+  const sourceRoot = path.join(tempRoot, 'src');
+  const resources = path.join(tempRoot, 'resources');
+  const unpacked = path.join(resources, 'app.asar.unpacked');
+  const write = async (base, relative, content, fileMode) => {
+    const full = path.join(base, relative);
+    await mkdir(path.dirname(full), { recursive: true });
+    await writeFile(full, content);
+    await chmod(full, fileMode);
+    return full;
+  };
+  await write(sourceRoot, 'node_modules/node-pty/package.json', '{"name":"node-pty","version":"1.1.0"}\n', 0o644);
+  await write(sourceRoot, 'node_modules/node-pty/build/Release/spawn-helper', '#!/bin/sh\n', 0o755);
+  await write(sourceRoot, 'node_modules/node-pty/prebuilds/darwin-arm64/spawn-helper', '#!/bin/sh\n', 0o755);
+  await write(sourceRoot, 'node_modules/playwright-core/cli.js', '#!/usr/bin/env node\n', 0o755);
+  await write(unpacked, 'node_modules/node-pty/package.json', '{"name":"node-pty","version":"1.1.0"}\n', 0o644);
+  const releaseHelper = await write(unpacked, 'node_modules/node-pty/build/Release/spawn-helper', '#!/bin/sh\n', 0o755);
+  const prebuildHelper = await write(unpacked, 'node_modules/node-pty/prebuilds/darwin-arm64/spawn-helper', '#!/bin/sh\n', 0o755);
+  const cli = await write(unpacked, 'node_modules/playwright-core/cli.js', '#!/usr/bin/env node\n', 0o755);
+
+  const ok = await inspectUnpackedNativeResources({ resources, platform: 'darwin', arch: 'arm64', sourceRoot });
+  assert.equal(ok.verified, true);
+  assert.equal(ok.spawnHelpers.length, 2);
+  assert.equal(ok.executableCount, 3);
+
+  // Losing +x on spawn-helper is the exact failure mode that triggers node-pty's "posix_spawnp failed."
+  await chmod(releaseHelper, 0o644);
+  await assert.rejects(
+    inspectUnpackedNativeResources({ resources, platform: 'darwin', arch: 'arm64', sourceRoot }),
+    /node_modules\/node-pty\/build\/Release\/spawn-helper must be executable/,
+  );
+  await chmod(releaseHelper, 0o755);
+
+  // Losing +x on any other unpacked executable must also fail closed.
+  await chmod(cli, 0o644);
+  await assert.rejects(
+    inspectUnpackedNativeResources({ resources, platform: 'darwin', arch: 'arm64', sourceRoot }),
+    /node_modules\/playwright-core\/cli\.js lost executable permissions/,
+  );
+  await chmod(cli, 0o755);
+
+  // Removing both target spawn-helper binaries must fail closed.
+  await rm(releaseHelper);
+  await rm(prebuildHelper);
+  await assert.rejects(
+    inspectUnpackedNativeResources({ resources, platform: 'darwin', arch: 'arm64', sourceRoot }),
+    /Missing unpacked node-pty spawn-helper for darwin-arm64/,
+  );
+
+  // Replacing spawn-helper with a symlink must fail closed.
+  await symlink(cli, releaseHelper);
+  await assert.rejects(
+    inspectUnpackedNativeResources({ resources, platform: 'darwin', arch: 'arm64', sourceRoot }),
+    /Unpacked spawn-helper must be a regular file/,
+  );
 });
