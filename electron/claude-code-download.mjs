@@ -3,6 +3,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { setTimeout as delay } from 'node:timers/promises';
 import { constants } from 'node:fs';
 import { copyFile, lstat, open, realpath, rm } from 'node:fs/promises';
 import { HttpsProxyAgent } from 'https-proxy-agent';
@@ -26,7 +27,7 @@ function proxyAgent(proxyUrl, signal) {
     const headers = username || password ? () => ({ 'Proxy-Authorization': `Basic ${Buffer.from(`${username}:${password}`).toString('base64')}` }) : undefined;
     // The agent's debug URI contains no credentials; auth is a private callback.
     proxy.username = ''; proxy.password = '';
-    return new HttpsProxyAgent(proxy, { signal, timeout: 30000, headers });
+    return new HttpsProxyAgent(proxy, { signal, headers });
   } catch { throw failure('CLAUDE_CODE_DOWNLOAD_ROUTE_REQUIRED'); }
 }
 
@@ -37,12 +38,285 @@ async function verifyMacSignature(filename, { signal }) {
   } catch { abort(signal); throw failure('CLAUDE_CODE_DOWNLOAD_SIGNATURE_FAILED'); }
 }
 
+const integrityFailure = () => failure('CLAUDE_CODE_DOWNLOAD_INTEGRITY_FAILED');
+const downloadFailure = () => failure('CLAUDE_CODE_DOWNLOAD_FAILED');
+const transient = () => Object.assign(downloadFailure(), { retryable: true });
+const retryableTransport = new Set([
+  'ECONNRESET', 'ECONNABORTED', 'EPIPE', 'ETIMEDOUT', 'ENETDOWN', 'ENETUNREACH', 'EHOSTUNREACH',
+  'EAI_AGAIN', 'ERR_STREAM_PREMATURE_CLOSE', 'ERR_TLS_HANDSHAKE_TIMEOUT',
+]);
+
+async function retry(signal, report, progress, run, baseDelayMs) {
+  let wait = baseDelayMs;
+  for (let attempt = 1; ; attempt++) {
+    signal.throwIfAborted();
+    report(progress());
+    signal.throwIfAborted();
+    try { return await run(); }
+    catch (error) {
+      signal.throwIfAborted();
+      if (!error.retryable) throw error;
+      // Keep every view on the same cancellable countdown, including a
+      // terminal window opened halfway through a long retry delay.
+      for (let remaining = wait; remaining > 0; remaining -= 1000) {
+        signal.throwIfAborted();
+        report({ ...progress(), phase: 'retrying', attempt: attempt + 1, retryAfterSeconds: Math.ceil(remaining / 1000) });
+        await delay(Math.min(remaining, 1000), undefined, { signal });
+      }
+      wait = Math.min(wait * 2, 30_000);
+    }
+  }
+}
+
+// Bound each connection separately, including the proxy handshake before
+// https.request receives a socket. A stalled request never aborts the job.
+async function* requestChunks(context, relative, offset, checkHeaders) {
+  const { base, proxyUrl, signal, tlsOptions, connectTimeoutMs, slowWindowMs } = context;
+  const attempt = new AbortController();
+  const stop = () => attempt.abort(signal.reason);
+  const timeout = () => attempt.abort(transient());
+  signal.throwIfAborted();
+  signal.addEventListener('abort', stop, { once: true });
+  const connectTimer = setTimeout(timeout, connectTimeoutMs);
+  let agent, response, speedTimer;
+  try {
+    agent = proxyAgent(proxyUrl, attempt.signal);
+    const headers = { Accept: '*/*', 'Accept-Encoding': 'identity', 'User-Agent': 'Envara (Claude native installer)' };
+    if (offset) headers.Range = `bytes=${offset}-`;
+    response = await new Promise((resolve, reject) => {
+      const request = https.get(new URL(relative, base), { ...tlsOptions, agent, headers,
+        rejectUnauthorized: true, signal: attempt.signal }, resolve);
+      request.once('error', reject);
+    });
+    clearTimeout(connectTimer);
+    const status = response.statusCode;
+    if ([408, 425, 429].includes(status) || status >= 500) throw transient();
+    if (status !== 200 && !(offset && (status === 206 || status === 416))) throw downloadFailure();
+    if (response.headers['content-encoding'] && response.headers['content-encoding'] !== 'identity') throw downloadFailure();
+    await checkHeaders(response);
+    // Sample a rolling window so even connections that dribble a few bytes
+    // at a time are replaced. A burst before a long pause ages out.
+    let received = 0;
+    const samples = [{ time: performance.now(), bytes: 0 }];
+    speedTimer = setInterval(() => {
+      const now = performance.now();
+      while (samples.length > 1 && now - samples[1].time >= slowWindowMs) samples.shift();
+      const elapsed = now - samples[0].time;
+      if (elapsed >= slowWindowMs && received - samples[0].bytes < 1024 * elapsed / 1000) timeout();
+      samples.push({ time: now, bytes: received });
+    }, Math.min(1000, slowWindowMs));
+    for await (const chunk of response) {
+      attempt.signal.throwIfAborted();
+      received += chunk.length;
+      yield chunk;
+    }
+    attempt.signal.throwIfAborted();
+  } catch (error) {
+    attempt.signal.throwIfAborted();
+    // The agent reports a CONNECT EOF without an errno. Invalid certificates,
+    // denied proxy credentials and invalid release data are terminal errors.
+    if (retryableTransport.has(error.code) || error.message === 'Proxy connection ended before receiving CONNECT response') throw transient();
+    throw error;
+  } finally {
+    clearTimeout(connectTimer);
+    clearInterval(speedTimer);
+    signal.removeEventListener('abort', stop);
+    response?.destroy();
+    attempt.abort();
+    agent?.destroy();
+  }
+}
+
+function metadata(context, relative, limit, report = context.report) {
+  const { signal, retryBaseMs } = context;
+  return retry(signal, report, () => ({ phase: 'metadata' }), async () => {
+    const chunks = [];
+    let length = 0;
+    for await (const chunk of requestChunks(context, relative, 0, response => {
+      if (Number(response.headers['content-length']) > limit) throw integrityFailure();
+    })) {
+      length += chunk.length;
+      if (length > limit) throw integrityFailure();
+      chunks.push(chunk);
+    }
+    return Buffer.concat(chunks).toString('utf8');
+  }, retryBaseMs);
+}
+
+async function manifestFor(context, version, target, report = context.report) {
+  const json = await metadata(context, `${version}/manifest.json`, 128 * 1024, report);
+  let manifest;
+  try { manifest = JSON.parse(json); }
+  catch { throw integrityFailure(); }
+  const entry = manifest?.platforms?.[target];
+  if (manifest?.version !== version || entry?.binary !== 'claude' || !/^[a-f0-9]{64}$/.test(entry?.checksum)
+    || !Number.isSafeInteger(entry.size) || entry.size <= 0 || entry.size > MAX_BINARY) throw integrityFailure();
+  return { version, size: entry.size, checksum: entry.checksum };
+}
+
+async function releaseFor(context, target) {
+  const version = (await metadata(context, 'latest', 256)).trim();
+  if (version.length > 80 || !VERSION.test(version)) throw integrityFailure();
+  return manifestFor(context, version, target);
+}
+
+async function hashCopy(filename, expected, size, signal) {
+  const handle = await open(filename, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  try {
+    const info = await handle.stat();
+    if (!info.isFile() || info.dev !== expected.dev || info.ino !== expected.ino || info.size !== size)
+      throw integrityFailure();
+    const hash = createHash('sha256');
+    for await (const chunk of handle.createReadStream({ autoClose: false })) {
+      signal.throwIfAborted();
+      hash.update(chunk);
+    }
+    return hash.digest('hex');
+  } finally { await handle.close(); }
+}
+
+async function tryReuseSeed(context, seed, destination, target, verifySignature) {
+  const version = seed?.version;
+  if (typeof version !== 'string' || !VERSION.test(version)
+    || typeof seed?.path !== 'string' || !path.isAbsolute(seed.path) || /[\0\r\n]/.test(seed.path)) return null;
+  let ownedCopy;
+  try {
+    const entry = await manifestFor(context, version, target, update => {
+      if (update.phase === 'retrying') context.report(update);
+    });
+    context.report({ phase: 'reusing', version });
+    context.signal.throwIfAborted();
+    await copyFile(seed.path, destination, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE);
+    ownedCopy = await lstat(destination);
+    context.signal.throwIfAborted();
+    if (!ownedCopy.isFile() || ownedCopy.isSymbolicLink() || ownedCopy.size !== entry.size)
+      throw integrityFailure();
+    if (await hashCopy(destination, ownedCopy, entry.size, context.signal) !== entry.checksum)
+      throw integrityFailure();
+    context.signal.throwIfAborted();
+    await verifySignature(destination, { signal: context.signal });
+    context.signal.throwIfAborted();
+    return { version, checksum: entry.checksum, size: entry.size, reused: true };
+  } catch (error) {
+    if (ownedCopy) await removeOwned(destination, ownedCopy);
+    if (context.signal.aborted) throw context.signal.reason;
+    if (error?.code === 'CLAUDE_CODE_DOWNLOAD_CANCELLED' || error?.code === 'CLAUDE_CODE_DOWNLOAD_TIMEOUT') throw error;
+    return null;
+  }
+}
+
+async function checkDirectory(directory) {
+  const info = await lstat(directory);
+  if (!info.isDirectory() || info.mode & 0o022 || (process.getuid && info.uid !== process.getuid())
+    || await realpath(directory) !== directory) throw downloadFailure();
+}
+
+const createFlags = constants.O_RDWR | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0);
+async function openPartial(filename) {
+  try { return await open(filename, createFlags, 0o600); }
+  catch (error) { if (error.code !== 'EEXIST') throw error; }
+  const before = await lstat(filename);
+  if (!before.isFile() || before.nlink !== 1 || (before.mode & 0o777) !== 0o600
+    || (process.getuid && before.uid !== process.getuid())) throw downloadFailure();
+  const file = await open(filename, constants.O_RDWR | (constants.O_NOFOLLOW ?? 0) | constants.O_NONBLOCK);
+  try {
+    const current = await file.stat();
+    if (current.dev !== before.dev || current.ino !== before.ino || current.nlink !== 1) throw downloadFailure();
+    return file;
+  } catch (error) { await file.close(); throw error; }
+}
+
+async function removeOwned(filename, owned) {
+  const current = await lstat(filename).catch(error => {
+    if (error.code !== 'ENOENT') throw error;
+  });
+  if (current?.isFile() && current.dev === owned.dev && current.ino === owned.ino) await rm(filename);
+}
+
+async function writeChunk(file, chunk, position) {
+  let offset = 0;
+  while (offset < chunk.length) {
+    const { bytesWritten } = await file.write(chunk, offset, chunk.length - offset, position + offset);
+    if (!bytesWritten) throw downloadFailure();
+    offset += bytesWritten;
+  }
+}
+
+// Read back exactly the bytes being verified, including a previous launch's
+// prefix. Never publish a previously opened cache inode as an executable.
+async function verifiedBytes(file, stage, release, signal) {
+  const hash = createHash('sha256');
+  let length = 0;
+  for await (const chunk of file.createReadStream({ start: 0, autoClose: false })) {
+    signal.throwIfAborted();
+    if (length + chunk.length > release.size) throw integrityFailure();
+    hash.update(chunk);
+    if (file !== stage) await writeChunk(stage, chunk, length);
+    length += chunk.length;
+  }
+  return length === release.size && hash.digest('hex') === release.checksum;
+}
+
+async function downloadBinary(context, relative, file, stage, release) {
+  const { signal, report, retryBaseMs } = context;
+  const { version, size } = release;
+  let receivedBytes = (await file.stat()).size;
+  const progress = () => ({ phase: 'downloading', version, receivedBytes, totalBytes: size });
+  async function restart() {
+    await file.truncate(0);
+    if (file !== stage) await stage.truncate(0);
+    receivedBytes = 0;
+  }
+  if (receivedBytes > size) await restart();
+  await retry(signal, report, progress, async () => {
+    let resumed = receivedBytes > 0;
+    if (receivedBytes < size) {
+      let lastProgress = 0;
+      const checkHeaders = async response => {
+        if (response.statusCode === 416) {
+          await restart();
+          throw transient();
+        }
+        if (response.statusCode === 206) {
+          // An open-ended range must return exactly the requested suffix.
+          if (response.headers['content-range'] !== `bytes ${receivedBytes}-${size - 1}/${size}`) throw integrityFailure();
+        } else if (resumed) {
+          // The server ignored Range. Use this full response from byte zero.
+          await restart();
+          resumed = false;
+          report(progress());
+        }
+        const length = response.headers['content-length'];
+        if (length !== undefined && (!/^\d+$/.test(length) || Number(length) !== size - receivedBytes)) throw integrityFailure();
+      };
+      for await (const chunk of requestChunks(context, relative, receivedBytes, checkHeaders)) {
+        signal.throwIfAborted();
+        if (receivedBytes + chunk.length > size) throw integrityFailure();
+        await writeChunk(file, chunk, receivedBytes);
+        receivedBytes += chunk.length;
+        if (Date.now() - lastProgress >= 250 || receivedBytes === size) {
+          lastProgress = Date.now();
+          report(progress());
+        }
+      }
+    }
+    signal.throwIfAborted();
+    if (receivedBytes !== size) throw integrityFailure();
+    if (!await verifiedBytes(file, stage, release, signal)) {
+      if (!resumed) throw integrityFailure();
+      // A stale or damaged prefix can only be repaired by a full re-fetch.
+      await restart();
+      throw transient();
+    }
+  }, retryBaseMs);
+}
+
 /** Trusted native test seams only. No endpoint/TLS options are accepted by IPC. */
 export function createClaudeNativeDownloader({ baseURL = CLAUDE_RELEASE_BASE, tlsOptions = {}, verifySignature = verifyMacSignature,
-  deadlineMs = 10 * 60 * 1000 } = {}) {
+  deadlineMs, connectTimeoutMs = 15_000, slowWindowMs = 30_000, retryBaseMs = 2000 } = {}) {
   const base = new URL(baseURL);
-  if (base.protocol !== 'https:' || base.username || base.password || base.search || base.hash || !base.pathname.endsWith('/')) throw failure('CLAUDE_CODE_DOWNLOAD_FAILED');
-  return async function download({ destination, proxyUrl, signal, onProgress, platform = process.platform, arch = process.arch, seeds = [] }) {
+  if (base.protocol !== 'https:' || base.username || base.password || base.search || base.hash || !base.pathname.endsWith('/')) throw downloadFailure();
+  return async function download({ destination, resumeDirectory, proxyUrl, signal, onProgress, platform = process.platform, arch = process.arch, seeds = [] }) {
     // Dedicated terminals currently have native acceptance on macOS. Avoid
     // downloading an unverified executable/installer for another platform.
     if (platform !== 'darwin' || !['arm64', 'x64'].includes(arch)) throw failure('CLAUDE_CODE_PLATFORM_UNSUPPORTED');
@@ -50,129 +324,55 @@ export function createClaudeNativeDownloader({ baseURL = CLAUDE_RELEASE_BASE, tl
     const controller = new AbortController();
     const cancelled = () => controller.abort(failure('CLAUDE_CODE_DOWNLOAD_CANCELLED'));
     signal?.addEventListener('abort', cancelled, { once: true });
-    const timeout = setTimeout(() => controller.abort(failure('CLAUDE_CODE_DOWNLOAD_TIMEOUT')), deadlineMs);
-    let agent, file, owned, complete = false;
-    const report = update => { try { onProgress?.(update); } catch { /* UI listeners never change installation authority. */ } };
-    const check = () => { if (controller.signal.aborted) throw controller.signal.reason; };
-    const responseFor = url => new Promise((resolve, reject) => {
-      check();
-      // https.request does not follow redirects. All responses must be 200;
-      // a CDN migration needs an explicit reviewed allowlist change.
-      const request = https.request(url, { method: 'GET', agent, ...tlsOptions, rejectUnauthorized: true,
-        signal: controller.signal, headers: { Accept: '*/*', 'Accept-Encoding': 'identity', 'User-Agent': 'Envara (Claude native installer)' } }, response => {
-        if (response.statusCode !== 200 || (response.headers['content-encoding'] && response.headers['content-encoding'] !== 'identity')) {
-          response.destroy(); reject(failure('CLAUDE_CODE_DOWNLOAD_FAILED')); return;
-        }
-        resolve(response);
-      });
-      request.setTimeout(60000, () => controller.abort(failure('CLAUDE_CODE_DOWNLOAD_TIMEOUT')));
-      request.once('error', () => reject(controller.signal.aborted ? controller.signal.reason : failure('CLAUDE_CODE_DOWNLOAD_FAILED')));
-      request.end();
-    });
-    const metadata = async (relative, limit) => {
-      const response = await responseFor(new URL(relative, base));
-      if (Number(response.headers['content-length']) > limit) { response.destroy(); throw failure('CLAUDE_CODE_DOWNLOAD_INTEGRITY_FAILED'); }
-      const chunks = []; let length = 0;
-      for await (const chunk of response) {
-        check(); length += chunk.length;
-        if (length > limit) { response.destroy(); throw failure('CLAUDE_CODE_DOWNLOAD_INTEGRITY_FAILED'); }
-        chunks.push(chunk);
-      }
-      return Buffer.concat(chunks).toString('utf8');
-    };
-    const manifestEntry = async version => {
-      let manifest;
-      try { manifest = JSON.parse(await metadata(`${version}/manifest.json`, 128 * 1024)); }
-      catch (error) { if (error.code?.startsWith('CLAUDE_CODE_')) throw error; throw failure('CLAUDE_CODE_DOWNLOAD_INTEGRITY_FAILED'); }
-      const target = `${platform}-${arch}`, entry = manifest?.platforms?.[target];
-      if (manifest?.version !== version || entry?.binary !== 'claude' || !/^[a-f0-9]{64}$/.test(entry?.checksum)
-        || !Number.isSafeInteger(entry?.size) || entry.size <= 0 || entry.size > MAX_BINARY) throw failure('CLAUDE_CODE_DOWNLOAD_INTEGRITY_FAILED');
-      return entry;
-    };
-    const removeOwned = async candidate => {
-      if (!candidate) return;
-      const current = await lstat(destination).catch(() => null);
-      if (current?.isFile() && current.dev === candidate.dev && current.ino === candidate.ino) await rm(destination);
-    };
-    const hashCopy = async (filename, expected, size) => {
-      const handle = await open(filename, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
-      try {
-        const info = await handle.stat();
-        if (!info.isFile() || info.dev !== expected.dev || info.ino !== expected.ino || info.size !== size)
-          throw failure('CLAUDE_CODE_DOWNLOAD_INTEGRITY_FAILED');
-        const hash = createHash('sha256');
-        for await (const chunk of handle.createReadStream({ autoClose: false })) { check(); hash.update(chunk); }
-        return hash.digest('hex');
-      } finally { await handle.close(); }
-    };
+    // Only test harnesses supply a whole-job deadline. Slow downloads have no time limit.
+    const deadline = deadlineMs && setTimeout(() => controller.abort(failure('CLAUDE_CODE_DOWNLOAD_TIMEOUT')), deadlineMs);
+    const report = update => { try { onProgress?.(update); } catch { /* Progress is informational. */ } };
+    const context = { signal: controller.signal, proxyUrl, base, tlsOptions, connectTimeoutMs, slowWindowMs, retryBaseMs, report };
+    let stage, owned, partial, partialInfo, cachePath, complete = false;
     try {
-      agent = proxyAgent(proxyUrl, controller.signal);
-      if (typeof destination !== 'string' || !path.isAbsolute(destination) || /[\0\r\n]/.test(destination)) throw failure('CLAUDE_CODE_DOWNLOAD_FAILED');
-      const parent = path.dirname(destination), info = await lstat(parent);
-      if (!info.isDirectory() || info.isSymbolicLink() || info.mode & 0o022 || await realpath(parent) !== parent) throw failure('CLAUDE_CODE_DOWNLOAD_FAILED');
+      if (typeof destination !== 'string' || !path.isAbsolute(destination) || /[\0\r\n]/.test(destination)) throw downloadFailure();
+      const parent = path.dirname(destination);
+      await checkDirectory(parent);
+      const target = `${platform}-${arch}`;
       for (const seed of (Array.isArray(seeds) ? seeds.slice(0, 3) : [])) {
-        const version = seed?.version;
-        if (typeof version !== 'string' || !VERSION.test(version)
-          || typeof seed?.path !== 'string' || !path.isAbsolute(seed.path) || /[\0\r\n]/.test(seed.path)) continue;
-        let ownedCopy;
-        try {
-          const entry = await manifestEntry(version);
-          report({ phase: 'reusing', version });
-          check();
-          await copyFile(seed.path, destination, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE);
-          ownedCopy = await lstat(destination);
-          check();
-          if (!ownedCopy.isFile() || ownedCopy.isSymbolicLink() || ownedCopy.size !== entry.size)
-            throw failure('CLAUDE_CODE_DOWNLOAD_INTEGRITY_FAILED');
-          if (await hashCopy(destination, ownedCopy, entry.size) !== entry.checksum)
-            throw failure('CLAUDE_CODE_DOWNLOAD_INTEGRITY_FAILED');
-          check();
-          await verifySignature(destination, { signal: controller.signal }); check();
+        const reused = await tryReuseSeed(context, seed, destination, target, verifySignature);
+        if (reused) {
           complete = true;
-          return { version, checksum: entry.checksum, size: entry.size, reused: true };
-        } catch (error) {
-          await removeOwned(ownedCopy);
-          if (controller.signal.aborted) throw controller.signal.reason;
-          if (error?.code === 'CLAUDE_CODE_DOWNLOAD_CANCELLED' || error?.code === 'CLAUDE_CODE_DOWNLOAD_TIMEOUT') throw error;
+          return reused;
         }
       }
-      report({ phase: 'metadata' });
-      const version = (await metadata('latest', 256)).trim();
-      if (version.length > 80 || !VERSION.test(version)) throw failure('CLAUDE_CODE_DOWNLOAD_INTEGRITY_FAILED');
-      const entry = await manifestEntry(version);
-      check();
-      const target = `${platform}-${arch}`;
-      file = await open(destination, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0), 0o600);
-      owned = await file.stat();
-      const response = await responseFor(new URL(`${version}/${target}/claude`, base));
-      if (response.headers['content-length'] !== undefined && (!/^\d+$/.test(response.headers['content-length']) || Number(response.headers['content-length']) !== entry.size)) {
-        response.destroy(); throw failure('CLAUDE_CODE_DOWNLOAD_INTEGRITY_FAILED');
+      const release = await releaseFor(context, target);
+      context.signal.throwIfAborted();
+      stage = await open(destination, createFlags, 0o600);
+      owned = await stage.stat();
+      if (resumeDirectory) {
+        if (resumeDirectory !== path.dirname(parent)) throw downloadFailure();
+        await checkDirectory(resumeDirectory);
+        cachePath = path.join(resumeDirectory, `.envara-${target}-${release.checksum}.part`);
+        partial = await openPartial(cachePath);
+        partialInfo = await partial.stat();
       }
-      const hash = createHash('sha256'); let receivedBytes = 0, lastProgress = 0;
-      report({ phase: 'downloading', version, receivedBytes, totalBytes: entry.size });
-      for await (const chunk of response) {
-        check(); receivedBytes += chunk.length;
-        if (receivedBytes > entry.size) { response.destroy(); throw failure('CLAUDE_CODE_DOWNLOAD_INTEGRITY_FAILED'); }
-        hash.update(chunk);
-        let offset = 0;
-        while (offset < chunk.length) { const { bytesWritten } = await file.write(chunk, offset, chunk.length - offset); offset += bytesWritten; }
-        if (Date.now() - lastProgress >= 250 || receivedBytes === entry.size) { lastProgress = Date.now(); report({ phase: 'downloading', version, receivedBytes, totalBytes: entry.size }); }
-      }
-      check();
-      if (receivedBytes !== entry.size || hash.digest('hex') !== entry.checksum) throw failure('CLAUDE_CODE_DOWNLOAD_INTEGRITY_FAILED');
-      await file.sync(); await file.close(); file = null;
-      report({ phase: 'verifying', version, receivedBytes, totalBytes: entry.size });
-      await verifySignature(destination, { signal: controller.signal }); check();
+      await downloadBinary(context, `${release.version}/${target}/claude`, partial ?? stage, stage, release);
+      await stage.sync();
+      await stage.close();
+      stage = null;
+      context.signal.throwIfAborted();
+      report({ phase: 'verifying', version: release.version, receivedBytes: release.size, totalBytes: release.size });
+      await verifySignature(destination, { signal: context.signal });
+      context.signal.throwIfAborted();
       complete = true;
-      return { version, checksum: entry.checksum, size: entry.size };
+      return release;
     } catch (error) {
-      if (controller.signal.aborted) throw controller.signal.reason;
+      context.signal.throwIfAborted();
       if (error.code?.startsWith('CLAUDE_CODE_')) throw error;
-      throw failure('CLAUDE_CODE_DOWNLOAD_FAILED');
+      throw downloadFailure();
     } finally {
-      clearTimeout(timeout); signal?.removeEventListener('abort', cancelled);
-      controller.abort(); agent?.destroy(); await file?.close();
-      if (!complete && owned) await removeOwned(owned);
+      clearTimeout(deadline);
+      signal?.removeEventListener('abort', cancelled);
+      await stage?.close();
+      await partial?.close();
+      if (!complete && owned) await removeOwned(destination, owned);
+      if (partialInfo && (complete || !controller.signal.aborted)) await removeOwned(cachePath, partialInfo);
     }
   };
 }
