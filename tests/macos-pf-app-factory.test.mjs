@@ -223,7 +223,7 @@ test('factory authority uses a private durable journal, immutable original descr
   assert.match(source, /mode_is_live\(mode\)&&!f->staged&&envara_app_scope_gid_absent/);
   /* The profile selects the live mode from the registered snapshot only. */
   assert.match(source, /static EnvaraPFProductionMode live_mode\(const struct envara_app_native_factory \*f\)/);
-  assert.match(source, /f->notion_front\?ENVARA_PF_PRODUCTION_FRONT:ENVARA_PF_PRODUCTION_ROUTED/);
+  assert.match(source, /return ENVARA_PF_PRODUCTION_ROUTED;/);
   assert.match(source, /guard->verify_resume=verify_resume/);
   assert.match(source, /SecCodeCopyGuestWithAttributes/);
   assert.match(source, /p\.kp_eproc\.e_ucred\.cr_ngroups!=1/);

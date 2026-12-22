@@ -248,6 +248,50 @@ test('lost owned PF release reply can only reconcile disabled state and never re
     assert.deepEqual(calls, [['-X', '123']]);
   }
 });
+
+test('coexistence release confirms only an issued -X while external PF stays enabled', async () => {
+  const runId = randomUUID(), executor = new MacOSPFExecutor(), calls = [];
+  executor.rootHookLease = leaseFor(runId);
+  executor.inspectOwnedRootHook = async () => ({ originalRootCompatible: true, ownedRootHookVerified: true, priorAnchorsCompatible: true,
+    pfDisabled: false, pfCoexistence: true });
+  executor.command = async (executable, argv) => { calls.push([executable, ...argv]);
+    if (argv[0] === '-ss') return { stdout: 'en0 tcp 192.0.2.1:1234 -> 192.0.2.2:443 ESTABLISHED:ESTABLISHED\n', stderr: '' };
+    if (argv[0] === '-E') return { stdout: '', stderr: 'Token : 123\n' };
+    if (argv[0] === '-X') return { stdout: '', stderr: '' };
+    throw new Error(`unexpected ${argv.join(' ')}`);
+  };
+  executor.readHookStatus = async () => ({ readOnly: true, pfDisabled: false, pfCoexistence: true,
+    originalRootCompatible: true, foreignRootRuleset: false });
+  await executor.enableOwnedReference();
+  assert.equal(executor.pfCoexistence, true);
+  await executor.releaseOwnedReference();
+  await executor.confirmOwnedReferenceReleased();
+  assert.equal(executor.pfToken, null); assert.equal(executor.pfReferenceReleased, true);
+  assert.deepEqual(calls.map(call => call[1]), ['-ss', '-E', '-X']);
+  assert.ok(calls.every(call => call[1] !== '-d'));
+});
+
+test('coexistence cannot reconcile a lost -X reply from an externally enabled PF', async () => {
+  const executor = new MacOSPFExecutor(), calls = [];
+  executor.rootHookLease = leaseFor(randomUUID()); executor.pfCoexistence = true;
+  executor.pfToken = '123'; executor.pfReferenceMutationAttempted = true;
+  executor.command = async (executable, argv) => { calls.push(argv); throw new Error('lost reply'); };
+  executor.readHookStatus = async () => ({ pfDisabled: false, pfCoexistence: true, originalRootCompatible: true, foreignRootRuleset: false });
+  await assert.rejects(executor.releaseOwnedReference());
+  await assert.rejects(executor.releaseOwnedReference());
+  assert.equal(executor.pfToken, '123'); assert.equal(executor.pfReferenceReleased, false);
+  assert.deepEqual(calls, [['-X', '123']]);
+});
+
+test('coexistence release confirmation rejects a foreign root even after -X succeeded', async () => {
+  const executor = new MacOSPFExecutor(), runId = randomUUID();
+  executor.rootHookLease = leaseFor(runId); executor.pfCoexistence = true;
+  executor.pfReferenceReleaseAttempted = true; executor.pfReferenceReleased = true;
+  executor.readHookStatus = async () => ({ readOnly: true, pfDisabled: false, pfCoexistence: false,
+    originalRootCompatible: false, foreignRootRuleset: true });
+  await assert.rejects(executor.confirmOwnedReferenceReleased(), { code: 'APPLICATION_ROUTING_NOT_READY' });
+  assert.equal(executor.pfReferenceReleased, true);
+});
 test('Directory Services cleanup compares the captured GeneratedUID and reconciles only its own attempted deletion', async () => {
   for (const scenario of ['replacement', 'lost-delete', 'absent-no-intent']) {
     const executor = new MacOSPFExecutor(), groupPath = '/Groups/_envara_pf_7100', realm = { gid: 7100, groupPath }, deleted = [];
@@ -281,9 +325,9 @@ test('partial exact registry retirement retries absent own inodes but refuses re
   }
 });
 
-test('readonly loopback coverage requires explicit actual lo0 and rejects skipped groups or unknown flags', async () => {
-  for (const [stdout, expected] of [['all\nlo\nlo0\nen0\n', true], ['en0\nlo0 (skip)\n', false], ['en0\n', false],
-    ['all (skip)\nlo0\n', false], ['lo (skip)\nlo0\n', false]]) {
+test('readonly PF interface coverage permits lo0 (skip) for !lo0 ROUTED mode and rejects skipped all/en/utun or unknown flags', async () => {
+  for (const [stdout, expected] of [['all\nlo\nlo0\nen0\n', true], ['en0\nlo0 (skip)\n', true], ['en0\n', false],
+    ['all (skip)\nlo0\n', false], ['ALL (skip)\nlo0\n', false], ['en (skip)\nlo0\n', false], ['utun (skip)\nlo0\n', false]]) {
     const executor = new MacOSPFExecutor(), calls = [];
     executor.command = async (file, args) => { calls.push({ file, args }); return { stdout }; };
     assert.equal(await executor.inspectLoopbackPF(), expected);
@@ -530,6 +574,27 @@ test('an absent Apple hook is factual while native owned-hook preparation remain
   await controller.shutdown(); await unprivileged.shutdown();
 });
 
+test('coexistence status permits owned hook creation when PF is enabled with a compatible root', async () => {
+  const { executor } = fakeExecutor({ readOnlyStatus: async ({ runId } = {}) => ({ consoleUID: 501,
+    pf: { enabled: true, stockAppleAnchorHook: true, priorAnchorsCompatible: true, fixtureEgressSkipVerified: true },
+    ownedRootHook: { ...hookPreflight(), canCreateOwnedHook: Boolean(runId), pfDisabled: false, pfCoexistence: true, foreignRootRuleset: false },
+    exactStateCleanupSupported: true, fixtureOperations: ['realm-identities'] }) });
+  const controller = controllerFor(executor), status = await controller.status({ runId: randomUUID() });
+  assert.equal(status.ownedRootHookCanCreate, true); assert.equal(status.pfCoexistence, true); assert.equal(status.foreignRootRuleset, false);
+  await controller.shutdown();
+});
+
+test('status exposes a foreign root ruleset while refusing owned hook creation', async () => {
+  const { executor } = fakeExecutor({ readOnlyStatus: async ({ runId } = {}) => ({ consoleUID: 501,
+    pf: { enabled: true, priorAnchorsCompatible: false },
+    ownedRootHook: { ...hookPreflight(), canCreateOwnedHook: Boolean(runId), pfDisabled: false, pfCoexistence: false,
+      foreignRootRuleset: true, originalRootCompatible: false, priorAnchorsCompatible: false },
+    exactStateCleanupSupported: true, fixtureOperations: ['realm-identities'] }) });
+  const controller = controllerFor(executor), status = await controller.status({ runId: randomUUID() });
+  assert.equal(status.ownedRootHookCanCreate, false); assert.equal(status.pfCoexistence, false); assert.equal(status.foreignRootRuleset, true);
+  await controller.shutdown();
+});
+
 test('owned root leases retain full uint64 tickets and reject forged namespaces, run bindings and extra fields', () => {
   const runId = randomUUID(), lease = leaseFor(runId);
   assert.equal(validatePFRootHookLease(lease, runId).ticket, '1234605616436508552');
@@ -670,6 +735,43 @@ test('PF enable refuses stale baseline states without clearing or enabling anyth
   assert.deepEqual(calls, [{ file: '/sbin/pfctl', args: ['-ss'] }]); assert.equal(executor.pfReferenceMutationAttempted, false);
 });
 
+test('PF enable permits existing foreign states only in coexistence mode and never disables PF', async () => {
+  for (const coexistence of [false, true]) {
+    const executor = new MacOSPFExecutor(); executor.rootHookLease = leaseFor(randomUUID()); const calls = [];
+    executor.inspectOwnedRootHook = async () => ({ originalRootCompatible: true, ownedRootHookVerified: true, priorAnchorsCompatible: true,
+      pfDisabled: !coexistence, pfCoexistence: coexistence });
+    executor.command = async (executable, argv) => { calls.push(argv);
+      if (argv[0] === '-ss') return { stdout: 'en0 tcp 192.0.2.1:1234 -> 192.0.2.2:443 ESTABLISHED:ESTABLISHED\n', stderr: '' };
+      if (argv[0] === '-E') return { stdout: '', stderr: 'Token : 123456\n' };
+      throw new Error(`unexpected ${argv.join(' ')}`);
+    };
+    if (coexistence) {
+      const result = await executor.enableOwnedReference();
+      assert.equal(result.pfCoexistence, true); assert.equal(result.existingForeignPFStatesAbsentBeforeEnable, false);
+      assert.equal(executor.pfToken, '123456'); assert.deepEqual(calls, [['-ss'], ['-E']]);
+      assert.ok(calls.every(argv => argv[0] !== '-d'));
+    } else {
+      await assert.rejects(executor.enableOwnedReference(), { code: 'APPLICATION_ROUTING_NOT_READY' });
+      assert.deepEqual(calls, [['-ss']]); assert.equal(executor.pfReferenceMutationAttempted, false);
+    }
+  }
+});
+
+test('coexistence preparation permits non-empty foreign states while keeping owned cleanup checks', async () => {
+  const { executor } = fakeExecutor({
+    readOnlyStatus: async ({ runId } = {}) => ({ consoleUID: 501,
+      pf: { enabled: true, priorAnchorsCompatible: true, fixtureEgressSkipVerified: true },
+      ownedRootHook: { ...hookPreflight(), canCreateOwnedHook: Boolean(runId), pfDisabled: false, pfCoexistence: true, foreignRootRuleset: false },
+      exactStateCleanupSupported: true, fixtureOperations: ['realm-identities'] }),
+    enableOwnedReference: async () => ({ existingForeignPFStatesAbsentBeforeEnable: false, pfCoexistence: true }) });
+  const controller = controllerFor(executor), input = acceptanceInput();
+  const run = await controller.prepareOwnedFixtures(input);
+  assert.equal(run.existingForeignPFStatesAbsentBeforeEnable, false);
+  const cleanup = await controller.cleanupOwnedFixtures({ runId: input.runId });
+  assert.equal(cleanup.cleanupUncertain, false); assert.equal(cleanup.ownedRootHookRemoved, true); assert.equal(cleanup.originalRootRestored, true);
+  await controller.shutdown();
+});
+
 test('failure after an unknown PF reference never deletes the hook or claims cleanup succeeded', async () => {
   const { executor, logs } = fakeExecutor({ enableOwnedReference: async () => { logs.push('enable-reference-uncertain'); throw new Error(); } });
   const controller = controllerFor(executor), input = acceptanceInput(); await assert.rejects(controller.prepareOwnedFixtures(input));
@@ -788,8 +890,21 @@ test('lost DELETE reply is resolved only by exact retired lease readonly proof a
   }
 });
 
+test('DELETE accepts a compatible restored root while PF stays enabled in either start mode', async () => {
+  for (const pfCoexistence of [true, false, null]) {
+    const runId = randomUUID(), lease = leaseFor(runId), executor = new MacOSPFExecutor();
+    executor.runtimeRunId = runId; executor.rootHookLease = lease; executor.pfCoexistence = pfCoexistence;
+    executor.nativeRootHookRequest = async operation => operation === 'delete-owned-root-hook'
+      ? { ticketSource: 'this-INSERT-return-only', receiptRetired: true }
+      : { ...exactRetiredStatus(lease), pfDisabled: false, pfCoexistence: true, foreignRootRuleset: false };
+    const result = await executor.removeOwnedRootHook(lease);
+    assert.equal(result.ownedRootHookRemoved, true); assert.equal(result.originalRootRestored, true); assert.equal(result.namespaceReclaimed, true);
+  }
+});
+
 test('root absence without durable retirement or matching issued digests never clears a lost DELETE intent', async () => {
-  for (const patch of [{ receiptRetired: false }, { originalRootSHA256: 'c'.repeat(64) }, { namespaceState: 'present', namespaceReclaimed: true }, { pfDisabled: false }]) {
+  for (const patch of [{ receiptRetired: false }, { originalRootSHA256: 'c'.repeat(64) }, { namespaceState: 'present', namespaceReclaimed: true },
+    { originalRootCompatible: false }, { foreignRootRuleset: true }]) {
     const runId = randomUUID(), lease = leaseFor(runId), executor = new MacOSPFExecutor(), operations = [];
     executor.runtimeRunId = runId; executor.rootHookLease = lease;
     executor.nativeRootHookRequest = async operation => { operations.push(operation); if (operation === 'delete-owned-root-hook') throw new Error(); return { ...exactRetiredStatus(lease), ...patch }; };
@@ -924,7 +1039,8 @@ function sequentialHost(executor) {
     lostInsert: false, lostRelease: false, releaseApplied: false, lostDelete: false, keepGroup: false };
   const status = lease => {
     const base = { readOnly: true, priorAnchorsCompatible: true, priorRootDerivedAnchorCount: 7, priorRulesetCountsSHA256: 'c'.repeat(64),
-      originalRootSHA256: lease.rootBeforeSHA256, originalRootTextSHA256: lease.rootBeforeTextSHA256, pinsVerified: true, pfDisabled: host.tokens.size === 0 };
+      originalRootCompatible: true, foreignRootRuleset: false, originalRootSHA256: lease.rootBeforeSHA256,
+      originalRootTextSHA256: lease.rootBeforeTextSHA256, pinsVerified: true, pfDisabled: host.tokens.size === 0 };
     if (host.hook?.leaseId === lease.leaseId) return { ...base, ownedRootHookVerified: true, originalRootCompatible: true };
     const state = host.retired.get(lease.leaseId) ?? 'absent';
     return { ...base, ownedRootHookRemoved: true, originalRootRestored: true, receiptRetired: true, namespaceState: state,

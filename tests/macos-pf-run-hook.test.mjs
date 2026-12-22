@@ -44,6 +44,7 @@ const harness = String.raw`
 #include <stdio.h>
 #include <limits.h>
 static char fixture_rule_hash[65],fixture_text_hash[65],fixture_rules[2048],fixture_root[PATH_MAX];
+static int fixture_pf_mode=1,fixture_pf_calls,fixture_pf_flip_at,fixture_pf_other=2,fixture_prior_count,fixture_foreign_root;
 static int fixture_open(const char *path,int flags,...);
 static int fixture_ioctl(int fd,unsigned long operation,...);
 static uid_t fixture_zero_uid(void) { return 0; }
@@ -87,13 +88,14 @@ static int fixture_ioctl(int fd,unsigned long operation,...) {
     if(strstr(request->anchor,"root.v1") || strstr(request->anchor_call,"root.v1")) fixture_old_touched++;
     if(operation==ENVARA_PF_HOOK_GET_RULES) {
         if(!request->anchor[0]) { request->nr=request->rule.action?0:7+(unsigned)fixture_live; request->ticket=fixture_revision; return 0; }
-        if(!strncmp(request->anchor,"original-",9)) { request->nr=0; request->ticket=20; return 0; }
+        if(!strncmp(request->anchor,"original-",9)) { request->nr=(uint32_t)fixture_prior_count; request->ticket=20; return 0; }
         if(!strcmp(request->anchor,fixture_selected) && fixture_namespace) { request->nr=0; request->ticket=30; return 0; }
         errno=EINVAL; return -1;
     }
     if(operation==ENVARA_PF_HOOK_GET_RULE) {
         uint32_t index=request->nr; require(index<7+(unsigned)fixture_live);
         *request=index<7?fixture_original.rows[index]:fixture_hook;
+        if(fixture_foreign_root && index==0) strcpy(request->anchor_call,"foreign-root");
         request->nr=request->rule.nr=index; request->ticket=fixture_revision; return 0;
     }
     if(operation==ENVARA_PF_HOOK_INSERT) {
@@ -142,6 +144,9 @@ int main(int argc,char **argv) {
     root_hash(&fixture_original,7); strcpy(fixture_rule_hash,fixture_original.canonical); hook_hash(fixture_rules,text_length,fixture_text_hash);
     const char *one="00112233-4455-4677-8899-aabbccddeeff",*two="11223344-5566-4788-99aa-bbccddeeff00";
     const char *three="22334455-6677-4899-aabb-ccddeeff0011",*four="33445566-7788-49aa-abcc-ddeeff001122";
+    const char *five="44556677-8899-4aab-bbcc-ddeeff001122",*six="55667788-99aa-4bbc-8cdd-eeff00112233";
+    const char *seven="66778899-aabb-4ccd-9dee-ff0011223344",*eight="778899aa-bbcc-4dde-8eff-001122334455";
+    const char *nine="8899aabb-ccdd-4eef-8a00-112233445566",*ten="99aabbcc-ddee-4f00-8b11-223344556677";
     char json[ENVARA_PF_RUN_LEASE_LIMIT+32];
     require(!call("hook-status","{}")); candidate(one); require(!insert(one)); issued(one,json);
     require(!call("delete-owned-root-hook",json) && fixture_deletes==1);
@@ -160,6 +165,26 @@ int main(int argc,char **argv) {
     strcpy(fixture_fault,"delete-intent.json"); fixture_fault_used=0;
     require(call("delete-owned-root-hook",json)==1 && fixture_fault_used && fixture_deletes==2 && fixture_live);
     strcpy(fixture_fault,""); require(call("delete-owned-root-hook",json)==1 && fixture_deletes==2);
+    /* Coexistence and mode-change gates use independent fresh namespaces. */
+    fixture_live=fixture_namespace=0; fixture_revision++;
+    int before_inserts=fixture_inserts,before_deletes=fixture_deletes;
+    fixture_pf_mode=PF_STATUS_DISABLED; fixture_pf_other=PF_STATUS_ENABLED; fixture_pf_flip_at=2; fixture_pf_calls=0; fixture_prior_count=0;
+    require(insert(five)==1 && fixture_inserts==before_inserts && fixture_deletes==before_deletes && !fixture_live);
+    fixture_pf_mode=PF_STATUS_ENABLED; fixture_pf_other=PF_STATUS_DISABLED; fixture_pf_flip_at=2; fixture_pf_calls=0; fixture_prior_count=2;
+    require(insert(six)==1 && fixture_inserts==before_inserts && fixture_deletes==before_deletes && !fixture_live);
+    fixture_pf_flip_at=0; fixture_pf_mode=PF_STATUS_ENABLED; fixture_prior_count=2; fixture_foreign_root=1;
+    candidate(seven); require(insert(seven)==1 && fixture_inserts==before_inserts && fixture_deletes==before_deletes && !fixture_live);
+    fixture_foreign_root=0;
+    candidate(eight); fixture_pf_calls=0;
+    require(!insert(eight) && fixture_inserts==before_inserts+1 && fixture_live);
+    candidate(eight);
+    issued(eight,json); require(!call("delete-owned-root-hook",json) && fixture_deletes==before_deletes+1 && !fixture_live);
+    fixture_pf_mode=PF_STATUS_DISABLED; fixture_prior_count=0; fixture_pf_calls=0;
+    require(!insert(nine) && fixture_inserts==before_inserts+2 && fixture_live);
+    issued(nine,json); fixture_pf_mode=PF_STATUS_ENABLED; fixture_prior_count=3; fixture_pf_calls=0;
+    require(!call("delete-owned-root-hook",json) && fixture_deletes==before_deletes+2 && !fixture_live);
+    fixture_pf_mode=PF_STATUS_DISABLED; fixture_prior_count=1; fixture_pf_calls=0;
+    candidate(ten); require(insert(ten)==1 && fixture_inserts==before_inserts+2 && fixture_deletes==before_deletes+2 && !fixture_live);
     require(!fixture_old_touched); return 0;
 }
 `;
@@ -175,7 +200,7 @@ test('fresh run native lifecycle burns names, durably gates one DELETE and prese
         .replace(/^#define ROOT_TEXT_HASH .*$/m, '#define ROOT_TEXT_HASH fixture_text_hash');
       mock = replaceFunction(mock, 'pins_verified', 'return 1;');
       mock = replaceFunction(mock, 'fixed_pfctl', '(void)mode; strcpy(output,fixture_rules); return 1;');
-      mock = replaceFunction(mock, 'pf_disabled', 'return 1;');
+      mock = replaceFunction(mock, 'pf_status', 'fixture_pf_calls++; if(fixture_pf_flip_at && fixture_pf_calls==fixture_pf_flip_at) return fixture_pf_other; return fixture_pf_mode;');
       await writeFile(path.join(temporary, 'mock-hook.c'), mock);
       await writeFile(path.join(temporary, 'fixture.c'), harness);
       const common = ['-std=c11', '-O1', '-Wall', '-Wextra', '-Werror', '-DENVARA_PF_RUN_LEDGER_INERT', '-I', directory];
@@ -197,6 +222,31 @@ test('fresh run native lifecycle burns names, durably gates one DELETE and prese
       assert.equal(responses[12].reason, 'INSERT_UNCONFIRMED_OWN_ROLLBACK_REFUSED');
       assert.equal(responses[13].receiptRetired, false); assert.equal(responses[13].ownedRootHookVerified, true);
       assert.equal(responses[15].reason, 'OWNED_HOOK_DELETE_INTENT_REQUIRED'); assert.equal(responses[16].ok, false);
+      assert.equal(responses.length, 29);
+      assert.equal(responses[17].reason, 'PF_CHANGED_OR_PARENT_ENDED_BEFORE_INSERT');
+      assert.equal(responses[18].reason, 'PF_CHANGED_OR_PARENT_ENDED_BEFORE_INSERT');
+      assert.equal(responses[19].foreignRootRuleset, true); assert.equal(responses[19].originalRootCompatible, false);
+      assert.equal(responses[19].pfCoexistence, false); assert.equal(responses[19].canCreateOwnedHook, false);
+      assert.equal(responses[20].reason, 'OWNED_HOOK_PREFLIGHT_REQUIRED'); assert.equal(responses[20].foreignRootRuleset, true);
+      assert.equal(responses[21].pfCoexistence, true); assert.equal(responses[21].foreignRootRuleset, false);
+      assert.equal(responses[21].priorAnchorsCompatible, true); assert.equal(responses[21].canCreateOwnedHook, true);
+      assert.match(responses[21].priorRulesetCountsSHA256, /^[0-9a-f]{64}$/);
+      assert.notEqual(responses[21].priorRulesetCountsSHA256, responses[0].priorRulesetCountsSHA256);
+      assert.equal(responses[22].ok, true); assert.equal(responses[22].hookInstalled, true);
+      assert.equal(responses[22].pfDisabled, false); assert.equal(responses[22].pfCoexistence, true);
+      assert.equal(responses[22].priorAnchorsCompatible, true);
+      assert.equal(responses[23].originalRootCompatible, false); assert.equal(responses[23].foreignRootRuleset, false);
+      assert.equal(responses[23].pfCoexistence, false);
+      assert.equal(responses[24].ok, true); assert.equal(responses[24].ownedRootHookRemoved, true);
+      assert.equal(responses[24].pfDisabled, false); assert.equal(responses[24].pfCoexistence, true);
+      assert.equal(responses[25].ok, true); assert.equal(responses[25].pfDisabled, true); assert.equal(responses[25].pfCoexistence, false);
+      assert.equal(responses[26].ok, true); assert.equal(responses[26].ownedRootHookRemoved, true);
+      assert.equal(responses[26].pfDisabled, false); assert.equal(responses[26].pfCoexistence, true);
+      assert.equal(responses[27].ok, true); assert.equal(responses[27].pfDisabled, true);
+      assert.equal(responses[27].pfCoexistence, false); assert.equal(responses[27].priorAnchorsCompatible, false);
+      assert.equal(responses[27].canCreateOwnedHook, false);
+      assert.equal(responses[28].reason, 'OWNED_HOOK_PREFLIGHT_REQUIRED');
+      assert.equal(responses[28].priorAnchorsCompatible, false); assert.equal(responses[28].canCreateOwnedHook, false);
       for (const response of responses) { assert.equal(response.ready, false); assert.equal(response.productionReady, false); assert.equal(response.protected, false); }
     } finally { await rm(temporary, { recursive: true, force: true }); }
   });

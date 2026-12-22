@@ -241,6 +241,45 @@ exit is reported separately from scope quiescence. `protected_ready` and
 `scope_quiescent` remain false in all fixture states.
 Wait status is cached and returned consistently on repeated terminal polls.
 
+## PF coexistence mode
+
+The owned root hook supports two explicit modes without changing the INSERT
+position or touching another product's rules:
+
+- **Strict mode (PF Disabled):** unchanged. INSERT requires the stock root and
+  empty external anchor/ruleset counts. The controller's strict-mode check for
+  existing external PF states stays outside the hook.
+- **Coexistence mode (PF Enabled with the stock root still compatible):** PF may
+  already be enabled by another product such as VM shared networking /
+  Internet Sharing. External root-derived anchor rules may be non-empty, but
+  all 47 prior ruleset counts (each of the seven root-derived anchors across
+  filter/scrub/NAT/BINAT/RDR/dummynet, plus the five non-filter root classes)
+  must be read completely and stably and hashed into
+  `priorRulesetCountsSHA256`. Existing external states need not be empty.
+
+Both modes retain pins, a readable and stock-compatible root, an absent or
+empty Envara run leaf, ledger state, no Envara old hook, and exact lease/ticket
+checks. The hook JSON adds `pfCoexistence` (PF Enabled and root stock-compatible
+at proof) and `foreignRootRuleset` (root readable but not stock-compatible for
+a reason other than an Envara hook); a foreign root is refused and surfaced as
+`PF_FOREIGN_ROOT_RULESET`. `priorAnchorsCompatible` means all external anchors
+are empty in strict mode and all counts were read completely in coexistence
+mode.
+
+Immediately before INSERT, the mode must match the proof: a Disabled proof
+still requires Disabled plus empty external anchors; an Enabled proof still
+requires Enabled plus a compatible root and readable counts. Otherwise INSERT
+fails closed with the existing pre-insert failure reason. DELETE no longer
+requires PF Disabled, but still requires the exact lease identity and an empty
+owned anchor. Reference counting remains `pfctl -E` / `pfctl -X <token>` for
+Envara's own token only; Envara never runs `pfctl -d`, flushes rules, or changes
+external anchors or root rules. `app-native-factory` keeps its runtime check
+that PF is Enabled and Envara's own acquired token is still held.
+
+Real vmnet, Internet Sharing and third-party VPN coexistence has not been
+accepted on a real host. Current evidence is limited to synthetic fixtures and
+unit tests.
+
 ## Required integration gates
 
 1. Authenticate the real requester and seal the app/environment lease in the

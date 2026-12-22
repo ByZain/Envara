@@ -85,8 +85,7 @@ export class TerminalController {
             ? profile.name.trim().slice(0, 100) : profile.id,
           available, ...(!available ? { errorCode: 'SSH_ROUTE_UNCONFIGURED' } : {}) };
       })];
-    const owner = routeOptions.find(option => option.route.kind === 'environment' && option.route.profileId === id);
-    return { routeOptions, defaultRoute: owner?.available ? owner.route : { kind: 'host' } };
+    return { routeOptions, defaultRoute: { kind: 'host' } };
   }
   async sshList(id) {
     const options = await this.sshRouteOptions(id);

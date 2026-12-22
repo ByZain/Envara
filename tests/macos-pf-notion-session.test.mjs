@@ -580,6 +580,16 @@ test('baseline status stays unselected; a selected status and subsequent prepare
   assert.equal((await call.close()).cleanupUncertain, false);
 });
 
+test('status projects coexistence and foreign root facts as public booleans', async t => {
+  const value = request(), { call } = peer(t, [
+    selectedStatus(value.runId, { pfCoexistence: true, foreignRootRuleset: false }),
+    selectedStatus(value.runId, { ownedRootHookCanCreate: false, pfCoexistence: false, foreignRootRuleset: true })]);
+  const coexistence = await call('status', { runId: value.runId });
+  assert.equal(coexistence.pfCoexistence, true); assert.equal(coexistence.foreignRootRuleset, false);
+  const foreign = await call('status', { runId: value.runId });
+  assert.equal(foreign.ownedRootHookCanCreate, false); assert.equal(foreign.pfCoexistence, false); assert.equal(foreign.foreignRootRuleset, true);
+});
+
 test('a selected query rejects missing, baseline or foreign response anchors before mutation', async t => {
   for (const anchor of [undefined, null, pfRoutingAnchor(randomUUID()), 'private-status-secret']) {
     const value = request(), reply = selectedStatus(value.runId, { anchor });

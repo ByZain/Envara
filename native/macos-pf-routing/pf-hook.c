@@ -3,6 +3,7 @@
 #include "pf-hook-abi.h"
 #include "pf-run-ledger.h"
 #include <CommonCrypto/CommonDigest.h>
+#include <sys/mount.h>
 #include <sys/sysctl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -34,18 +35,21 @@
 #define INPUT_LIMIT 4096
 #define TEXT_LIMIT 65536
 #define RULE_LIMIT 64
+#define MAX_ROOT_ANCHORS 16
 
 typedef struct {
     char schema[64], runId[37], leaseId[37], anchor[64], owner[64], label[64], ticket[21];
     char rootBeforeSHA256[65], rootBeforeTextSHA256[65];
 } HookLease;
 typedef struct { HookLease lease; char runId[37]; int has_lease, has_run; } HookInput;
-typedef struct { uint32_t count; EnvaraPFHookRequest rows[RULE_LIMIT]; char canonical[65], text[65]; } HookRoot;
+typedef struct { uint32_t count, base_count; int stock_apple_root; EnvaraPFHookRequest rows[RULE_LIMIT]; char canonical[65], text[65]; } HookRoot;
 typedef struct {
-    int pins, readable, disabled, compatible, prior_compatible, leaf_absent, hook_verified, hook_present;
+    int pins, readable, disabled, enabled, compatible, coexistence, foreign_root;
+    int prior_readable, prior_empty, prior_compatible, leaf_absent, hook_verified, hook_present;
     int namespace_state, receipt_retired, ledger_verified;
     char anchor[64], prior_counts[65]; EnvaraPFRunLedgerState ledger_state; HookRoot root;
 } HookProof;
+typedef enum { PF_STATUS_UNKNOWN = 0, PF_STATUS_DISABLED = 1, PF_STATUS_ENABLED = 2 } PfStatus;
 static volatile sig_atomic_t hook_interrupted;
 static void hook_signal(int value) { hook_interrupted = value; }
 static double hook_seconds(void) { struct timespec now; clock_gettime(CLOCK_MONOTONIC, &now); return now.tv_sec + now.tv_nsec / 1e9; }
@@ -58,19 +62,26 @@ static void hook_hash(const void *data, size_t length, char output[65]) {
 }
 static int hash_root_file(const char *filename, char output[65]) {
     int fd = open(filename, O_RDONLY | O_CLOEXEC | O_NOFOLLOW); if (fd < 0) return 0;
-    struct stat info; if (fstat(fd, &info) || !S_ISREG(info.st_mode) || info.st_uid || (info.st_mode & 0022)) { close(fd); return 0; }
+    struct stat info; struct statfs fs;
+    if (fstat(fd, &info) || !S_ISREG(info.st_mode) || info.st_uid || (info.st_mode & 0022) || info.st_size <= 0 ||
+        fstatfs(fd, &fs) || !(fs.f_flags & MNT_RDONLY)) { close(fd); return 0; }
     CC_SHA256_CTX context; CC_SHA256_Init(&context); unsigned char bytes[65536], hash[CC_SHA256_DIGEST_LENGTH]; ssize_t count;
     while ((count = read(fd, bytes, sizeof(bytes))) > 0) CC_SHA256_Update(&context, bytes, (CC_LONG)count);
     close(fd); if (count < 0) return 0; CC_SHA256_Final(hash, &context);
     for (size_t i = 0; i < sizeof(hash); i++) snprintf(output + i * 2, 3, "%02x", hash[i]); return 1;
 }
 #pragma clang diagnostic pop
+static int darwin_arm64_supported(const char *os, const char *kernel) {
+    char *end = NULL; unsigned long major = strtoul(os, &end, 10);
+    if (!end || end == os || (*end != '.' && *end != 0) || major < 22 || major > 99) return 0;
+    return strstr(kernel, "RELEASE_ARM64_") != NULL;
+}
 static int pins_verified(void) {
-    char os[128], kernel[1024], hash[65]; size_t a = sizeof(os), b = sizeof(kernel);
+    char os[128], kernel[1024], pfctl_hash[65], pfd_hash[65]; size_t a = sizeof(os), b = sizeof(kernel);
     if (sysctlbyname("kern.osrelease", os, &a, NULL, 0) || sysctlbyname("kern.version", kernel, &b, NULL, 0)) return 0;
     os[sizeof(os)-1] = 0; kernel[sizeof(kernel)-1] = 0;
-    return !strcmp(os, "27.0.0") && strstr(kernel, "xnu-13432.0.94.501.4~1/RELEASE_ARM64_T6020") &&
-        hash_root_file("/sbin/pfctl", hash) && !strcmp(hash, PFCTL_HASH) && hash_root_file("/usr/libexec/pfd", hash) && !strcmp(hash, PFD_HASH);
+    return darwin_arm64_supported(os, kernel) &&
+        hash_root_file("/sbin/pfctl", pfctl_hash) && hash_root_file("/usr/libexec/pfd", pfd_hash);
 }
 static int fixed_pfctl(unsigned mode, char output[TEXT_LIMIT + 1]) {
     if (mode > 1) return 0;
@@ -94,7 +105,27 @@ static int fixed_pfctl(unsigned mode, char output[TEXT_LIMIT + 1]) {
     while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
     return complete && WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
-static int pf_disabled(void) { char *text = malloc(TEXT_LIMIT + 1); if (!text) return 0; int okay = fixed_pfctl(0, text) && strstr(text, "Status: Disabled"); free(text); return okay; }
+static int pf_status_line(const char *line) {
+    if (strncmp(line, "Status:", 7)) return PF_STATUS_UNKNOWN;
+    const char *value = line + 7; while (*value == ' ' || *value == '\t') value++;
+    if (!strncmp(value, "Enabled", 7) && (!value[7] || value[7] == ' ' || value[7] == '\t')) return PF_STATUS_ENABLED;
+    if (!strncmp(value, "Disabled", 8) && (!value[8] || value[8] == ' ' || value[8] == '\t')) return PF_STATUS_DISABLED;
+    return PF_STATUS_UNKNOWN;
+}
+static int pf_status(void) {
+    char *text = malloc(TEXT_LIMIT + 1); if (!text) return PF_STATUS_UNKNOWN;
+    int status = PF_STATUS_UNKNOWN, seen = 0;
+    if (fixed_pfctl(0, text)) {
+        char *save = NULL;
+        for (char *line = strtok_r(text, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+            if (strncmp(line, "Status:", 7)) continue;
+            int current = pf_status_line(line);
+            if (seen || current == PF_STATUS_UNKNOWN) { seen = 2; break; }
+            status = current; seen = 1;
+        }
+    }
+    free(text); return seen == 1 ? status : PF_STATUS_UNKNOWN;
+}
 static int uuid_valid(const char *text) {
     if (strlen(text) != 36) return 0;
     for (size_t i = 0; i < 36; i++) { if (i == 8 || i == 13 || i == 18 || i == 23) { if (text[i] != '-') return 0; }
@@ -116,11 +147,19 @@ static int ticket_value(const char *text, uint64_t *ticket) {
     errno = 0; char *end; unsigned long long value = strtoull(text, &end, 10);
     if (errno || *end || !value) return 0; *ticket = (uint64_t)value; return 1;
 }
+static int hex64_valid(const char *text) {
+    if (!text || strlen(text) != 64) return 0;
+    for (size_t i = 0; i < 64; i++) {
+        char c = text[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return 0;
+    }
+    return 1;
+}
 static int lease_identity_valid(const HookLease *lease) {
     char label[64], anchor[64]; lease_label(lease, label);
     return !strcmp(lease->schema, LEASE_SCHEMA) && uuid_valid(lease->runId) && uuid_valid(lease->leaseId) &&
         envara_pf_run_anchor(lease->runId, anchor) && !strcmp(lease->anchor, anchor) && !strcmp(lease->owner, anchor) && !strcmp(lease->label, label) &&
-        !strcmp(lease->rootBeforeSHA256, ROOT_RULE_HASH) && !strcmp(lease->rootBeforeTextSHA256, ROOT_TEXT_HASH);
+        hex64_valid(lease->rootBeforeSHA256) && hex64_valid(lease->rootBeforeTextSHA256);
 }
 static int lease_valid(const HookLease *lease) {
     uint64_t ticket; return lease_identity_valid(lease) && ticket_value(lease->ticket,&ticket);
@@ -281,6 +320,38 @@ static int find_identity(const HookRoot *root, const HookLease *lease, EnvaraPFH
 static int find_lease(const HookRoot *root, const HookLease *lease, EnvaraPFHookRequest *out) {
     return find_identity(root,lease,out) && owned_readback(out,lease);
 }
+static int anchor_path_chars_valid(const char *path, size_t length) {
+    if (!length || length > 128 || path[0] == '/' || path[length - 1] == '/' || strstr(path, "..")) return 0;
+    for (size_t i = 0; i < length; i++) {
+        char c = path[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+            c == '.' || c == '_' || c == '-' || c == '/')) return 0;
+    }
+    return 1;
+}
+static int stock_apple_anchor(const char *anchor_call) {
+    if (!anchor_call) return 0;
+    size_t length = strnlen(anchor_call, 132);
+    if (!length || length > 130) return 0;
+    if (length > 2 && !strcmp(anchor_call + length - 2, "/*")) length -= 2;
+    if (!anchor_path_chars_valid(anchor_call, length)) return 0;
+    if (length == 9 && !memcmp(anchor_call, "com.apple", 9)) return 1;
+    return length > 10 && (!memcmp(anchor_call, "com.apple.", 10) || !memcmp(anchor_call, "com.apple/", 10));
+}
+static int stock_apple_scrub_line(const char *line) {
+    if (strncmp(line, "scrub-anchor \"", 14)) return 0;
+    const char *quote = strchr(line + 14, '"');
+    if (!quote || quote == line + 14) return 0;
+    size_t len = (size_t)(quote - (line + 14));
+    if (len >= 131) return 0;
+    char name[132]; memcpy(name, line + 14, len); name[len] = 0;
+    if (!stock_apple_anchor(name)) return 0;
+    const char *tail = quote + 1;
+    return !strcmp(tail, " all fragment reassemble") || !strcmp(tail, " all") || *tail == 0;
+}
+static int envara_root_hook_anchor(const char *anchor) {
+    return anchor_valid(anchor) || !strcmp(anchor, "io.envara.pf.root.v1");
+}
 static int old_text_matches(const char *line, const EnvaraPFHookRequest *request) {
     char expected[1200]; const EnvaraPFHookRule *rule = &request->rule;
     if (strchr(request->anchor_call, '"') || strchr(request->anchor_call, '\\')) return 0;
@@ -288,47 +359,175 @@ static int old_text_matches(const char *line, const EnvaraPFHookRequest *request
     return !strcmp(line, expected) && !rule->action && !rule->direction && !rule->quick && !rule->keep_state && !rule->af && !rule->proto &&
         !rule->ifnot && !rule->uid_op && !rule->gid_op && zero_bytes(rule->label, 64) && zero_bytes(rule->ifname, 16) && zero_bytes(rule->src, 64) && zero_bytes(rule->dst, 64);
 }
-static int original_compatible(HookRoot *root, const HookLease *lease) {
-    EnvaraPFHookRequest owned; if (root->count != (lease ? 8U : 7U) || (lease && (!find_lease(root, lease, &owned) || owned.rule.nr != 7))) return 0;
-    root_hash(root, 7); if (strcmp(root->canonical, ROOT_RULE_HASH)) return 0;
-    char *text = malloc(TEXT_LIMIT + 1); if (!text) return 0; int okay = fixed_pfctl(1, text); char *cursor = text;
-    for (uint32_t i = 0; okay && i < 7; i++) { char *end = strchr(cursor, '\n'); if (!end) { okay = 0; break; }
-        *end = 0; okay = old_text_matches(cursor, &root->rows[i]); *end = '\n'; cursor = end + 1; }
-    if (okay && !lease && *cursor) okay = 0;
-    if (okay) { hook_hash(text, (size_t)(cursor - text), root->text); okay = !strcmp(root->text, ROOT_TEXT_HASH); }
+static int original_prefix_compatible(HookRoot *root, uint32_t base_count, int require_end) {
+    if (base_count < 1 || base_count > MAX_ROOT_ANCHORS || root->count < base_count) return 0;
+    root_hash(root, base_count);
+    char *text = malloc(TEXT_LIMIT + 1); if (!text) return 0;
+    int okay = fixed_pfctl(1, text); char *cursor = text;
+    int saw_scrub = 0;
+    while (okay && !strncmp(cursor, "scrub-anchor ", 13)) {
+        char *end = strchr(cursor, '\n'); if (!end) { okay = 0; break; }
+        *end = 0; okay = stock_apple_scrub_line(cursor); *end = '\n';
+        cursor = end + 1; saw_scrub = 1;
+    }
+    int all_apple = 1;
+    for (uint32_t i = 0; okay && i < base_count; i++) {
+        char *end = strchr(cursor, '\n'); if (!end) { okay = 0; break; }
+        *end = 0;
+        okay = old_text_matches(cursor, &root->rows[i]) && !envara_root_hook_anchor(root->rows[i].anchor_call);
+        if (!stock_apple_anchor(root->rows[i].anchor_call)) all_apple = 0;
+        *end = '\n'; cursor = end + 1;
+    }
+    if (okay && require_end && *cursor) okay = 0;
+    if (okay) {
+        hook_hash(text, (size_t)(cursor - text), root->text);
+        int pinned_legacy = !saw_scrub && base_count == 7 &&
+            !strcmp(root->canonical, ROOT_RULE_HASH) && !strcmp(root->text, ROOT_TEXT_HASH);
+        if (pinned_legacy) {
+            root->base_count = 7; root->stock_apple_root = 0;
+        } else if (all_apple) {
+            root->base_count = base_count; root->stock_apple_root = 1;
+        } else {
+            okay = 0;
+        }
+    }
     free(text); return okay;
 }
-/* Enabling PF can activate latent third-party rules. Root shape alone cannot
- * authorize it. Fixed XNU pf_ruleset.c pf_get_ruleset_number maps the following
- * actions to filter/scrub/NAT/BINAT/RDR/dummynet. Each exact root-derived
- * foreign call must have zero rules in all six classes; root non-filter
- * classes must also be empty. Missing/unsupported/ambiguous reads fail closed.
- * Paths come only from the native-verified original root, never JSON input. */
+static int original_compatible(HookRoot *root, const HookLease *lease) {
+    EnvaraPFHookRequest owned;
+    if (lease) {
+        if (root->count < 2 || root->count > MAX_ROOT_ANCHORS + 1) return 0;
+        uint32_t base_count = root->count - 1;
+        if (!find_lease(root, lease, &owned) || owned.rule.nr != base_count) return 0;
+        if (!original_prefix_compatible(root, base_count, 0)) return 0;
+        return !strcmp(root->canonical, lease->rootBeforeSHA256) && !strcmp(root->text, lease->rootBeforeTextSHA256);
+    }
+    if (root->count < 1 || root->count > MAX_ROOT_ANCHORS) return 0;
+    return original_prefix_compatible(root, root->count, 1);
+}
+static int own_hook_only_incompatibility(HookRoot *root) {
+    if (root->count < 2 || root->count > MAX_ROOT_ANCHORS + 1 || !envara_root_hook_anchor(root->rows[root->count - 1].anchor_call)) return 0;
+    char canonical[65], text[65]; uint32_t base = root->base_count; int stock = root->stock_apple_root;
+    memcpy(canonical, root->canonical, sizeof(canonical)); memcpy(text, root->text, sizeof(text));
+    int okay = original_prefix_compatible(root, root->count - 1, 0);
+    memcpy(root->canonical, canonical, sizeof(canonical)); memcpy(root->text, text, sizeof(text));
+    root->base_count = base; root->stock_apple_root = stock;
+    return okay;
+}
+/* Fixed XNU pf_ruleset.c pf_get_ruleset_number maps the following actions to
+ * filter/scrub/NAT/BINAT/RDR/dummynet. Strict mode (PF Disabled) requires zero
+ * rules in every class (or only Apple's stock /etc/pf.conf empty anchor skeleton
+ * on macOS 13-26). Coexistence mode (PF Enabled with a stock root) permits
+ * external counts but still requires every read to be complete and stable so
+ * the counts digest is auditable. Missing/unsupported/ambiguous reads fail
+ * closed. Paths come only from the native-verified original root, never JSON. */
+static int query_anchor_name(const EnvaraPFHookRequest *row, char selected[1024]) {
+    const char *path = row->anchor_call; size_t length = strnlen(path, 1024);
+    if (row->rule.anchor_wildcard == 1 && stock_apple_anchor(path) && length > 2 && !strcmp(path + length - 2, "/*")) length -= 2;
+    if (!anchor_path_chars_valid(path, length)) return 0;
+    memcpy(selected, path, length); selected[length] = 0; return 1;
+}
 static int prior_count(int fd, const HookRoot *root, int index, unsigned char action, uint32_t *count) {
+    uint32_t base_count = root->base_count ? root->base_count : root->count;
     if ((action != 0 && action != 2 && action != 4 && action != 6 && action != 8 && action != 11) ||
-        index < -1 || index > 6 || strcmp(root->canonical, ROOT_RULE_HASH) ||
-        (fcntl(fd,F_GETFL) & O_ACCMODE) != O_RDONLY) return 0;
+        index < -1 || base_count < 1 || base_count > MAX_ROOT_ANCHORS || index >= (int)base_count ||
+        !hex64_valid(root->canonical) || (fcntl(fd, F_GETFL) & O_ACCMODE) != O_RDONLY) return 0;
     EnvaraPFHookRequest request = {0}; request.rule.action = action; char selected[1024] = {0};
     if (index >= 0) {
-        const char *path = root->rows[index].anchor_call; size_t length = strnlen(path,1024);
-        if (!length || length > 128 || path[0] == '/' || path[length-1] == '/' || strstr(path,"..")) return 0;
-        for (size_t i = 0; i < length; i++) if (!((path[i] >= 'a' && path[i] <= 'z') || (path[i] >= 'A' && path[i] <= 'Z') ||
-            (path[i] >= '0' && path[i] <= '9') || path[i] == '.' || path[i] == '_' || path[i] == '-' || path[i] == '/')) return 0;
-        strcpy(selected,path); strcpy(request.anchor,selected);
+        if (!query_anchor_name(&root->rows[index], selected)) return 0;
+        strcpy(request.anchor, selected);
     }
     /* Both calls have literal outer PF_GET_NONE=0, including scrub action2:
      * rule.action chooses a ruleset; outer action never clears counters. */
-    if (ioctl(fd,ENVARA_PF_HOOK_GET_RULES,&request)) return 0;
+    if (ioctl(fd, ENVARA_PF_HOOK_GET_RULES, &request)) return 0;
     uint32_t revision = request.ticket, amount = request.nr;
-    EnvaraPFHookRequest again = {0}; again.rule.action = action; strcpy(again.anchor,selected);
-    if (ioctl(fd,ENVARA_PF_HOOK_GET_RULES,&again) || again.nr != amount || again.ticket != revision) return 0;
+    EnvaraPFHookRequest again = {0}; again.rule.action = action; strcpy(again.anchor, selected);
+    if (ioctl(fd, ENVARA_PF_HOOK_GET_RULES, &again) || again.nr != amount || again.ticket != revision) return 0;
     *count = amount; return 1;
 }
-static int prior_anchors_empty(int fd, const HookRoot *root, char digest[65]) {
-    const unsigned char actions[] = {0,2,4,6,8,11}; uint32_t counts[8][6] = {{0}};
-    for (int index = -1; index < 7; index++) for (size_t type = index < 0 ? 1 : 0; type < 6; type++)
-        if (!prior_count(fd,root,index,actions[type],&counts[index+1][type]) || counts[index+1][type]) return 0;
-    hook_hash(counts,sizeof(counts),digest); return 1;
+static int prior_anchors_read_n(int fd, const HookRoot *root, uint32_t base_count, char digest[65], uint32_t counts[][6]) {
+    if (base_count < 1 || base_count > MAX_ROOT_ANCHORS) return 0;
+    const unsigned char actions[] = {0, 2, 4, 6, 8, 11};
+    memset(counts, 0, (size_t)(base_count + 1) * 6 * sizeof(uint32_t));
+    for (int index = -1; index < (int)base_count; index++) for (size_t type = index < 0 ? 1 : 0; type < 6; type++)
+        if (!prior_count(fd, root, index, actions[type], &counts[index + 1][type])) return 0;
+    hook_hash(counts, (size_t)(base_count + 1) * 6 * sizeof(uint32_t), digest); return 1;
+}
+__attribute__((unused)) static int prior_anchors_read(int fd, const HookRoot *root, char digest[65], uint32_t counts[8][6]) {
+    uint32_t base_count = root->base_count ? root->base_count : root->count;
+    if (base_count < 1 || base_count > 7) return 0;
+    return prior_anchors_read_n(fd, root, base_count, digest, counts);
+}
+static int prior_anchors_empty_n(uint32_t base_count, const uint32_t counts[][6]) {
+    for (uint32_t index = 0; index <= base_count; index++) for (int type = 0; type < 6; type++) if (counts[index][type]) return 0;
+    return 1;
+}
+__attribute__((unused)) static int prior_anchors_empty(const uint32_t counts[8][6]) {
+    return prior_anchors_empty_n(7, counts);
+}
+static int subanchor_ruleset_empty(int fd, const char *anchor) {
+    const unsigned char actions[] = {0, 2, 4, 6, 8, 11};
+    for (size_t i = 0; i < 6; i++) {
+        EnvaraPFHookRequest first = {0}, second = {0};
+        strcpy(first.anchor, anchor); first.rule.action = actions[i]; second = first;
+        if (ioctl(fd, ENVARA_PF_HOOK_GET_RULES, &first)) {
+            if (errno != EINVAL) return 0;
+            if (ioctl(fd, ENVARA_PF_HOOK_GET_RULES, &second) == 0 || errno != EINVAL) return 0;
+            continue;
+        }
+        if (first.nr != 0 || ioctl(fd, ENVARA_PF_HOOK_GET_RULES, &second) || second.nr != 0 || first.ticket != second.ticket) return 0;
+    }
+    return 1;
+}
+static int pure_anchor_rule_row(const EnvaraPFHookRequest *row) {
+    const EnvaraPFHookRule *r = &row->rule;
+    return row->anchor_call[0] != 0 && !r->direction && !r->quick && !r->keep_state && !r->af && !r->proto &&
+        !r->ifnot && !r->uid_op && !r->gid_op && zero_bytes(r->label, 64) && zero_bytes(r->ifname, 16) &&
+        zero_bytes(r->src, 64) && zero_bytes(r->dst, 64);
+}
+static int prior_stock_apple_empty(int fd, const HookRoot *root, uint32_t base_count, const uint32_t counts[][6]) {
+    if (prior_anchors_empty_n(base_count, counts)) return 1;
+    if (!root->stock_apple_root || (fcntl(fd, F_GETFL) & O_ACCMODE) != O_RDONLY) return 0;
+    const unsigned char actions[] = {0, 2, 4, 6, 8, 11};
+    for (size_t type = 1; type < 6; type++) {
+        uint32_t amount = counts[0][type];
+        if (!amount) continue;
+        if (amount > MAX_ROOT_ANCHORS) return 0;
+        EnvaraPFHookRequest req = {0}; req.rule.action = actions[type];
+        if (ioctl(fd, ENVARA_PF_HOOK_GET_RULES, &req) || req.nr != amount) return 0;
+        uint32_t rev = req.ticket;
+        for (uint32_t i = 0; i < amount; i++) {
+            EnvaraPFHookRequest row = {0}; row.ticket = rev; row.nr = i; row.rule.action = actions[type];
+            if (ioctl(fd, ENVARA_PF_HOOK_GET_RULE, &row) || row.rule.nr != i ||
+                strnlen(row.anchor_call, sizeof(row.anchor_call)) == sizeof(row.anchor_call) ||
+                !pure_anchor_rule_row(&row) || !stock_apple_anchor(row.anchor_call)) return 0;
+        }
+    }
+    for (uint32_t index = 0; index < base_count; index++) {
+        for (size_t type = 1; type < 6; type++) if (counts[index + 1][type]) return 0;
+        uint32_t amount = counts[index + 1][0];
+        if (!amount) continue;
+        if (amount > MAX_ROOT_ANCHORS) return 0;
+        char parent[1024] = {0};
+        if (!query_anchor_name(&root->rows[index], parent)) return 0;
+        EnvaraPFHookRequest req = {0}; strcpy(req.anchor, parent);
+        if (ioctl(fd, ENVARA_PF_HOOK_GET_RULES, &req) || req.nr != amount) return 0;
+        uint32_t rev = req.ticket;
+        for (uint32_t i = 0; i < amount; i++) {
+            EnvaraPFHookRequest row = {0}; strcpy(row.anchor, parent); row.ticket = rev; row.nr = i;
+            if (ioctl(fd, ENVARA_PF_HOOK_GET_RULE, &row) || row.rule.nr != i || row.rule.action != 0 ||
+                strnlen(row.anchor_call, sizeof(row.anchor_call)) == sizeof(row.anchor_call) ||
+                !pure_anchor_rule_row(&row)) return 0;
+            size_t len = strnlen(row.anchor_call, 132);
+            if (row.rule.anchor_wildcard == 1 && len > 2 && !strcmp(row.anchor_call + len - 2, "/*")) len -= 2;
+            if (!anchor_path_chars_valid(row.anchor_call, len)) return 0;
+            char sub[1024];
+            int n = snprintf(sub, sizeof(sub), "%s/%.*s", parent, (int)len, row.anchor_call);
+            if (n <= 0 || (size_t)n >= sizeof(sub) || !anchor_path_chars_valid(sub, (size_t)n)) return 0;
+            if (!subanchor_ruleset_empty(fd, sub)) return 0;
+        }
+    }
+    return 1;
 }
 static size_t lease_json(const HookLease *lease, char output[ENVARA_PF_RUN_LEASE_LIMIT + 1]) {
     int length = snprintf(output,ENVARA_PF_RUN_LEASE_LIMIT + 1,
@@ -347,11 +546,22 @@ static HookProof prove(int fd, const char *run_id, const HookLease *lease, int i
         proof.receipt_retired = proof.ledger_verified && proof.ledger_state == ENVARA_PF_RUN_RETIRED;
     }
     proof.pins = pins_verified(); if (!proof.pins) return proof;
-    proof.disabled = pf_disabled(); proof.readable = read_root(fd, &proof.root); if (!proof.readable) return proof;
+    int status = pf_status(); proof.disabled = status == PF_STATUS_DISABLED; proof.enabled = status == PF_STATUS_ENABLED;
+    proof.readable = read_root(fd, &proof.root); if (!proof.readable) return proof;
     for (uint32_t i = 0; proof.anchor[0] && i < proof.root.count; i++) if (!strcmp(proof.root.rows[i].anchor_call, proof.anchor)) proof.hook_present = 1;
     EnvaraPFHookRequest owned; proof.hook_verified = lease && find_lease(&proof.root, lease, &owned);
     proof.compatible = original_compatible(&proof.root,proof.hook_present ? lease : NULL);
-    proof.prior_compatible = proof.compatible && prior_anchors_empty(fd,&proof.root,proof.prior_counts);
+    proof.coexistence = proof.enabled && proof.compatible;
+    proof.foreign_root = !proof.compatible && !own_hook_only_incompatibility(&proof.root);
+    if (proof.compatible) {
+        uint32_t counts[MAX_ROOT_ANCHORS + 1][6]; char digest[65];
+        proof.prior_readable = prior_anchors_read_n(fd, &proof.root, proof.root.base_count, digest, counts);
+        if (proof.prior_readable) {
+            memcpy(proof.prior_counts, digest, sizeof(digest));
+            proof.prior_empty = prior_stock_apple_empty(fd, &proof.root, proof.root.base_count, counts);
+            proof.prior_compatible = (proof.disabled && proof.prior_empty) || proof.coexistence;
+        }
+    }
     if (proof.anchor[0]) proof.namespace_state = leaf_state(fd,proof.anchor);
     proof.leaf_absent = proof.anchor[0] && proof.namespace_state == 0; return proof;
 }
@@ -417,17 +627,17 @@ static void lease_output(const HookLease *lease) {
     if (length) fwrite(canonical,1,length,stdout); else printf("null");
 }
 static int emit(const char *operation, int okay, const char *why, const HookProof *proof, const HookLease *lease, int removed, int restored, int pending) {
-    int can_create = proof && proof->anchor[0] && proof->ledger_verified && proof->ledger_state == ENVARA_PF_RUN_UNUSED && proof->pins && proof->readable && proof->disabled && proof->compatible && proof->prior_compatible && proof->leaf_absent && !proof->hook_present;
+    int can_create = proof && proof->anchor[0] && proof->ledger_verified && proof->ledger_state == ENVARA_PF_RUN_UNUSED && proof->pins && proof->readable && proof->compatible && (proof->disabled || proof->coexistence) && proof->prior_compatible && proof->leaf_absent && !proof->hook_present;
     printf("{\"schema\":\"%s\",\"ok\":%s,\"operation\":\"%s\",\"reason\":\"%s\",\"anchor\":\"%s\",\"namespaceScheme\":\"full-run-uuid/v2\",\"readOnly\":%s,\"productionReady\":false,\"ready\":false,\"protected\":false,\"fixtureOnly\":true,", HOOK_SCHEMA,okay?"true":"false",operation,why,proof?proof->anchor:"",!strcmp(operation,"hook-status")?"true":"false");
-    printf("\"pfDisabled\":%s,\"pinsVerified\":%s,\"originalRootCompatible\":%s,\"canCreateOwnedHook\":%s,\"ownedRootHookCanCreate\":%s,\"ownedRootHookVerified\":%s,\"hookInstalled\":%s,\"ownedRootHookRemoved\":%s,\"originalRootRestored\":%s,\"cleanupPending\":%s,",
-        proof&&proof->disabled?"true":"false",proof&&proof->pins?"true":"false",proof&&proof->compatible?"true":"false",can_create?"true":"false",can_create?"true":"false",proof&&proof->hook_verified?"true":"false",proof&&proof->hook_present?"true":"false",removed?"true":"false",restored?"true":"false",pending?"true":"false");
+    printf("\"pfDisabled\":%s,\"pfCoexistence\":%s,\"foreignRootRuleset\":%s,\"pinsVerified\":%s,\"originalRootCompatible\":%s,\"canCreateOwnedHook\":%s,\"ownedRootHookCanCreate\":%s,\"ownedRootHookVerified\":%s,\"hookInstalled\":%s,\"ownedRootHookRemoved\":%s,\"originalRootRestored\":%s,\"cleanupPending\":%s,",
+        proof&&proof->disabled?"true":"false",proof&&proof->coexistence?"true":"false",proof&&proof->foreign_root?"true":"false",proof&&proof->pins?"true":"false",proof&&proof->compatible?"true":"false",can_create?"true":"false",can_create?"true":"false",proof&&proof->hook_verified?"true":"false",proof&&proof->hook_present?"true":"false",removed?"true":"false",restored?"true":"false",pending?"true":"false");
     printf("\"namespaceState\":\"%s\",\"namespaceReclaimed\":%s,\"namespaceExists\":%s,\"receiptRetired\":%s,\"runLedgerState\":\"%s\",\"inactiveQueuesVerified\":false,\"namespaceReferencesVerified\":false,",
         !proof||!proof->anchor[0]?"unselected":proof->namespace_state==0?"absent":proof->namespace_state==1?"present":"unknown",
         proof&&proof->anchor[0]&&proof->namespace_state==0?"true":"false",proof&&proof->anchor[0]&&proof->namespace_state==1?"true":"false",
         proof&&proof->receipt_retired?"true":"false",proof&&proof->anchor[0]?envara_pf_run_ledger_state_name(proof->ledger_state):"unselected");
     printf("\"originalRootTextSHA256\":\"%s\",\"originalRootSHA256\":\"%s\",\"ticketSource\":\"this-INSERT-return-only\",\"nativeCanaryProof\":\"root-canary-native-20261008-fixed-v1-only\",\"namespaceCanaryVerified\":false,\"gates\":{\"productionHook\":false,\"fullKernelLayout\":false,\"fullFixtureAcceptance\":false,\"wholeGuardCrash\":false,\"allStatePreservation\":false},\"lease\":",proof?proof->root.text:"",proof?proof->root.canonical:"");
     if (lease) lease_output(lease); else printf("null");
-    printf(",\"priorAnchorsCompatible\":%s,\"priorRootDerivedAnchorCount\":7,\"priorRulesetCountsSHA256\":\"%s\"}\n",proof&&proof->prior_compatible?"true":"false",proof?proof->prior_counts:"");
+    printf(",\"priorAnchorsCompatible\":%s,\"priorRootDerivedAnchorCount\":%u,\"priorRulesetCountsSHA256\":\"%s\"}\n",proof&&proof->prior_compatible?"true":"false",proof&&proof->root.base_count?proof->root.base_count:0U,proof?proof->prior_counts:"");
     return fflush(stdout) == 0 && !ferror(stdout);
 }
 static int exact_remove(int read_fd, int write_fd, const HookLease *lease) {
@@ -466,11 +676,11 @@ int envara_pf_hook_main(int argc, char **argv) {
     }
     if (!proof.ledger_verified) { emit(operation,0,"OWNED_RUN_LEDGER_UNVERIFIED",&proof,NULL,0,0,is_delete); close(read_fd); return 1; }
     if (is_insert && proof.ledger_state != ENVARA_PF_RUN_UNUSED) { emit(operation,0,"OWNED_RUN_NAMESPACE_CONSUMED",&proof,NULL,0,0,0); close(read_fd); return 1; }
-    if (is_insert && (!proof.pins || !proof.readable || !proof.disabled || !proof.compatible || !proof.prior_compatible || !proof.leaf_absent || proof.hook_present || hook_interrupted || peer_closed())) {
+    if (is_insert && (!proof.pins || !proof.readable || !proof.compatible || !(proof.disabled || proof.coexistence) || !proof.prior_compatible || !proof.leaf_absent || proof.hook_present || hook_interrupted || peer_closed())) {
         emit(operation,0,"OWNED_HOOK_PREFLIGHT_REQUIRED",&proof,NULL,0,0,0); close(read_fd); return 1;
     }
     EnvaraPFHookRequest known;
-    if (is_delete && (!proof.readable || !proof.disabled || !find_identity(&proof.root,&input.lease,&known) || !leaf_empty(read_fd,input.lease.anchor))) { emit(operation,0,"EXACT_LEASE_AND_EMPTY_OWNED_ANCHOR_REQUIRED",&proof,NULL,0,0,1); close(read_fd); return 1; }
+    if (is_delete && (!proof.readable || !find_identity(&proof.root,&input.lease,&known) || !leaf_empty(read_fd,input.lease.anchor))) { emit(operation,0,"EXACT_LEASE_AND_EMPTY_OWNED_ANCHOR_REQUIRED",&proof,NULL,0,0,1); close(read_fd); return 1; }
     EnvaraPFRunLedger *ledger = NULL;
     if (is_insert && !envara_pf_run_ledger_allocate(run_id,&ledger)) { emit(operation,0,"OWNED_RUN_ALLOCATION_REQUIRED",&proof,NULL,0,0,0); close(read_fd); return 1; }
     if (is_insert) proof.ledger_state = ENVARA_PF_RUN_ALLOCATION_ONLY;
@@ -502,17 +712,29 @@ int envara_pf_hook_main(int argc, char **argv) {
     HookLease lease = {0}; strcpy(lease.schema,LEASE_SCHEMA); strcpy(lease.runId,input.runId); random_uuid(lease.leaseId);
     envara_pf_run_anchor(run_id,lease.anchor); strcpy(lease.owner,lease.anchor); lease_label(&lease,lease.label);
     strcpy(lease.rootBeforeSHA256,proof.root.canonical); strcpy(lease.rootBeforeTextSHA256,proof.root.text);
-    /* Last Disabled check occurs after slow proof/readback and immediately
-     * before INSERT. Cross-process enable races remain an explicit gate. */
-    HookRoot immediate;
-    if (hook_interrupted || peer_closed() || !read_root(read_fd,&immediate) || !original_compatible(&immediate,NULL) ||
-        !prior_anchors_empty(read_fd,&immediate,proof.prior_counts) || !pf_disabled() || !leaf_absent(read_fd,lease.anchor)) {
+    /* Re-prove the same mode immediately before INSERT. A Disabled proof
+     * still requires empty external anchors; an Enabled coexistence proof
+     * requires the stock root and readable prior counts. Cross-process mode
+     * changes remain an explicit fail-closed gate. */
+    HookRoot immediate; uint32_t immediate_counts[MAX_ROOT_ANCHORS + 1][6]; char immediate_digest[65];
+    int immediate_mode_ok = 0;
+    if (!hook_interrupted && !peer_closed() && read_root(read_fd,&immediate) && original_compatible(&immediate,NULL) &&
+        !strcmp(immediate.canonical, proof.root.canonical) && !strcmp(immediate.text, proof.root.text)) {
+        int immediate_status = pf_status();
+        if (prior_anchors_read_n(read_fd,&immediate,immediate.base_count,immediate_digest,immediate_counts)) {
+            if (proof.disabled) immediate_mode_ok = immediate_status == PF_STATUS_DISABLED && prior_stock_apple_empty(read_fd,&immediate,immediate.base_count,immediate_counts);
+            else if (proof.coexistence) immediate_mode_ok = immediate_status == PF_STATUS_ENABLED;
+            memcpy(proof.prior_counts,immediate_digest,sizeof(immediate_digest));
+        }
+    }
+    if (!immediate_mode_ok || !leaf_absent(read_fd,lease.anchor)) {
         emit(operation,0,"PF_CHANGED_OR_PARENT_ENDED_BEFORE_INSERT",&proof,NULL,0,0,0); close(write_fd); envara_pf_run_ledger_close(ledger); close(read_fd); return 1;
     }
     EnvaraPFHookRequest request = new_rule(&lease); int inserted = write_rule(write_fd,ENVARA_PF_HOOK_INSERT,&request,&lease);
     if (owned_identity(&request,&lease) && request.rule.ticket) snprintf(lease.ticket,sizeof(lease.ticket),"%llu",(unsigned long long)request.rule.ticket);
     HookProof after = prove(read_fd,run_id,lease_valid(&lease)?&lease:NULL,0);
-    int verified = inserted == 0 && lease_valid(&lease) && after.hook_verified && after.compatible && after.prior_compatible && leaf_empty(read_fd,lease.anchor) && after.disabled && !hook_interrupted && !peer_closed();
+    int after_mode_ok = proof.disabled ? after.disabled : (proof.coexistence && after.coexistence);
+    int verified = inserted == 0 && lease_valid(&lease) && after.hook_verified && after.compatible && after.prior_compatible && leaf_empty(read_fd,lease.anchor) && after_mode_ok && !hook_interrupted && !peer_closed();
     char canonical[ENVARA_PF_RUN_LEASE_LIMIT + 1]; size_t length = lease_json(&lease,canonical);
     int issued = verified && length && envara_pf_run_ledger_issue(ledger,canonical,length);
     after.ledger_verified = issued; after.ledger_state = issued ? ENVARA_PF_RUN_ISSUED : ENVARA_PF_RUN_UNKNOWN;

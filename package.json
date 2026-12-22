@@ -15,6 +15,7 @@
     "test": "node --test tests/*.test.mjs",
     "test:smoke": "node scripts/native-smoke.mjs",
     "dist:mac": "node scripts/build-macos-release.mjs",
+    "dist:mac:local": "node scripts/build-macos-local.mjs",
     "dist:win": "npm run native:prepare && npm run backend:prepare && npm run proxy:prepare && npm run routing:build:win && npm run build && electron-builder --win --x64",
     "dist:win:cross": "node scripts/prepare-windows-desktop.mjs --build",
     "dist:linux": "npm run native:prepare && npm run backend:prepare && npm run proxy:prepare && npm run build && electron-builder --linux --x64",
@@ -31,6 +32,7 @@
     "routing:accept:mac:plan": "node scripts/accept-macos-app-proxy.mjs",
     "routing:build:mac:local": "node scripts/build-macos-local-routing.mjs",
     "routing:build:mac:pf": "node scripts/build-macos-pf-routing.mjs",
+    "routing:build:mac:transparent-pf": "node scripts/build-macos-transparent-pf.mjs",
     "routing:accept:mac:pf:plan": "node scripts/accept-macos-pf-routing.mjs",
     "routing:accept:mac:pf:dns": "node scripts/accept-macos-pf-dns-uds.mjs",
     "routing:test:mac:local": "node scripts/test-macos-local-routing.mjs",
@@ -133,6 +135,7 @@
             "macos/**/*",
             "macos-local/**/*",
             "macos-link-router/**/*",
+            "macos-transparent-pf/**/*",
             "!**/.swift-build/**"
           ]
         },

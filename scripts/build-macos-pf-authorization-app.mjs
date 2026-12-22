@@ -13,53 +13,7 @@ import { inspectPFRoutingResources } from './verify-package-resources.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const execute = promisify(execFile);
-const KNOWN_PRIORS = new Set([
-  'f8fce1d14566fdf822d220ef1a3469cbb815a37924c7ed709a1098729b8bed8b',
-  'e940e171ac39624cd3cfeaea09234f4e8e035bfba141a843950cb0209e00db04',
-  '518a75d94bac4f17d9e1ce60e842648ba6ff657a68cc62e95ce13718abda6d5a',
-  '2a7f4ad635041c434b511034e9535b688cee8eeaebce97617586ad142db5f02d',
-  '83256899dc6db90bb6a21dcd18d17cb08a46d3ba4e79177098629475cc107f78',
-  'ff9f6a77bb8eeb105e35ce9b9bdd55f69d2995ab63d8f64f42b7004d7899951b',
-  '6f8386e1586af12775c9aadd1de339568d29cf93dc4135d8de00b8661407026f',
-  '199ff3f1e9b5c36a41f27903db0c592471516d35c44147803b3e09fc6bb29053',
-  '46ae6acddd4f7b0a941bfbf6d6cc12aaedf59dd0c681b9aa440e72c38536d56b',
-  'c37c49f9ca94b285d7b362ee4a42a01203d3632874d803e90ff38e48dd66c5e0',
-  'f99aac934122ac3cafe992ac6fbf232ff917c1b8632034d19491b3dca7ab0d51',
-  '05d6eb6ab3d63870d37825b47e2847789a6b5b8c3cf93c434636e0b8aad4f061',
-  '14b87d3452af4acaf67709c2494d637163d108a101f6d07fb27ce8e61c2d1d50',
-  'dbcf5262ae01da769a85d1f4c104b9f3402d3b54b69e7c6ff862ea871e85c56d',
-  '43b392665e496cba2bc2675284fd2d03390ea92db85496d07e49ba696cd7c2a7',
-  'acfc112b497c680001c7ce37dcdc99021b51de615072b15c096895900ecfa0c6',
-  'c34cba313dad0712fc53eaea514d8466c6710eb70cc7840a1ca4238eea3817e4',
-  '4b9f859585a10e31eb98d43682595a9e152b3f93439ebea6ef1de0a4659ba557',
-  '43392e3095a921e1531d459a93d5d7329bfc5a28bab5192179eb1fc4fadd0fce',
-  'f0b99f600185ecadd9c862fe826193a52e348cde3fb77d353ab5bd7471ab1bfc',
-  'f39101dd94c622c886ca6709f2f13f8c826cdd1f3fe609112d5445ad2fd6f305',
-  'a8bd008ae1b54f656e52ecba509e706811df386ac7a2b12bb269cd095fc74575',
-  'da6e7c9714ec57781f68d875d131e9ee178adbaab401793a153ac7b216ceef05',
-  '03245359a948d31c9f4b87fe88dd1b3cb6a270228fbfc13fe873de50cdcce7da',
-  '2059a0870f88f6fa6caa89c9dbd751e41ee3b2cbf4101933c8519efa32f08b68',
-  '127e8354fbc420e8c12e32a439129a517d2bad0e2950347fc18efaa6c24e9377',
-  '010117dbf9fb8bf28ebc5ef92de19235d34774ef114c8c86b4ee3feda48c2374',
-  '9b51cf9b161d1add0ea86049adc535ea298b6bb6e44ff7496989cd0662fa4743',
-  '91b62aeeb17c2f38339f5e749b996e30537cbf9d36434acd830ec496882d38a8',
-  '7c91a10d3935887a082f8602d74c1d5d188b5870ebba452d429953f17c704ed2',
-  'af79b180ede3776f94ac057c8558f8eb8629fcdc7d690be7c91543bd40e7a63e',
-  'dceba9d272ef7cb74fbfb09cc2e15eb0108a838183ba8841da734c5409babbe4',
-  'fa70a2ff212cf478f2165e086288815c9bd87c8c9538b40c5d75186a4398a7d4',
-  '32811e9718b4c803c23b79f90828131709f6d0e139bc6713fd3482b0122214bb',
-  '22a6f3ea8e9354c3b32b488c50e8ae6ab0d9c5aa565a80911b1848f40aea87de',
-  '78c3fcff00b6d66273290fb38e1bbfd14811b3ca6af81fe92baa87bd72e091e4',
-  'fb74d63e38710d8129e409cc72840b6a8bfc0ac3917de4905d7d5357e61c66f2',
-  '554c5ac706c108b7530842a4a5e156e095004ad0fb11e3fe821b255ac2ab6f2e',
-  '2af8c63918675c5ccca1d46fd763e462ea8cefabd6cc41ebdcefa85bc45049b6',
-  '005f91acca0cecfc7ef7c2f731e9a7e178a6a8268e88a048caf54ac762047dcc',
-  '88f8c7363d7b689829e712b39f26c09ca9856685cc71fd8b1e05cbeb43027715',
-  '0b6d9bffd6629d4855bf44b5d7f2e99b88e9732020cd84f72919dcae35020a13',
-  '03596ac0849e4e91a39367934e7555ab166eb9084a5ca2bb15a3a0230b9d0539',
-  '6e95b89a2a3ca407abf6b80591d03c9b7581db32103f51e3f6db29b3cf726f7c',
-  '9ff646e3ea1f2be1d70cad2c5e2457e8c9e0aa513a435f29a227f94b15b8b347',
-]);
+const SHA256_HEX = /^[0-9a-f]{64}$/;
 const LEAVES = [...Object.keys(PF_MANIFEST_FILES), 'manifest.json', 'EnvaraPFInstall'].sort();
 const within = (base, target) => target === base || (!path.relative(base, target).startsWith('../') && !path.isAbsolute(path.relative(base, target)));
 export const PF_AUTHORIZATION_INFO = `<?xml version="1.0" encoding="UTF-8"?>
@@ -136,7 +90,7 @@ export function validateAuthorizationPlan(plan, manifestSHA256) {
     assert.equal(plan[key], false, `Authorization plan ${key} must remain false`);
   assert.equal(plan.manifestSHA256, manifestSHA256);
   if (plan.existingInstallation === 'known-prior') {
-    assert.ok(KNOWN_PRIORS.has(plan.priorManifestSHA256), 'Only a fixed reviewed prior snapshot is accepted');
+    assert.ok(SHA256_HEX.test(plan.priorManifestSHA256 ?? '') && plan.priorManifestSHA256 !== manifestSHA256, 'Prior installation must carry a valid distinct manifest SHA-256');
     assert.equal(plan.requiresUpgradeApproval, true);
   }
   if (plan.privateRuntimeInspectionRequired === true) {

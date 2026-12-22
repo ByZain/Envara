@@ -25,8 +25,8 @@ static int staged_ticket_fixture(void) {
     struct envara_app_native_factory f={0};
     strcpy(f.plan.run_id,"00000000-0000-4000-8000-000000000003");
     memset(f.plan.lease_sha256,'a',64);f.plan.lease_sha256[64]=0;
-    f.app.schema=1;f.request.schema=ENVARA_GUI_SCHEMA;f.mode=ENVARA_PF_PRODUCTION_FRONT;
-    /* This seam exercises the Notion front profile explicitly. A zero-initialised factory selects the generic cold profile, whose live mode is ROUTED. */
+    f.app.schema=1;f.request.schema=ENVARA_GUI_SCHEMA;f.mode=ENVARA_PF_PRODUCTION_ROUTED;
+    /* All profiles now use transparent kernel-level !lo0 route-to utun (ROUTED). */
     f.notion_front=1;
     if(ticket_verify(&f.app,&f.request,f.plan.run_id,f.plan.lease_sha256,&f)||bundle_calls!=1||mode_calls!=1||live_calls!=1)return 50;
     bundle_valid=0;
@@ -46,7 +46,7 @@ static int staged_ticket_fixture(void) {
     if(ticket_verify(&f.app,&f.request,f.plan.run_id,f.plan.lease_sha256,&f))return 58;
     f.mode=ENVARA_PF_PRODUCTION_EMPTY;
     if(ticket_verify(&f.app,&f.request,f.plan.run_id,f.plan.lease_sha256,&f)!=-1)return 59;
-    f.mode=ENVARA_PF_PRODUCTION_FRONT;before=mode_calls;
+    f.mode=ENVARA_PF_PRODUCTION_ROUTED;before=mode_calls;
     struct envara_app_registration app=f.app;app.schema++;
     struct envara_gui_request request=f.request;request.console_uid++;
     char hash[65];strcpy(hash,f.plan.lease_sha256);hash[0]='b';

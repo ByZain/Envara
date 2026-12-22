@@ -26,6 +26,24 @@ async function output(binary, args) {
   try { return { code: 0, value: JSON.parse((await execute(binary, args, { timeout: 15000 })).stdout) }; }
   catch (error) { assert.equal(typeof error.code, 'number'); return { code: error.code, value: JSON.parse(error.stdout) }; }
 }
+function replaceFunction(source, name, replacement) {
+  const start = source.indexOf(`static int ${name}(`);
+  assert.ok(start >= 0);
+  let index = source.indexOf('{', start), depth = 0, quote = null, escaped = false;
+  const body = index;
+  for (; index < source.length; index++) {
+    const character = source[index];
+    if (quote) {
+      if (escaped) escaped = false;
+      else if (character === '\\') escaped = true;
+      else if (character === quote) quote = null;
+    } else if (character === '"' || character === "'") quote = character;
+    else if (character === '{') depth++;
+    else if (character === '}' && --depth === 0) break;
+  }
+  assert.ok(index < source.length);
+  return source.slice(0, body) + `{ ${replacement} }` + source.slice(index + 1);
+}
 test('native status is inert without the authenticated root controller and unknown operations are refused', onlyMac, async () => {
   await native(async binary => {
     for (const args of [[], ['hook-status', 'untrusted'], ['generic-delete'], ['--request-canary']]) {
@@ -44,6 +62,44 @@ test('native status is inert without the authenticated root controller and unkno
       }
     }
   });
+});
+test('native PF status accepts one exact Enabled or Disabled line and fails closed otherwise', onlyMac, async () => {
+  const temporary = await realpath(await mkdtemp(path.join(tmpdir(), 'envara-pf-status-test-')));
+  try {
+    const directory = path.dirname(source);
+    let mock = await readFile(source, 'utf8');
+    mock = replaceFunction(mock, 'fixed_pfctl', `
+      (void)mode;
+      if (!fixture_status_ok) return 0;
+      size_t length = strlen(fixture_status_text);
+      if (length > TEXT_LIMIT) length = TEXT_LIMIT;
+      memcpy(output, fixture_status_text, length);
+      output[length] = 0;
+      return 1;
+    `);
+    await writeFile(path.join(temporary, 'mock-hook.c'), mock);
+    const harness = String.raw`
+#include <stddef.h>
+#include <string.h>
+static const char *fixture_status_text = "";
+static int fixture_status_ok = 1;
+#include "mock-hook.c"
+int main(void) {
+    fixture_status_text = "Status: Enabled for 0 days 00:00:02"; if (pf_status() != PF_STATUS_ENABLED) return 1;
+    fixture_status_text = "Status: Disabled"; if (pf_status() != PF_STATUS_DISABLED) return 2;
+    fixture_status_text = "Status: EnabledUnknown"; if (pf_status() != PF_STATUS_UNKNOWN) return 3;
+    fixture_status_text = "Status: Enabled\nStatus: Disabled\n"; if (pf_status() != PF_STATUS_UNKNOWN) return 4;
+    fixture_status_text = "State Table\n"; if (pf_status() != PF_STATUS_UNKNOWN) return 5;
+    fixture_status_ok = 0; fixture_status_text = "Status: Disabled"; if (pf_status() != PF_STATUS_UNKNOWN) return 6;
+    return 0;
+}`;
+    await writeFile(path.join(temporary, 'fixture.c'), harness);
+    const binary = path.join(temporary, 'fixture'), ledger = path.join(temporary, 'ledger.o');
+    const common = ['-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', '-DENVARA_PF_RUN_LEDGER_INERT', '-I', directory, '-I', temporary];
+    await execute('/usr/bin/clang', [...common, '-c', ledgerSource, '-o', ledger], { timeout: 30000 });
+    await execute('/usr/bin/clang', [...common, '-Wno-unused-function', path.join(temporary, 'fixture.c'), ledger, '-o', binary], { timeout: 30000 });
+    await execute(binary, [], { timeout: 15000 });
+  } finally { await rm(temporary, { recursive: true, force: true }); }
 });
 test('native bounded JSON parser binds the lease to run and nonce and rejects extra, duplicate or zero-ticket input', onlyMac, async () => {
   const harness = `
@@ -227,8 +283,13 @@ static int inert_prior_ioctl(int fd,unsigned long op,...) {
 int main(void) {
     int pipefd[2]; if (pipe(pipefd)) return 1; HookRoot root = {0}; root.count = 7; strcpy(root.canonical,ROOT_RULE_HASH);
     for (uint32_t i = 0; i < 7; i++) snprintf(root.rows[i].anchor_call,1024,"verified.foreign.%u",i);
-    char digest[65]; if (!prior_anchors_empty(pipefd[0],&root,digest) || observed != 94 || strlen(digest) != 64) return 2;
-    for (scenario = 1; scenario < 5; scenario++) { observed = 0; if (prior_anchors_empty(pipefd[0],&root,digest)) return 2 + scenario; }
+    char digest[65]; uint32_t counts[8][6]; memset(counts,0xaa,sizeof(counts));
+    if (!prior_anchors_read(pipefd[0],&root,digest,counts) || observed != 94 || strlen(digest) != 64 || !prior_anchors_empty(counts)) return 2;
+    for (scenario = 1; scenario < 5; scenario++) {
+        observed = 0; memset(counts,0,sizeof(counts)); int read = prior_anchors_read(pipefd[0],&root,digest,counts);
+        if (scenario <= 2) { if (!read || observed != 94 || prior_anchors_empty(counts)) return 2 + scenario; }
+        else if (read) return 2 + scenario;
+    }
     scenario = 0; observed = 0; uint32_t count;
     if (prior_count(pipefd[0],&root,-1,123,&count) || observed) return 8;
     if (prior_count(pipefd[1],&root,-1,4,&count) || observed) return 9;
@@ -288,14 +349,110 @@ int main(void) {
 });
 test('hook source has no self-authorization, generic PF command, state clearing or installed network activation', async () => {
   const text = await readFile(source, 'utf8');
-  assert.doesNotMatch(text, /Authorization|DIOCSTART|DIOCSTOP|DIOCCLRSTATES|DIOCCHANGERULE|["']-f["']|["']-E["']|["']-X["']/);
+  assert.doesNotMatch(text, /Authorization|DIOCSTART|DIOCSTOP|DIOCCLRSTATES|DIOCCHANGERULE|["']-d["']|["']-f["']|["']-E["']|["']-X["']/);
   assert.match(text, /arc4random_buf/); assert.match(text, /lease_valid\(lease\).*read_root\(read_fd/s);
   assert.match(text, /request->rule\.ticket != ticket/); assert.match(text, /leaf_empty\(read_fd,lease->anchor\)/);
-  assert.match(text, /is_delete && \(!proof\.readable \|\| !proof\.disabled \|\| !find_identity\(&proof\.root,&input\.lease,&known\)/);
+  assert.match(text, /is_delete && \(!proof\.readable \|\| !find_identity\(&proof\.root,&input\.lease,&known\)/);
+  assert.doesNotMatch(text, /is_delete && \(!proof\.readable \|\| !proof\.disabled/);
   assert.doesNotMatch(text, /is_delete && \(!proof\.hook_verified/);
+  assert.match(text, /proof\.disabled \|\| proof\.coexistence/);
+  assert.match(text, /prior_anchors_read/); assert.match(text, /prior_anchors_empty/);
+  assert.ok(text.includes('\\"pfDisabled\\":%s,\\"pfCoexistence\\":%s,\\"foreignRootRuleset\\":%s'));
   assert.match(text, /"io\.envara\.pf\.run\."/); assert.match(text, /root-canary-native-20261008/);
   assert.match(text, /owned_write_template[\s\S]*anchor_relative == 0/);
   assert.match(text, /owned_readback[\s\S]*anchor_relative == 1/);
   assert.doesNotMatch(text, /anchor_relative\s*(?:<=\s*1|==\s*0\s*\|\|)/);
   assert.match(text, /productionReady\\":false/);
+});
+
+test('stock macOS 13-26 Apple PF root (scrub-anchor + com.apple/*) passes host pins, strict/coexistence preflight, and refuses foreign or latent rules', onlyMac, async () => {
+  const temporary = await realpath(await mkdtemp(path.join(tmpdir(), 'envara-pf-stock-apple-test-')));
+  try {
+    const directory = path.dirname(source);
+    let mock = await readFile(source, 'utf8');
+    mock = replaceFunction(mock, 'fixed_pfctl', `
+      if (mode == 0) {
+          strcpy(output, fixture_pf_enabled ? "Status: Enabled for 0 days 00:01:00\\n" : "Status: Disabled\\n");
+          return 1;
+      }
+      if (fixture_foreign_root_rule) {
+          strcpy(output, "scrub-anchor \\"com.apple/*\\" all fragment reassemble\\nanchor \\"com.apple/*\\" all\\nanchor \\"org.thirdparty/*\\" all\\n");
+      } else {
+          strcpy(output, "scrub-anchor \\"com.apple/*\\" all fragment reassemble\\nanchor \\"com.apple/*\\" all\\n");
+      }
+      return 1;
+    `);
+    await writeFile(path.join(temporary, 'mock-hook.c'), mock);
+    const harness = String.raw`
+#include <stdarg.h>
+#include <sys/ioctl.h>
+#include <stdint.h>
+static int fixture_pf_enabled = 0;
+static int fixture_latent_firewall_rule = 0;
+static int fixture_foreign_root_rule = 0;
+static int fixture_ioctl(int fd, unsigned long op, ...);
+#define ioctl fixture_ioctl
+#include "mock-hook.c"
+#undef ioctl
+static int fixture_ioctl(int fd, unsigned long op, ...) {
+    (void)fd; va_list args; va_start(args, op);
+    EnvaraPFHookRequest *r = va_arg(args, EnvaraPFHookRequest *); va_end(args);
+    if (op == ENVARA_PF_HOOK_GET_RULES) {
+        r->ticket = 42;
+        if (!r->anchor[0]) {
+            if (r->rule.action == 0) { r->nr = fixture_foreign_root_rule ? 2 : 1; return 0; }
+            if (r->rule.action == 2 || r->rule.action == 4 || r->rule.action == 8 || r->rule.action == 11) { r->nr = 1; return 0; }
+            r->nr = 0; return 0;
+        }
+        if (!strcmp(r->anchor, "com.apple")) {
+            r->nr = r->rule.action == 0 ? 2 : 0; return 0;
+        }
+        if (!strcmp(r->anchor, "com.apple/200.AirDrop")) { r->nr = 0; return 0; }
+        if (!strcmp(r->anchor, "com.apple/250.ApplicationFirewall")) {
+            r->nr = (fixture_latent_firewall_rule && r->rule.action == 0) ? 1 : 0; return 0;
+        }
+        errno = EINVAL; return -1;
+    }
+    if (op == ENVARA_PF_HOOK_GET_RULE) {
+        uint32_t idx = r->nr; unsigned char act = r->rule.action;
+        char anchor[1024]; strcpy(anchor, r->anchor);
+        memset(r, 0, sizeof(*r)); strcpy(r->anchor, anchor); r->nr = r->rule.nr = idx; r->rule.action = act; r->ticket = 42;
+        if (!anchor[0]) {
+            if (idx == 0) { strcpy(r->anchor_call, "com.apple/*"); r->rule.anchor_wildcard = 1; return 0; }
+            if (idx == 1 && fixture_foreign_root_rule) { strcpy(r->anchor_call, "org.thirdparty/*"); r->rule.anchor_wildcard = 1; return 0; }
+            return -1;
+        }
+        if (!strcmp(anchor, "com.apple")) {
+            strcpy(r->anchor_call, idx == 0 ? "200.AirDrop/*" : "250.ApplicationFirewall/*");
+            r->rule.anchor_wildcard = 1; return 0;
+        }
+        return -1;
+    }
+    return -1;
+}
+int main(void) {
+    if (!pins_verified()) return 1;
+    int pipefd[2]; if (pipe(pipefd)) return 2;
+    const char *run = "00112233-4455-4677-8899-aabbccddeeff";
+    HookProof p1 = prove(pipefd[0], run, NULL, 0);
+    if (!p1.pins || !p1.readable || !p1.disabled || !p1.compatible || p1.foreign_root || !p1.prior_readable || !p1.prior_empty || !p1.prior_compatible || p1.root.base_count != 1) return 3;
+    fixture_latent_firewall_rule = 1;
+    HookProof p2 = prove(pipefd[0], run, NULL, 0);
+    if (!p2.compatible || p2.prior_empty || p2.prior_compatible) return 4;
+    fixture_pf_enabled = 1;
+    HookProof p3 = prove(pipefd[0], run, NULL, 0);
+    if (!p3.enabled || !p3.coexistence || !p3.prior_readable || !p3.prior_compatible) return 5;
+    fixture_foreign_root_rule = 1;
+    HookProof p4 = prove(pipefd[0], run, NULL, 0);
+    if (p4.compatible || !p4.foreign_root) return 6;
+    close(pipefd[0]); close(pipefd[1]);
+    return 0;
+}`;
+    await writeFile(path.join(temporary, 'fixture.c'), harness);
+    const binary = path.join(temporary, 'fixture'), ledger = path.join(temporary, 'ledger.o');
+    const common = ['-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', '-DENVARA_PF_RUN_LEDGER_INERT', '-I', directory, '-I', temporary];
+    await execute('/usr/bin/clang', [...common, '-c', ledgerSource, '-o', ledger], { timeout: 30000 });
+    await execute('/usr/bin/clang', [...common, '-Wno-unused-function', path.join(temporary, 'fixture.c'), ledger, '-o', binary], { timeout: 30000 });
+    await execute(binary, [], { timeout: 15000 });
+  } finally { await rm(temporary, { recursive: true, force: true }); }
 });

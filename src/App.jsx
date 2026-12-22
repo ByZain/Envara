@@ -168,7 +168,8 @@ function WorkspaceApp() {
   }) : undefined, []);
   useEffect(() => {
     if (!toast) return;
-    const timer = setTimeout(() => setToast(null), 6000);
+    const delay = toast.type === "error" ? 15000 : 6000;
+    const timer = setTimeout(() => setToast(null), delay);
     return () => clearTimeout(timer);
   }, [toast]);
   useEffect(() => {

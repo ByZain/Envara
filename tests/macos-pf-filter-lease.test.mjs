@@ -190,6 +190,7 @@ int main(int argc,char **argv) {
     if(!strcmp(scenario,"root-label"))hook.rule.label[0]='x';
     if(!strcmp(scenario,"root-route"))hook.rule.rt=2;
     if(!strcmp(scenario,"prior-dirty"))prior_dirty=1;
+    if(!strcmp(scenario,"enabled-prior-dirty")) { fixture_disabled=0; prior_dirty=1; }
     if(!strcmp(scenario,"namespace-missing"))namespace_present=0;
     if(!strcmp(scenario,"read-error"))read_error=1;
     if(!strcmp(scenario,"path-inode"))path_fault=1;
@@ -197,7 +198,7 @@ int main(int argc,char **argv) {
     if(!strcmp(scenario,"path-type"))path_fault=3;
     if(!strcmp(scenario,"fd-type"))descriptor_fault=3;
     if(!strcmp(scenario,"enabled-pf"))fixture_disabled=0;
-    int expected=!strcmp(scenario,"success")||!strcmp(scenario,"exclusive")||!strcmp(scenario,"enabled-pf")||!strncmp(scenario,"held-",5);
+    int expected=!strcmp(scenario,"success")||!strcmp(scenario,"exclusive")||!strcmp(scenario,"enabled-pf")||!strcmp(scenario,"enabled-prior-dirty")||!strncmp(scenario,"held-",5);
     assert(envara_pf_hook_filter_open(run,json,length,&held)==expected);
     if(!expected) {assert(!held);ensure_unlock(&lease,json,length);return 0;}
     assert(held&&envara_pf_hook_filter_matches(held,json,length)&&envara_pf_hook_filter_guard(held,-1));
@@ -228,7 +229,7 @@ int main(int argc,char **argv) {
     if(fixture_uid||fixture_euid||fixture_pid!=getpid())assert(!envara_pf_hook_filter_matches(held,json,length));
     fixture_uid=fixture_euid=0;fixture_pid=getpid();path_fault=descriptor_fault=read_error=0;fixture_pins=1;
     close(write_fd);envara_pf_hook_filter_close(held);held=NULL;ensure_unlock(&lease,json,length);
-    if(!strcmp(scenario,"exclusive")||!strcmp(scenario,"success")||!strcmp(scenario,"enabled-pf")) {
+    if(!strcmp(scenario,"exclusive")||!strcmp(scenario,"success")||!strcmp(scenario,"enabled-pf")||!strcmp(scenario,"enabled-prior-dirty")) {
         assert(envara_pf_hook_filter_open(run,json,length,&held));envara_pf_hook_filter_close(held);ensure_unlock(&lease,json,length);
     }
     envara_pf_hook_filter_close(NULL);return 0;
@@ -244,14 +245,14 @@ test('issued FILTER lease, guard and close preserve exact ownership with only mo
         .replace(/^#define ROOT_TEXT_HASH .*$/m, '#define ROOT_TEXT_HASH fixture_text_hash');
       mock = replaceFunction(mock, 'pins_verified', 'return fixture_pins;');
       mock = replaceFunction(mock, 'fixed_pfctl', '(void)mode; strcpy(output,fixture_rules); return 1;');
-      mock = replaceFunction(mock, 'pf_disabled', 'return fixture_disabled;');
+      mock = replaceFunction(mock, 'pf_status', 'return fixture_disabled ? PF_STATUS_DISABLED : PF_STATUS_ENABLED;');
       await writeFile(path.join(temporary, 'mock-hook.c'), mock);
       await writeFile(path.join(temporary, 'fixture.c'), harness);
       const common = ['-std=c11', '-O1', '-Wall', '-Wextra', '-Werror', '-DENVARA_PF_RUN_LEDGER_INERT', '-I', directory];
       const object = path.join(temporary, 'ledger.o'), binary = path.join(temporary, 'fixture');
       await execute('/usr/bin/clang', [...common, '-c', path.join(directory, 'pf-run-ledger.c'), '-o', object], { timeout: 30000 });
       await execute('/usr/bin/clang', [...common, '-Wno-unused-function', path.join(temporary, 'fixture.c'), object, '-o', binary], { timeout: 30000 });
-      const cases = ['success', 'exclusive', 'enabled-pf', 'retired', 'delete-intent', 'unknown', 'allocation-only', 'wrong-run',
+      const cases = ['success', 'exclusive', 'enabled-pf', 'enabled-prior-dirty', 'retired', 'delete-intent', 'unknown', 'allocation-only', 'wrong-run',
         'wrong-lease', 'nonroot-uid', 'nonroot-euid', 'pins', 'root-extra', 'root-missing', 'root-ticket', 'root-owner',
         'root-label', 'root-route', 'prior-dirty', 'namespace-missing', 'read-error', 'path-inode', 'path-uid', 'path-type',
         'fd-type', 'held-uid', 'held-euid', 'held-pid', 'held-path', 'held-fd', 'held-read-error', 'held-pins',

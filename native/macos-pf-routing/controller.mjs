@@ -264,6 +264,9 @@ const CASE_TARGETS = Object.freeze({ 'tcp-concurrent': { protocol: 'tcp', host: 
   'dns-tcp53': { protocol: 'tcp', host: '1.1.1.1', port: 53 } });
 const checks = () => Object.fromEntries(PF_CHECKS.map(key => [key, false]));
 const diagnosticFlags = () => ({ acceptanceProtocol: 'envara-pf-acceptance/v1', acceptanceOnly: true, ready: false, productionReceiptAllowed: false, protected: false });
+const hookCoexistence = value => value?.pfCoexistence === true && value?.pfDisabled !== true;
+const ownedRootHookCreationReady = value => value?.canCreateOwnedHook === true && value?.foreignRootRuleset !== true &&
+  (value?.pfDisabled === true || hookCoexistence(value)) && value?.pinsVerified === true && value?.originalRootCompatible === true;
 const HOOK_OPERATIONS = Object.freeze(['hook-status', 'insert-owned-root-hook', 'delete-owned-root-hook']);
 const FILTER_FAILURE_REASONS = new Set(['AUTHENTICATED_ROOT_CONTROLLER_REQUIRED', 'SIGNAL_BOUNDARY_UNAVAILABLE',
   'BOUNDED_PRIVATE_INPUT_REQUIRED', 'INVALID_PRIVATE_FILTER_INPUT', 'EXACT_ISSUED_LEASE_REQUIRED',
@@ -552,7 +555,9 @@ export function pfTunnelCoreConfig({ proxy: input, udpPolicy = 'block', ipv4Addr
     tun: { enable: true, device: '', stack: 'gvisor', 'file-descriptor': 3, mtu: 9000,
       'auto-route': false, 'auto-redirect': false, 'auto-detect-interface': false,
       'dns-hijack': [], 'strict-route': false, 'inet6-address': [], 'disable-icmp-forwarding': true },
-    sniffer: { enable: false }, ntp: { enable: false, 'write-to-system': false },
+    sniffer: { enable: true, 'force-dns-mapping': true, 'parse-pure-ip': true, 'override-destination': true,
+      sniff: { TLS: { ports: [443, 8443] }, HTTP: { ports: [80, 8080, 8880] } } },
+    ntp: { enable: false, 'write-to-system': false },
     profile: { 'store-selected': false, 'store-fake-ip': false },
     'proxy-providers': {}, 'rule-providers': {}, 'proxy-groups': [], listeners: [], tunnels: [],
     proxies: [{ name: 'ENVARA_MANAGED_ROUTE', type: 'socks5', server: proxy.host, port: proxy.port,
@@ -582,6 +587,7 @@ export class MacOSPFExecutor {
     this.lock = null; this.runtimeParent = null; this.runtimeDirectory = null; this.runtimeRunId = null;
     this.runDirectories = new Map(); this.registryIdentity = null; this.registryUnlinkAttempted = false; this.lockUnlinkAttempted = false;
     this.rootHookLease = null; this.rootHookMutationUncertain = false; this.rootHookDeleteAttempted = false; this.rootHookRetiredProof = null;
+    this.pfCoexistence = null;
     this.pfToken = null; this.pfReferenceMutationAttempted = false; this.pfReferenceReleaseAttempted = false; this.pfReferenceReleased = false;
     this.filterCommitted = null; this.filterReplacementBusy = false; this.filterReplacementUncertain = false;
     this.appLeases = new Map(); this.appTransports = new Map(); this.retiredAppLeases = new Set();
@@ -663,7 +669,8 @@ export class MacOSPFExecutor {
       const result = JSON.parse((await this.command(`${PF_INSTALL_ROOT}/envara-pf-native`, ['status'])).stdout);
       nativeAvailable = result?.ok === true && result.schema === 'envara.macos-pf-native/v1' && result.backend === 'pf-utun' && result.realmGID?.min === 7100 && result.realmGID?.max === 7999;
     } catch {}
-    let ownedRootHook = { canCreateOwnedHook: false, ownedRootHookVerified: false, originalRootCompatible: false, pinsVerified: false, pfDisabled: false };
+    let ownedRootHook = { canCreateOwnedHook: false, ownedRootHookVerified: false, originalRootCompatible: false, pinsVerified: false,
+      pfDisabled: false, pfCoexistence: false, foreignRootRuleset: false };
     try { ownedRootHook = await this.readHookStatus(runId ? { runId } : this.rootHookLease ? { lease: this.rootHookLease } : {}); } catch {}
     pf.priorAnchorsCompatible = ownedRootHook.priorAnchorsCompatible === true;
     return { consoleUID, pf, ownedRootHook, exactStateCleanupSupported: false, fixtureOperations: nativeAvailable ? [...this.fixtureOperations] : [],
@@ -693,7 +700,8 @@ export class MacOSPFExecutor {
   async readHookStatus(params = {}) {
     const value = await this.nativeRootHookRequest('hook-status', params);
     if (value.readOnly !== true || value.priorAnchorsCompatible === true &&
-        (value.priorRootDerivedAnchorCount !== 7 || !/^[0-9a-f]{64}$/.test(value.priorRulesetCountsSHA256 ?? ''))) throw failure('APPLICATION_ROUTING_NOT_READY');
+        (!Number.isInteger(value.priorRootDerivedAnchorCount) || value.priorRootDerivedAnchorCount < 1 || value.priorRootDerivedAnchorCount > 16 ||
+          !/^[0-9a-f]{64}$/.test(value.priorRulesetCountsSHA256 ?? ''))) throw failure('APPLICATION_ROUTING_NOT_READY');
     return value;
   }
   async inspectOwnedRootHook(lease = null) {
@@ -710,6 +718,7 @@ export class MacOSPFExecutor {
     const lease = validatePFRootHookLease(value.lease, runId);
     if (value.ownedRootHookVerified !== true || value.ticketSource !== 'this-INSERT-return-only') throw failure('APPLICATION_ROUTING_NOT_READY');
     this.rootHookLease = lease;
+    this.pfCoexistence = hookCoexistence(value);
     await this.inspectOwnedRootHook(lease);
     this.rootHookMutationUncertain = false;
     return lease;
@@ -718,7 +727,8 @@ export class MacOSPFExecutor {
     const state = value.namespaceState;
     if (!['absent', 'present', 'unknown'].includes(state) || value.namespaceReclaimed !== (state === 'absent') ||
         value.namespaceExists !== (state === 'present') || value.cleanupPending !== (state !== 'absent') ||
-        value.ownedRootHookRemoved !== true || value.originalRootRestored !== true || value.pinsVerified !== true || value.pfDisabled !== true ||
+        value.ownedRootHookRemoved !== true || value.originalRootRestored !== true || value.originalRootCompatible === false ||
+        value.foreignRootRuleset === true || value.pinsVerified !== true ||
         lease && (value.receiptRetired !== true || value.originalRootSHA256 !== lease.rootBeforeSHA256 || value.originalRootTextSHA256 !== lease.rootBeforeTextSHA256)) throw failure('APPLICATION_ROUTING_NOT_READY');
     return { ownedRootHookRemoved: true, originalRootRestored: true, receiptRetired: value.receiptRetired === true,
       namespaceState: state, namespaceReclaimed: state === 'absent', namespaceExists: state === 'present', cleanupPending: state !== 'absent' };
@@ -832,8 +842,10 @@ export class MacOSPFExecutor {
   }
   async inspectLoopbackPFScope() {
     const interfaces = pfInterfaceFlags((await this.command('/sbin/pfctl', ['-v', '-s', 'Interfaces'])).stdout);
+    const allSkipped = interfaces.get('all') === true || interfaces.get('ALL') === true;
+    const nonLoopbackOk = interfaces.has('lo0') && !allSkipped && interfaces.get('utun') !== true && interfaces.get('en') !== true;
     return { lo0Skipped: interfaces.has('lo0') ? interfaces.get('lo0') : null,
-      lo0FilteringVerified: interfaces.get('lo0') === false && interfaces.get('all') !== true && interfaces.get('lo') !== true };
+      lo0FilteringVerified: nonLoopbackOk };
   }
   async requireEmptyOwnedAnchor() {
     if (!this.ownedAnchor()) throw failure('APPLICATION_ROUTING_NOT_READY');
@@ -1971,27 +1983,36 @@ export class MacOSPFExecutor {
     if (!this.rootHookLease) throw failure('APPLICATION_ROUTING_NOT_READY');
     const proof = await this.inspectOwnedRootHook(this.rootHookLease);
     if (proof.priorAnchorsCompatible !== true) throw failure('APPLICATION_ROUTING_NOT_READY');
+    const coexistence = hookCoexistence(proof);
+    // Latch the mode observed before -E so release confirmation knows whether
+    // PF was enabled at run start and must remain enabled afterward.
+    this.pfCoexistence = coexistence;
     const existingStates = await this.command('/sbin/pfctl', ['-ss']);
-    if (existingStates.stdout.trim()) throw failure('APPLICATION_ROUTING_NOT_READY');
+    const foreignStatesAbsent = !existingStates.stdout.trim();
+    if (!coexistence && !foreignStatesAbsent) throw failure('APPLICATION_ROUTING_NOT_READY');
     this.pfReferenceMutationAttempted = true;
     const result = await this.command('/sbin/pfctl', ['-E']);
     const token = /Token\s*:\s*([0-9]{1,20})/i.exec(`${result.stdout}\n${result.stderr}`)?.[1];
     // No token means the reference cannot be safely released; refuse use.
     if (!token) throw failure('APPLICATION_ROUTING_NOT_READY');
     this.pfToken = token;
-    return { existingForeignPFStatesAbsentBeforeEnable: true };
+    return coexistence ? { existingForeignPFStatesAbsentBeforeEnable: foreignStatesAbsent, pfCoexistence: true }
+      : { existingForeignPFStatesAbsentBeforeEnable: true };
   }
   async confirmOwnedReferenceReleased() {
     if (!this.pfReferenceReleaseAttempted || !this.rootHookLease) throw failure('APPLICATION_ROUTING_NOT_READY');
     const status = await this.readHookStatus({ lease: this.rootHookLease });
-    if (status.pfDisabled !== true) throw failure('APPLICATION_ROUTING_NOT_READY');
+    if (this.pfCoexistence === true) {
+      if (this.pfReferenceReleased !== true || status.originalRootCompatible !== true || status.foreignRootRuleset === true) throw failure('APPLICATION_ROUTING_NOT_READY');
+    } else if (status.pfDisabled !== true) throw failure('APPLICATION_ROUTING_NOT_READY');
     this.pfToken = null; this.pfReferenceReleased = true;
     return true;
   }
   async releaseOwnedReference() {
     // A lost -X reply never grants another mutation using the same token.
-    // This bounded experiment starts with PF disabled; a fresh disabled status
-    // can reconcile the issued release, otherwise it remains unknown.
+    // Strict mode reconciles from a fresh disabled status. Coexistence keeps
+    // PF enabled externally, so only a successful issued refcount release can
+    // confirm it, after the hook proof remains readable and compatible.
     if (this.pfReferenceReleaseAttempted) return this.confirmOwnedReferenceReleased();
     if (!this.pfToken) {
       if (this.pfReferenceMutationAttempted) throw failure('APPLICATION_ROUTING_NOT_READY');
@@ -2000,6 +2021,7 @@ export class MacOSPFExecutor {
     this.pfReferenceReleaseAttempted = true;
     await this.command('/sbin/pfctl', ['-X', this.pfToken]);
     this.pfToken = null; this.pfReferenceReleased = true;
+    if (this.pfCoexistence === true) return this.confirmOwnedReferenceReleased();
   }
   async identify(pid) {
     const response = await this.command(`${PF_INSTALL_ROOT}/envara-pf-native`, ['identity', '--pid', String(pid)]);
@@ -2150,10 +2172,10 @@ export class MacOSPFController {
       acceptanceOnly: true, productionReceiptAllowed: false, readOnly: true,
       acceptanceProtocol: 'envara-pf-acceptance/v1', anchor: input.runId ? pfRoutingAnchor(input.runId) : null, namespacePrefix: PF_ROUTING_NAMESPACE, freshNamespaceRequired: true,
       stockAppleAnchorHookVerified: state.operatingSystem.pf?.stockAppleAnchorHook === true,
-      ownedRootHookCanCreate: state.authorized === true && state.operatingSystem.ownedRootHook?.canCreateOwnedHook === true &&
-        state.operatingSystem.ownedRootHook?.pfDisabled === true && state.operatingSystem.ownedRootHook?.pinsVerified === true &&
-        state.operatingSystem.ownedRootHook?.originalRootCompatible === true,
+      ownedRootHookCanCreate: state.authorized === true && ownedRootHookCreationReady(state.operatingSystem.ownedRootHook),
       ownedRootHookVerified: state.authorized === true && state.operatingSystem.ownedRootHook?.ownedRootHookVerified === true,
+      pfCoexistence: state.operatingSystem.ownedRootHook?.pfCoexistence === true,
+      foreignRootRuleset: state.operatingSystem.ownedRootHook?.foreignRootRuleset === true,
       priorPFAnchorsCompatible: state.operatingSystem.pf?.priorAnchorsCompatible === true,
       fixtureEgressSkipVerified: state.operatingSystem.pf?.fixtureEgressSkipVerified === true,
       lo0SkipVerified: state.operatingSystem.pf?.lo0SkipVerified === true,
@@ -2356,8 +2378,7 @@ export class MacOSPFController {
         typeof selected.workspace.timezone !== 'string' || typeof selected.workspace.locale !== 'string') throw failure('APPLICATION_APP_CONTEXT_REFUSED');
     const state = await this.state({ runId: input.runId });
     if (!state.authorized) throw failure('APPLICATION_ROUTING_AUTHORIZATION_REQUIRED');
-    if (state.operatingSystem.ownedRootHook?.canCreateOwnedHook !== true || state.operatingSystem.ownedRootHook?.pfDisabled !== true ||
-        state.operatingSystem.ownedRootHook?.pinsVerified !== true || state.operatingSystem.ownedRootHook?.originalRootCompatible !== true ||
+    if (!ownedRootHookCreationReady(state.operatingSystem.ownedRootHook) ||
         state.operatingSystem.pf?.lo0SkipVerified !== true || state.operatingSystem.noStateNativeAvailable !== true) throw failure('APPLICATION_ROUTING_NOT_READY');
     /* A later run in the same controller session starts from a fresh executor
      * latch set, and only once every earlier run's resources are released. */
@@ -2379,7 +2400,7 @@ export class MacOSPFController {
       native: this.executor.kind === 'native',
       phase: 'preparing', stage: 'register', realms: [], stateless: true, cleanupUncertain: false,
       lockAcquired: false, rootHookMutationAttempted: false, rootHookVerified: false, rootHookLease: null,
-      pfReferenceAttempted: false, pfReferenceAcquired: false, resumed: false, staged: false };
+      pfReferenceAttempted: false, pfReferenceAcquired: false, pfCoexistence: hookCoexistence(state.operatingSystem.ownedRootHook), resumed: false, staged: false };
     run.managedIdentity = { pid: selected.managedRoute.corePid, ...managedIdentity };
     this.usedRunIds.add(run.runId); this.appRuns.set(run.runId, run); progress.created = true;
     try {
@@ -2407,7 +2428,8 @@ export class MacOSPFController {
       await this.executor.persistRun(run);
       run.stage = 'pf-reference'; run.pfReferenceAttempted = true; await this.executor.persistRun(run);
       const enabled = await this.executor.enableOwnedReference(); run.pfReferenceAcquired = true;
-      if (enabled?.existingForeignPFStatesAbsentBeforeEnable !== true) throw failure('APPLICATION_ROUTING_NOT_READY'); await this.executor.persistRun(run);
+      run.pfCoexistence = run.pfCoexistence || enabled?.pfCoexistence === true || this.executor.pfCoexistence === true;
+      if (enabled?.existingForeignPFStatesAbsentBeforeEnable !== true && run.pfCoexistence !== true) throw failure('APPLICATION_ROUTING_NOT_READY'); await this.executor.persistRun(run);
       run.stage = 'transport';
       run.transport = await this.executor.startApplicationTransport({ runId: run.runId, environmentId: run.environmentId,
         proxy: selected.proxy, udpPolicy: 'block', leaseSHA256: run.leaseSHA256, consoleUID: realm.consoleUID });
@@ -2693,8 +2715,7 @@ export class MacOSPFController {
           new Set(caseIds).size !== caseIds.length || caseIds.some(caseId => !CONTROLLED_CASES.includes(caseId)))) throw failure('APPLICATION_ROUTING_PROTOCOL_ERROR');
       const state = await this.state({ runId: input.runId });
       if (!state.authorized) throw failure('APPLICATION_ROUTING_AUTHORIZATION_REQUIRED');
-      if (state.operatingSystem.ownedRootHook?.canCreateOwnedHook !== true || state.operatingSystem.ownedRootHook?.pfDisabled !== true ||
-          state.operatingSystem.ownedRootHook?.pinsVerified !== true || state.operatingSystem.ownedRootHook?.originalRootCompatible !== true ||
+      if (!ownedRootHookCreationReady(state.operatingSystem.ownedRootHook) ||
           typeof this.executor.installOwnedRootHook !== 'function' || typeof this.executor.removeOwnedRootHook !== 'function') throw failure('APPLICATION_ROUTING_NOT_READY');
       if (this.executor.kind === 'native' && (state.operatingSystem.pf.priorAnchorsCompatible !== true || state.operatingSystem.pf.fixtureEgressSkipVerified !== true)) throw failure('APPLICATION_ROUTING_NOT_READY');
       // Refuse BEFORE creating groups, installing PF rules or opening a TUN
@@ -2706,7 +2727,8 @@ export class MacOSPFController {
       for (const slot of slots) try { await this.authenticateProxy(slot.proxy); } catch { throw failure('APPLICATION_PROXY_UNAVAILABLE'); }
       const run = { runId: input.runId, phase: 'preparing', realms: [], stateless, caseIds, cleanupUncertain: false, native: this.executor.kind === 'native',
         lockAcquired: false, rootHookMutationAttempted: false, rootHookLease: null, rootHookVerified: false, rulesWritten: false,
-        pfReferenceAttempted: false, pfReferenceAcquired: false, ownedPFReferenceReleased: false, ownedRootHookRemoved: false, originalRootRestored: false };
+        pfReferenceAttempted: false, pfReferenceAcquired: false, pfCoexistence: hookCoexistence(state.operatingSystem.ownedRootHook),
+        ownedPFReferenceReleased: false, ownedRootHookRemoved: false, originalRootRestored: false };
       this.usedRunIds.add(input.runId); this.runs.set(input.runId, run);
       try {
         run.stage = 'registry-lock';
@@ -2737,8 +2759,9 @@ export class MacOSPFController {
         run.pfReferenceAttempted = true;
         if (this.executor.persistRun) await this.executor.persistRun(run);
         const enabled = await this.executor.enableOwnedReference(); run.pfReferenceAcquired = true;
+        run.pfCoexistence = run.pfCoexistence || enabled?.pfCoexistence === true || this.executor.pfCoexistence === true;
         run.existingForeignPFStatesAbsentBeforeEnable = enabled?.existingForeignPFStatesAbsentBeforeEnable === true;
-        if (!run.existingForeignPFStatesAbsentBeforeEnable) throw failure('APPLICATION_ROUTING_NOT_READY');
+        if (!run.existingForeignPFStatesAbsentBeforeEnable && run.pfCoexistence !== true) throw failure('APPLICATION_ROUTING_NOT_READY');
         if (this.executor.persistRun) await this.executor.persistRun(run);
         for (let index = 0; index < run.realms.length; index++) {
           const realm = run.realms[index], ipv4Address = `198.18.${index + 1}.1`;

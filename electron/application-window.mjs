@@ -37,10 +37,12 @@ function run(argv) {
   return String(code);
 }`;
 
-export async function showManagedApplicationWindow({ registrationId, uid = process.getuid?.(), run = execFile } = {}) {
+export async function showManagedApplicationWindow({ registrationId, pid: knownPid = null, uid = process.getuid?.(), run = execFile } = {}) {
   const command = (file, args) => new Promise((resolve, reject) => run(file, args, { timeout: 65000, env: { PATH: '/usr/bin:/bin' } },
     (error, stdout) => error && !stdout ? reject(error) : resolve(String(stdout ?? '').trim())));
-  const pid = managedApplicationProcess(await command('/bin/ps', ['-axo', 'pid=,ppid=,uid=,comm=']).catch(() => ''), { registrationId, uid });
+  const pid = Number.isInteger(knownPid) && knownPid >= 2
+    ? knownPid
+    : managedApplicationProcess(await command('/bin/ps', ['-axo', 'pid=,ppid=,uid=,comm=']).catch(() => ''), { registrationId, uid });
   if (!pid) throw failed('APPLICATION_WINDOW_UNAVAILABLE', '软件没有在境舱中运行。');
   const code = Number(await command('/usr/bin/osascript', ['-l', 'JavaScript', '-e', REOPEN, String(pid)]).catch(() => 'NaN'));
   // errAEEventNotPermitted / errAEEventWouldRequireUserConsent: macOS consent.

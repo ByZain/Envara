@@ -94,14 +94,23 @@ async function fileHash(filename, uid) {
   } finally { await handle.close(); }
 }
 
+async function mapLimit(items, limit, task) {
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) await task(items[next++]);
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+}
+
 async function bundleTree(app, uid) {
   requireThat(await fs.realpath(app) === app, 'APP_NOT_CANONICAL');
   const rows = [];
+  const files = [];
   async function visit(filename, relative) {
     const before = await fs.lstat(filename, { bigint: true }), info = identity(before);
     requireThat(info.uid === uid && info.kind !== 'special', 'BUNDLE_OWNER_OR_TYPE_INVALID');
     const row = { relative, ...info };
-    if (info.kind === 'file') { row.size = String(before.size); row.sha256 = await fileHash(filename, uid); }
+    if (info.kind === 'file') { row.size = String(before.size); files.push({ filename, row, info }); }
     else if (info.kind === 'symlink') {
       row.target = await fs.readlink(filename);
       requireThat(within(app, await fs.realpath(filename)), 'BUNDLE_SYMLINK_ESCAPES');
@@ -114,6 +123,10 @@ async function bundleTree(app, uid) {
     requireThat(same(info, await describe(filename)), 'BUNDLE_CHANGED_DURING_INSPECTION');
   }
   await visit(app, '.');
+  await mapLimit(files, 8, async ({ filename, row, info }) => {
+    row.sha256 = await fileHash(filename, uid);
+    requireThat(same(info, await describe(filename)), 'BUNDLE_CHANGED_DURING_INSPECTION');
+  });
   requireThat(rows[0].kind === 'directory', 'APP_NOT_DIRECTORY');
   for (const relative of ['Contents/Info.plist', 'Contents/Resources/app.asar'])
     requireThat(rows.some(row => row.relative === relative && row.kind === 'file'), 'APP_REQUIRED_FILE_MISSING');

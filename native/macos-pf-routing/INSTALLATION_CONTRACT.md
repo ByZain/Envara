@@ -65,20 +65,21 @@ runtime records must be inspected before replacement; an empty namespace is not
 evidence that every lease was released. Recovery and installation use normal
 macOS authorization and retain ownership evidence.
 
-## Exact known prior version upgrade
+## Self-consistent prior version upgrade
 
-The compile-time prior snapshot collection is defined in `authorize-install.c`
-and `installer-upgrade-*.h`. Corresponding `known-installations/*.manifest.json`
-files preserve each accepted version's exact public build metadata. These are
-upgrade trust inputs and must retain their original bytes.
+Prior Envara PF installations are recognized structurally by `load_self_consistent_prior`
+in `authorize-install.c` rather than an unbounded compile-time list of historical hashes.
 
-The installer never takes an allowlist from an installed or caller-provided
-manifest. Every old byte, relative path, file type, link count, mode, root owner
-and ACL must match its independent fixed table; extra or unknown files refuse
-replacement. All prior snapshot source artifacts participate in the build
-snapshot and package verification. Each prior version has its own exact file
-count. Building an installer does not modify installed resources or retained
-runtime evidence.
+The installer never accepts arbitrary filenames, modes or third-party directories from an
+installed or caller-provided manifest. Every installed entry must be a regular single-link
+`root:wheel` file whose relative path and exact mode (`0755`/`0644`) belong to the fixed
+compiled Envara PF inventory (`PRIOR_ALLOWED_FILES`), all required Envara PF files must be
+present, `manifest.json` must pass strict schema/component/backend/platform/arch validation,
+every file's SHA-256 digest must match `manifest.json`, no extra or unknown files may exist
+in the installation directory, and `manifest.json`'s digest must differ from the target
+payload. Any tampered byte, wrong permission, symlink, hardlink, unknown file or non-Envara
+manifest refuses replacement. Building an installer does not modify installed resources or
+retained runtime evidence.
 
 A read-only plan reports `existingInstallation:"known-prior"`, the exact
 `priorManifestSHA256` and `requiresUpgradeApproval:true`. A new system update

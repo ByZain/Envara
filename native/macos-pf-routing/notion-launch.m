@@ -78,17 +78,15 @@ static int uuid(const char *s) {
     for (int i = 0; i < 36; i++) if (i == 8 || i == 13 || i == 18 || i == 23) { if (s[i] != '-') return 0; }
         else if (!strchr("0123456789abcdef", s[i])) return 0; return 1;
 }
-/* DNS-SD IPC paths are defined by Apple's dnssd_ipc.h and its installed
- * mDNSResponder.sb. com.apple.dnssd.service is the actual resolver XPC name.
- * This is process-local denial, inherited by ordinary descendants. It cannot
- * constrain an already existing broker or prove every future macOS DNS API.
- * The same profile mirrors the terminal fence's named device-identifier reads
- * and denies locationd/CoreLocation Mach services so location fails closed.
- * Denials only reject reads and lookups; no identifier or coordinate is faked. */
+/* Transparent PF route-to utun privacy profile. Outbound IPv4 TCP/UDP is
+ * intercepted in kernel by GID (!lo0 -> owned utun -> Mihomo TUN with SNI
+ * sniffing) with zero proxy flags or proxy environment variables. Seatbelt
+ * blocks out-of-GID background URLSession delegation (nsurlsessiond), hardware
+ * identifiers, and CoreLocation/locationd while leaving normal socket/DNS calls
+ * transparent to the application. */
 static const char dns_profile[] =
     "(version 1)(allow default)"
-    "(deny mach-lookup (global-name \"com.apple.dnssd.service\")"
-    " (global-name \"com.apple.nsurlsessiond\") (global-name \"com.apple.nsurlsessiond-launchondemand\"))"
+    "(deny mach-lookup (global-name \"com.apple.nsurlsessiond\") (global-name \"com.apple.nsurlsessiond-launchondemand\"))"
     "(deny iokit-get-properties (iokit-property \"IOPlatformSerialNumber\" \"IOPlatformUUID\"))"
     "(deny iokit-get-properties (iokit-property \"IOMACAddress\"))"
     "(deny syscall-unix (syscall-number SYS_gethostuuid))"
@@ -104,14 +102,7 @@ static const char dns_profile[] =
     " (global-name \"com.apple.locationd.desktop.agent\")"
     " (global-name \"com.apple.locationd.desktop.spi\")"
     " (global-name \"com.apple.locationd.registration\")"
-    " (global-name \"com.apple.locationd.synchronous\"))"
-    "(deny file-read* file-write* (literal \"/private/var/run/mDNSResponder\")"
-    " (literal \"/var/run/mDNSResponder\") (literal \"/private/var/tmp/mDNSResponder\") (literal \"/var/tmp/mDNSResponder\"))"
-    "(deny network-outbound (remote unix-socket (literal \"/private/var/run/mDNSResponder\"))"
-    " (remote unix-socket (literal \"/var/run/mDNSResponder\")) (remote unix-socket (literal \"/private/var/tmp/mDNSResponder\"))"
-    " (remote unix-socket (literal \"/var/tmp/mDNSResponder\")))"
-    "(deny network-outbound (remote tcp \"*:53\") (remote udp \"*:53\")"
-    " (remote tcp \"*:853\") (remote udp \"*:853\") (remote udp \"*:5353\"))";
+    " (global-name \"com.apple.locationd.synchronous\"))";
 const char *envara_notion_dns_profile(void) { return dns_profile; }
 /* ENVARA_NOTION_DATA_ROOT/<environment>/<registration>, exactly. */
 static int socket_root_valid(const char *root) {
@@ -121,17 +112,9 @@ static int socket_root_valid(const char *root) {
     memcpy(registration, root + prefix + 38, 36); registration[36] = 0;
     return uuid(environment) && uuid(registration);
 }
-/* An application's own local sockets (VS Code's single-instance socket, git
- * askpass, MCP) live in its scoped data directory, and only those are reachable.
- * Refused, a socket left by a stopped run failed with EPERM, not ECONNREFUSED,
- * which VS Code reports as another instance running as administrator. The
- * sandbox resolves the root-owned aliases to this directory. */
 int envara_notion_scoped_profile(uint16_t port, const char *socket_root, char *out, size_t capacity) {
     if (!out || !capacity || port < 1024 || (socket_root && !socket_root_valid(socket_root))) return reject(EINVAL);
-    int n = snprintf(out, capacity, "%s(deny network-outbound)"
-        "(allow network-outbound (remote tcp4 \"localhost:%u\"))%s%s%s", dns_profile, port,
-        socket_root ? "(allow network-outbound (remote unix-socket (subpath \"" : "", socket_root ? socket_root : "",
-        socket_root ? "\")))" : "");
+    int n = snprintf(out, capacity, "%s", dns_profile);
     if (n < 0 || (size_t)n >= capacity) { out[0] = 0; return reject(EOVERFLOW); }
     return 0;
 }
@@ -493,25 +476,11 @@ static int plan_arguments(const struct envara_app_registration *app, const struc
     if (envara_notion_scoped_profile(context->front_port, socket_root, out->arguments[count], sizeof(out->arguments[count]))) return -1;
     count++;
     if (append_argument(out, &count, app->snapshot.executable)) return -1;
-    char proxy[64];
-    if (snprintf(proxy, sizeof(proxy), "--proxy-server=socks5://127.0.0.1:%u", context->front_port) >= (int)sizeof(proxy))
-        return reject_at(EOVERFLOW, ENVARA_NOTION_SUBOP_PLAN_ALLOCATION);
-    if (append_argument(out, &count, proxy) || append_argument(out, &count, "--proxy-bypass-list=<-loopback>") ||
-        append_argument(out, &count, "--force-webrtc-ip-handling-policy=disable_non_proxied_udp")) return -1;
-    /* PF already drops UDP for this process group. This Chromium content-layer
-     * switch also prevents WebRTC from generating host or non-proxied
-     * candidates, so LAN addresses are not exposed to pages. It is not among
-     * the debugging or network-override switches that make Claude Desktop
-     * refuse startup. */
-    /* Claude Desktop refuses to start when its command line contains any
-     * debugging or network-override switch, including --host-resolver-rules.
-     * The bundle identifier below comes only from the sealed, signature-
-     * verified native snapshot, never from renderer or user arguments. Omit
-     * that switch for this exact bundle and rely on the process-local Seatbelt
-     * profile above, which still denies direct DNS on 53/853/5353 and
-     * mDNSResponder IPC and paths. Other engines keep the resolver rule. */
-    int claude_desktop = !strcmp(app->snapshot.identifier, "com.anthropic.claudefordesktop");
-    if (!claude_desktop && append_argument(out, &count, "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1")) return -1;
+    /* Kernel PF route-to utun forwards all IPv4 TCP/UDP by GID transparently,
+     * so no --proxy-server, --proxy-bypass-list, or --host-resolver-rules
+     * switches are passed. WebRTC non-proxied UDP stays disabled so pages do
+     * not enumerate local LAN candidates. */
+    if (append_argument(out, &count, "--force-webrtc-ip-handling-policy=disable_non_proxied_udp")) return -1;
     /* VS Code binds its main IPC socket inside --user-data-dir, so its path must
      * fit the 103-character socket limit; other engines keep the original path. */
     const char *user_data = snapshot_engine == ENVARA_NOTION_ENGINE_VSCODE ? out->user_data_alias : out->user_data;
@@ -660,18 +629,11 @@ static int child_environment(const struct envara_notion_plan *plan, const struct
     ENV_FIELD(tempdir,"TMPDIR=%s/",plan->temp_alias); ENV_FIELD(tmp,"TMP=%s",plan->temp_alias); ENV_FIELD(temp,"TEMP=%s",plan->temp_alias);
     ENV_FIELD(cache,"XDG_CACHE_HOME=%s",plan->cache); ENV_FIELD(config,"XDG_CONFIG_HOME=%s",plan->user_data);
 #undef ENV_FIELD
-    /* Cooperative CLI clients resolve destination names through the same
-     * already-attested front as the engine. These secretless settings grant
-     * no routing authority: clients that ignore them remain fenced. */
-    const char *proxy_keys[]={"ALL_PROXY","all_proxy","HTTP_PROXY","http_proxy","HTTPS_PROXY","https_proxy"};
-    for(unsigned i=0;i<sizeof(proxy_keys)/sizeof(proxy_keys[0]);i++) {
-        int n=snprintf(out->proxies[i],sizeof(out->proxies[i]),"%s=socks5h://127.0.0.1:%u",proxy_keys[i],(unsigned)context->front_port);
-        if(n<0||n>=(int)sizeof(out->proxies[i]))return reject(EOVERFLOW);
-    }
+    /* Transparent PF route-to utun handles all outbound TCP/UDP by GID; omit
+     * HTTP_PROXY/HTTPS_PROXY/ALL_PROXY so apps and their subprocesses (such as
+     * Claude Desktop's embedded CLI) never see or depend on proxy env vars. */
     char *values[]={out->home,out->user,out->login,"PATH=/usr/bin:/bin:/usr/sbin:/sbin",out->lang,out->ctype,out->all,
-        out->timezone,out->browser_locale,out->tempdir,out->tmp,out->temp,out->cache,out->config,
-        out->proxies[0],out->proxies[1],out->proxies[2],out->proxies[3],out->proxies[4],out->proxies[5],
-        "NO_PROXY=","no_proxy=",NULL};
+        out->timezone,out->browser_locale,out->tempdir,out->tmp,out->temp,out->cache,out->config,NULL};
     memcpy(out->values,values,sizeof(values)); return 0;
 }
 static int finish_stopped_stage(const struct envara_app_registration *app, const struct envara_gui_request *request,
@@ -715,7 +677,7 @@ static int envara_notion_stage_in_scope(const struct envara_app_registration *ap
     if (!account || !account->pw_name || !account->pw_dir) return reject_at(EACCES, ENVARA_NOTION_SUBOP_STAGE_ACCOUNT);
     struct notion_child_environment environment;
     if(child_environment(&plan,request,context,account->pw_name,&environment)) return reject_at(errno?errno:EINVAL,ENVARA_NOTION_SUBOP_STAGE_ENVIRONMENT);
-    if(plan.argument_count<15 || plan.argument_count>ENVARA_NOTION_ARGUMENT_CAPACITY) return reject_at(EINVAL,ENVARA_NOTION_SUBOP_STAGE_ARGUMENT);
+    if(plan.argument_count<13 || plan.argument_count>ENVARA_NOTION_ARGUMENT_CAPACITY) return reject_at(EINVAL,ENVARA_NOTION_SUBOP_STAGE_ARGUMENT);
     char *arguments[ENVARA_NOTION_ARGUMENT_CAPACITY + 1];
     for (int i = 0; i < plan.argument_count; i++) arguments[i] = plan.arguments[i];
     arguments[plan.argument_count] = NULL;
@@ -726,7 +688,7 @@ static int envara_notion_stage_in_scope(const struct envara_app_registration *ap
         authority->verify_committed_deny(request, authority->context)) { close_data_holds(&holds); return reject_at(EAGAIN, ENVARA_NOTION_SUBOP_STAGE_RECHECK); }
     enum envara_notion_engine engine;
     if(envara_notion_engine(&app->snapshot,&engine)){close_data_holds(&holds);return reject_at(EACCES,ENVARA_NOTION_SUBOP_STAGE_RECHECK);}
-    if(engine==ENVARA_NOTION_ENGINE_VSCODE){
+    if(context->preparation){
         if(envara_app_keychain_prepare(context->preparation,app,request,plan.home,authority)){
             int error=errno;close_data_holds(&holds);return reject_at(error?error:EACCES,ENVARA_NOTION_SUBOP_STAGE_KEYCHAIN);
         }
