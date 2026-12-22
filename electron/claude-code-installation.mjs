@@ -84,6 +84,21 @@ async function fileDigest(filename) {
   } finally { await handle.close(); }
 }
 
+// An earlier cancelled download may belong to a superseded release, or the
+// user may have completed setup with a local copy. Only prune our private
+// partials after publication, while still holding this environment's lock.
+async function clearDownloadPartials(installation) {
+  const parent = path.dirname(installation.versionsDirectory);
+  await directory(parent);
+  for (const name of await readdir(parent)) {
+    if (!/^\.envara-darwin-(arm64|x64)-[a-f0-9]{64}\.part$/.test(name)) continue;
+    const filename = path.join(parent, name);
+    const info = await lstat(filename);
+    if (info.isFile() && info.nlink === 1 && (info.mode & 0o777) === 0o600
+      && (!process.getuid || info.uid === process.getuid())) await rm(filename);
+  }
+}
+
 /** Resolve only the updater-owned entry in this environment, on every call. */
 export async function resolveClaudeInstallation({ home } = {}) {
   try {
@@ -184,7 +199,10 @@ async function ensureInstallation({ home, findHostExecutable, findSiblingExecuta
           }
         } catch { /* Sibling reuse is a best-effort optimization. */ }
       }
-      const release = await downloader({ destination: staged, proxyUrl: downloadContext.proxyUrl, signal: downloadContext.signal, onProgress, seeds });
+      // The home lock serializes access to the resumable, non-executable
+      // cache. Keep it outside versions and out of terminal exports.
+      const release = await downloader({ destination: staged, resumeDirectory: path.dirname(installation.versionsDirectory),
+        proxyUrl: downloadContext.proxyUrl, signal: downloadContext.signal, onProgress, seeds });
       if (!versionName(release?.version ?? '')) throw invalid();
       name = release.version; expectedChecksum = release.checksum;
     }
@@ -213,6 +231,7 @@ async function ensureInstallation({ home, findHostExecutable, findSiblingExecuta
     try { await symlink(path.relative(path.dirname(installation.entryPath), destination), installation.entryPath); }
     catch (error) { if (error.code !== 'EEXIST') throw error; }
     await resolveClaudeInstallation(installation);
+    await clearDownloadPartials(installation).catch(() => { /* A stale cache cannot invalidate an installed version. */ });
     return installation;
   } catch (error) {
     // A complete version may already be in use by a racing updater. Never

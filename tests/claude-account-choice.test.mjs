@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { NEW_CLAUDE_ACCOUNT, validClaudeAccountChoice, claudeAccountLabel, reconcileClaudeAccountChoice, claudeSessionForRequest, claudeInstallPresentation, claudeErrorMessage, validClaudeInstallationChoice, claudeInstallationOptions } from '../src/claude-account-choice.mjs';
 import { terminalSessionOptions } from '../src/terminal-session-choice.mjs';
 import { TerminalStreamStore } from '../src/terminal-state.mjs';
+import { translate } from '../src/i18n.mjs';
 
 test('installation source is explicit only for a first install and cannot reuse another environment status', () => {
   const missing = { profileId: 'ph', status: 'ready', installed: false };
@@ -69,6 +70,17 @@ test('installer progress follows ordered events and cannot regress to a stale sn
   store.applyEvent({ type: 'status', ...initial, sequence: 2, status: 'running', claudeInstall: null });
   assert.equal(store.getSession('install').claudeInstall, null);
   assert.equal(store.getSession('install').status, 'running');
+});
+
+test('Claude retry progress keeps the current offset and formats the next attempt, including metadata retries', () => {
+  const retry = { phase: 'retrying', attempt: 12, retryAfterSeconds: 30 };
+  assert.equal(claudeInstallPresentation(retry).percent, null);
+  const progress = claudeInstallPresentation({ ...retry, receivedBytes: 23, totalBytes: 100 });
+  assert.equal(progress.percent, 23);
+  const label = translate(progress.label, 'zh-CN', progress.vars);
+  assert.match(label, /12/);
+  assert.match(label, /30/);
+  assert.doesNotMatch(label, /[{}]/);
 });
 
 test('Claude cleanup failures have fixed actionable copy', () => {
