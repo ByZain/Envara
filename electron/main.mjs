@@ -31,6 +31,8 @@ import { createApplicationIcons, electronApplicationIcon } from './application-i
 import { NativeApplicationRouting } from './application-routing.mjs';
 import { MacOSApplicationRouting } from './macos-application-routing.mjs';
 import { MacOSPFApplicationRouting } from './macos-pf-application-routing.mjs';
+import { MacOSSeatbeltApplicationRouting } from './macos-seatbelt-application-routing.mjs';
+import { MacOSTransparentPFRouting } from './macos-transparent-pf-routing.mjs';
 import { exportPFNotionTrialDiagnostics } from './macos-pf-notion-trial.mjs';
 import { bundledPFRoutingPaths } from './macos-pf-resources.mjs';
 import { NotionDiagnosticsStore } from './notion-diagnostics-store.mjs';
@@ -93,6 +95,7 @@ let notionTrialAvailabilityAt = 0;
 let notionTrialAvailabilityPending = null;
 let notionTrialReserved = false;
 let notionDiagnostics;
+let attachedAppDataRoot = null;
 const localApplications = new LocalApplicationCatalog();
 const pickedApplicationPaths = new Set();
 const applicationIcon = createApplicationIcons({ render: electronApplicationIcon({ app, nativeImage }),
@@ -145,7 +148,7 @@ async function fullWorkspaceSnapshot(value) {
     applicationState.applicationRouting = { ...applicationState.applicationRouting,
       controlledNotionTrialAvailable: availability.controlledNotionTrialAvailable === true,
       controlledNotionTrialErrorCode: availability.errorCode ?? null,
-      ...(!applicationState.applicationRouting.ready ? {
+      ...(!applicationState.applicationRouting.ready && availability.controlledNotionTrialAvailable !== true ? {
         message: '应用网络组件尚未通过完整验证，软件暂不能启动。',
         status: 'incomplete',
       } : {}) };
@@ -377,7 +380,11 @@ let routerChannel = null;
 let linkRouter = null;
 async function signInDataSnapshot() {
   if (process.platform !== 'darwin' || !applications || !service) return { items: [], totalBytes: 0 };
-  const [attached, workspace, inventory] = await Promise.all([applications.snapshot(), service.snapshot(), attachedApplicationDataInventory()]);
+  const [attached, workspace, inventory] = await Promise.all([
+    applications.snapshot(),
+    service.snapshot(),
+    attachedApplicationDataInventory(attachedAppDataRoot ? { root: attachedAppDataRoot } : {}),
+  ]);
   const names = signInNames ? await signInNames.remember(attached.applications).catch(() => signInNames.read()) : {};
   const trial = applications.routing?.controlledNotionTrialSnapshot?.() ?? null, running = new Set();
   if (trial?.active === true || trial?.cleanupUncertain === true) {
@@ -466,7 +473,7 @@ async function handleCall(method, args = {}, caller = window) {
       const trial = applications.routing?.controlledNotionTrialSnapshot?.() ?? null;
       if (notionTrialReserved || signInDataInUse(item) ||
         trial?.applicationId === item.id && (trial.active === true || trial.cleanupUncertain === true)) throw Object.assign(new Error('请先停止此软件。'), { code: 'APPLICATION_RUNNING' });
-      const erased = await eraseAttachedApplicationData(item.profileId, { registrationId: pfApplicationRegistrationId(item.path) });
+      const erased = await eraseAttachedApplicationData(item.profileId, { registrationId: pfApplicationRegistrationId(item.path), ...(attachedAppDataRoot ? { root: attachedAppDataRoot } : {}) });
       if (!erased.length) throw Object.assign(new Error('此软件尚未生成境舱应用数据。'), { code: 'APPLICATION_DATA_NOT_FOUND' });
       return { cleared: true, erased: erased.length };
     });
@@ -486,7 +493,7 @@ async function handleCall(method, args = {}, caller = window) {
       if (!item) throw Object.assign(new Error('未找到这份登录数据。'), { code: 'SIGN_IN_DATA_NOT_FOUND' });
       if (item.dataScope !== 'environment') throw Object.assign(new Error('此软件尚未生成境舱应用数据。'), { code: 'APPLICATION_DATA_NOT_FOUND' });
       if (notionTrialReserved || item.running) throw Object.assign(new Error('请先停止此软件。'), { code: 'APPLICATION_RUNNING' });
-      const erased = await eraseEnvironmentData(item.environmentId, { registrationId: item.registrationId });
+      const erased = await eraseEnvironmentData(item.environmentId, { registrationId: item.registrationId, ...(attachedAppDataRoot ? { root: attachedAppDataRoot } : {}) });
       if (!erased.length) throw Object.assign(new Error('此软件尚未生成境舱应用数据。'), { code: 'APPLICATION_DATA_NOT_FOUND' });
       return { cleared: true, erased: erased.length };
     });
@@ -495,7 +502,9 @@ async function handleCall(method, args = {}, caller = window) {
     if (process.platform !== 'darwin' || !applications || typeof args.id !== 'string') throw Object.assign(new Error('软件没有在境舱中运行。'), { code: 'APPLICATION_WINDOW_UNAVAILABLE' });
     const item = (await applications.snapshot()).applications.find(entry => entry.id === args.id);
     if (!item?.path) throw Object.assign(new Error('未找到此附加软件。'), { code: 'APPLICATION_NOT_FOUND' });
-    return showManagedApplicationWindow({ registrationId: pfApplicationRegistrationId(item.path) });
+    const registrationId = pfApplicationRegistrationId(item.path);
+    const pid = applications.routing?.activePidForRegistration?.(registrationId) ?? null;
+    return showManagedApplicationWindow({ registrationId, pid });
   }
   if (method === 'openNetworkLocationMap') {
     const location = parseGoogleMapsLocation(args.url);
@@ -589,7 +598,8 @@ async function handleCall(method, args = {}, caller = window) {
       if (!current) throw new Error('环境不存在。');
       await assertEnvironmentIdle({ profile: current, terminal, applications, scope, applicationId: args.applicationId });
       const result = await exportEnvironment({ profile: current, password, file: choice.filePath, service, terminal, applications,
-        appVersion: app.getVersion(), dataDir: app.getPath('userData'), scope, accountId: args.accountId, applicationId: args.applicationId });
+        appVersion: app.getVersion(), dataDir: app.getPath('userData'), scope, accountId: args.accountId, applicationId: args.applicationId,
+        ...(attachedAppDataRoot ? { root: attachedAppDataRoot } : {}) });
       return { canceled: false, ...result };
     }, args.id);
   }
@@ -655,7 +665,8 @@ async function handleCall(method, args = {}, caller = window) {
       sidecar ? { document: data, proxyMap: args.proxyMap ?? {} } : { profiles: data.profiles }));
   }
   const result = await protectApplicationMutation(method, args, () => terminalController ? terminalController.protectMutation(method, args, () => service.call(method, args)) : service.call(method, args));
-  return finishEnvironmentDeletion({ method, args, result, applications, eraseData: eraseAttachedApplicationData,
+  return finishEnvironmentDeletion({ method, args, result, applications,
+    eraseData: (profileId, options = {}) => eraseAttachedApplicationData(profileId, { ...options, ...(attachedAppDataRoot ? { root: attachedAppDataRoot } : {}) }),
     removeCombinations: terminal ? async profileId => (await workspaceTools.getCombinations()).removeProfile(profileId) : undefined,
     releaseImport: profileId => releaseDeletedEnvironmentImportProfile({ imports: pendingImports, profileId }) });
 }
@@ -842,6 +853,7 @@ async function initializeDesktopServices({ checkOpen }) {
     terminalBrowserBroker = new TerminalBrowserBroker({ service, dataDir, protectBrowserOperation,
       nodeExecutable: path.join(app.isPackaged ? process.resourcesPath : path.join(root, 'build'), 'backend', 'playwright-driver', process.platform === 'win32' ? 'node.exe' : 'node'),
       onError: event => { for (const { window: view, kind } of views.values()) if (!view.isDestroyed() && kind === 'workspace') view.webContents.send('envara:link-event', { ...event, type: 'error' }); } });
+    const claudeKeychain = new ClaudeKeychainManager({ resourcesDir: path.join(app.isPackaged ? process.resourcesPath : path.join(root, 'build'), 'claude-keychain') });
     terminal = new TerminalService({
       dataDir,
       diagnostics: runtimeDiagnostics, getTheme: () => getTerminalTheme(appearance.snapshot().effective),
@@ -850,7 +862,7 @@ async function initializeDesktopServices({ checkOpen }) {
         resolveRoute: settings => terminal.resolveSshRoute(settings),
         nodeExecutable: path.join(app.isPackaged ? process.resourcesPath : path.join(root, 'build'), 'backend', 'playwright-driver', process.platform === 'win32' ? 'node.exe' : 'node') }),
       browserBroker: terminalBrowserBroker,
-      claudeKeychain: new ClaudeKeychainManager({ resourcesDir: path.join(app.isPackaged ? process.resourcesPath : path.join(root, 'build'), 'claude-keychain') }),
+      claudeKeychain,
       additionalExecutablePaths: [path.join(app.isPackaged ? process.resourcesPath : path.join(root, 'build'), 'backend', 'playwright-driver')],
       resolveContext: id => service.resolveWorkspaceContext(id),
       resolveSshContext: id => service.resolveWorkspaceContext(id, { requireManagedRoute: true }),
@@ -866,6 +878,7 @@ async function initializeDesktopServices({ checkOpen }) {
     linkRouter = new LinkRouter({ service, terminal, protectBrowserOperation, applications: { snapshot: async () => applications ? applications.snapshot() : { applications: [] } },
       enabled: () => linkPreferences.snapshot().openInEnvironment,
       registrationRoot: '/Library/PrivilegedHelperTools/io.envara.pf-apps',
+      activeManagedRegistrations: () => applications?.routing?.activeManagedRegistrations?.() ?? new Map(),
       openDefault: async url => { await openOutsideEnvironment(url); },
       notify: event => { for (const { window: view, kind } of views.values()) if (!view.isDestroyed() && kind === 'workspace') view.webContents.send('envara:link-event', event); } });
     terminalController = new TerminalController({ terminal, service, pickDirectory: async ({ currentPath }, context) => {
@@ -893,35 +906,62 @@ async function initializeDesktopServices({ checkOpen }) {
     const helperPath = process.platform === 'darwin'
       ? path.join(routingRoot, 'macos/EnvaraAppRouting.app/Contents/MacOS/EnvaraAppRoutingHelper')
       : process.platform === 'win32' ? path.join(routingRoot, 'win32', process.arch, 'EnvaraAppRouting.exe') : null;
+    const macBackend = process.env.ENVARA_MAC_ROUTING_BACKEND || 'transparent-pf';
     const bundledPF = bundledPFRoutingPaths(app.isPackaged ? process.resourcesPath : path.join(root, 'build'), { packaged: app.isPackaged });
     let pfHelperPath = bundledPF.helperPath;
-    if (process.platform === 'darwin') {
+    if (process.platform === 'darwin' && macBackend === 'pf-utun') {
       const installedPFHelper = '/Library/PrivilegedHelperTools/io.envara.pf-routing/EnvaraPFHelper';
       const installedPF = await initializeStep('pf-installation-verify', verifyPFInstallation);
       if (installedPF.verified === true && installedPF.manifestVerified === true) pfHelperPath = installedPFHelper;
     }
+    attachedAppDataRoot = process.platform === 'darwin' && ['transparent-pf', 'seatbelt'].includes(macBackend)
+      ? path.join(dataDir, 'attached-app-data')
+      : null;
+    const onApplicationHousekeeping = async ({ applicationId }) => {
+      const application = (await applications.snapshot()).applications.find(item => item.id === applicationId);
+      if (!application) return;
+      try { if ((await applyPendingApplicationData({ application, dataDir, ...(attachedAppDataRoot ? { root: attachedAppDataRoot } : {}) })).applied) void publish(); }
+      catch (error) {
+        const code = ['IMPORT_TARGET_UNSAFE', 'IMPORT_TARGET_NOT_EMPTY', 'IMPORT_RESTORE_FAILED'].includes(error?.code)
+          ? error.code : 'IMPORT_APPLICATION_RESTORE_FAILED';
+        console.error('Envara imported application data restore failed', code);
+        throw Object.assign(new Error('附加软件的导入资料尚未恢复，请停止软件后重试。'), { code });
+      }
+    };
     const applicationRouting = process.platform === 'darwin'
-      ? process.env.ENVARA_MAC_ROUTING_BACKEND === 'app-proxy'
+      ? macBackend === 'app-proxy'
         ? new MacOSApplicationRouting({
-        helperPath,
-        peerVerifierPath: path.join(routingRoot, 'macos-local/EnvaraPeerVerifier'),
-        bundledAppPath: path.join(routingRoot, 'macos-local/Resources/Mitmproxy Redirector.app'),
-      }) : new MacOSPFApplicationRouting({ helperPath: pfHelperPath, installerPath: bundledPF.installerPath,
-        notionAuthorizerPath: bundledPF.authorizerPath,
-        onNotionTrialEvent: event => { console.info('Envara attached application', JSON.stringify(event)); void publish(); },
-        onNotionTrialDiagnostics: report => notionDiagnostics.save(report),
-        onApplicationHousekeeping: async ({ applicationId }) => {
-          const application = (await applications.snapshot()).applications.find(item => item.id === applicationId);
-          if (!application) return;
-          try { if ((await applyPendingApplicationData({ application, dataDir })).applied) void publish(); }
-          catch (error) {
-            const code = ['IMPORT_TARGET_UNSAFE', 'IMPORT_TARGET_NOT_EMPTY', 'IMPORT_RESTORE_FAILED'].includes(error?.code)
-              ? error.code : 'IMPORT_APPLICATION_RESTORE_FAILED';
-            console.error('Envara imported application data restore failed', code);
-            throw Object.assign(new Error('附加软件的导入资料尚未恢复，请停止软件后重试。'), { code });
-          }
-        },
-      })
+          helperPath,
+          peerVerifierPath: path.join(routingRoot, 'macos-local/EnvaraPeerVerifier'),
+          bundledAppPath: path.join(routingRoot, 'macos-local/Resources/Mitmproxy Redirector.app'),
+        })
+        : macBackend === 'pf-utun'
+          ? new MacOSPFApplicationRouting({ helperPath: pfHelperPath, installerPath: bundledPF.installerPath,
+            notionAuthorizerPath: bundledPF.authorizerPath,
+            onNotionTrialEvent: event => { console.info('Envara attached application', JSON.stringify(event)); void publish(); },
+            onNotionTrialDiagnostics: report => notionDiagnostics.save(report),
+            onApplicationHousekeeping,
+          })
+          : macBackend === 'seatbelt'
+            ? new MacOSSeatbeltApplicationRouting({
+              dataRoot: attachedAppDataRoot,
+              peerVerifierPath: path.join(routingRoot, 'macos-local/EnvaraPeerVerifier'),
+              prepareKeychain: ({ home }) => claudeKeychain.prepare({ home, hostHome: app.getPath('home') }),
+              onNotionTrialEvent: event => { console.info('Envara attached application', JSON.stringify(event)); void publish(); },
+              onNotionTrialDiagnostics: report => notionDiagnostics.save(report),
+              onApplicationHousekeeping,
+            })
+            : new MacOSTransparentPFRouting({
+              dataRoot: attachedAppDataRoot,
+              helperPath: path.join(routingRoot, 'macos-transparent-pf/EnvaraTransparentPF'),
+              daemonScript: path.join(routingRoot, 'macos-transparent-pf/root-daemon.mjs'),
+              nodePath: path.join(app.isPackaged ? process.resourcesPath : path.join(root, 'build'), 'backend', 'playwright-driver', 'node'),
+              mihomoPath: path.join(app.isPackaged ? process.resourcesPath : path.join(root, 'build'), 'proxy-core', 'mihomo'),
+              prepareKeychain: ({ home }) => claudeKeychain.prepare({ home, hostHome: app.getPath('home') }),
+              onNotionTrialEvent: event => { console.info('Envara attached application', JSON.stringify(event)); void publish(); },
+              onNotionTrialDiagnostics: report => notionDiagnostics.save(report),
+              onApplicationHousekeeping,
+            })
       : new NativeApplicationRouting({ helperPath });
     applications = new ApplicationService({ dataDir, routing: applicationRouting,
       resolveContext: id => applicationWorkspaceContext(id, { service, terminal }),

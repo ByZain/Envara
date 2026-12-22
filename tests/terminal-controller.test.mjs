@@ -234,7 +234,7 @@ test('SSH listing and native key selection expose only public metadata and a win
     { supported: true, connections: [{ ...f.publicConnection, route: { kind: 'host' } }], routeOptions: [
       { route: { kind: 'host' }, label: '本机网络', available: true },
       { route: { kind: 'environment', profileId: 'prof_a' }, label: '工作环境', available: true },
-    ], defaultRoute: { kind: 'environment', profileId: 'prof_a' } });
+    ], defaultRoute: { kind: 'host' } });
   const prepared = await f.controller.dispatch('prepareTerminalSshIdentity', { ...f.request, keyPath: '/renderer/key', hostFingerprints: ['forged'] }, f.context);
   assert.match(prepared.selectionToken, /^[0-9a-f-]{36}$/);
   assert.notEqual(prepared.selectionToken, 'manager-token');
@@ -243,13 +243,13 @@ test('SSH listing and native key selection expose only public metadata and a win
   assert.equal(prepared.liveEligible, false);
   assert.deepEqual(prepared.hostFingerprints, ['SHA256:fixture-host']);
   assert.deepEqual(f.calls.find(([type]) => type === 'pick'), ['pick', f.request, f.sourceWindow]);
-  assert.deepEqual(f.calls.find(([type]) => type === 'prepare'), ['prepare', { ...f.request, keyPath: '/native-picker/fixture_key', route: { kind: 'environment', profileId: 'prof_a' } }]);
+  assert.deepEqual(f.calls.find(([type]) => type === 'prepare'), ['prepare', { ...f.request, keyPath: '/native-picker/fixture_key', route: { kind: 'host' } }]);
   const saved = await f.controller.dispatch('saveTerminalSshConnection', { hostKeyConfirmed: true, id: 'prof_a', name: 'Saved name', selectionToken: prepared.selectionToken,
     host: 'forged.example', keyPath: '/renderer/key', hostFingerprints: ['forged'] }, f.context);
   assert.deepEqual(saved, { supported: true, connections: [{ ...f.publicConnection, route: { kind: 'host' } }], routeOptions: [
       { route: { kind: 'host' }, label: '本机网络', available: true },
       { route: { kind: 'environment', profileId: 'prof_a' }, label: '工作环境', available: true },
-    ], defaultRoute: { kind: 'environment', profileId: 'prof_a' }, liveUpdate: { status: 'none', sessions: 0, failed: 0, reason: null } });
+    ], defaultRoute: { kind: 'host' }, liveUpdate: { status: 'none', sessions: 0, failed: 0, reason: null } });
   assert.deepEqual(f.calls.find(([type]) => type === 'save'), ['save', { id: 'prof_a', name: 'Saved name', selectionToken: 'manager-token', hostKeyConfirmed: true }]);
   await assert.rejects(f.controller.dispatch('saveTerminalSshConnection', { hostKeyConfirmed: true, id: 'prof_a', name: 'Again', selectionToken: prepared.selectionToken }, f.context), { code: 'SSH_SELECTION_EXPIRED' });
 });
@@ -356,7 +356,7 @@ test('password preparation seals host trust without forwarding credentials or in
   assert.notEqual(prepared.selectionToken, 'manager-password-token');
   assert.equal(prepared.password, undefined);
   assert.deepEqual(prepared.hostFingerprints, ['SHA256:fixture-host']);
-  assert.deepEqual(f.calls, [['prepare-password', { ...f.request, route: { kind: 'environment', profileId: 'prof_a' } }]]);
+  assert.deepEqual(f.calls, [['prepare-password', { ...f.request, route: { kind: 'host' } }]]);
   assert.ok(!JSON.stringify([...f.controller.pickedSSHIdentities.values()]).includes('synthetic-hidden-value'));
   const args = { id: 'prof_a', name: 'Password server', selectionToken: prepared.selectionToken, hostKeyConfirmed: true, password: 'synthetic-password' };
   await assert.rejects(f.controller.dispatch('saveTerminalSshConnection', args, { window: { isDestroyed: () => false } }), { code: 'SSH_SELECTION_MISMATCH' });
@@ -373,7 +373,7 @@ test('SSH route options are read-only public references, and an unconfigured rou
   f.profiles.push({ id: 'network_b', name: 'Secondary route', proxyId: 'proxy_b', password: 'synthetic-never-public' },
     { id: 'network_empty', name: 'No route', proxyId: null });
   const listed = await f.controller.dispatch('listTerminalSshConnections', { id: 'prof_a' }, f.context);
-  assert.deepEqual(listed.defaultRoute, { kind: 'environment', profileId: 'prof_a' });
+  assert.deepEqual(listed.defaultRoute, { kind: 'host' });
   assert.deepEqual(listed.routeOptions.at(-1), { route: { kind: 'environment', profileId: 'network_empty' }, label: 'No route', available: false, errorCode: 'SSH_ROUTE_UNCONFIGURED' });
   assert(!JSON.stringify(listed).includes('synthetic-never-public'));
   for (const route of [{ kind: 'environment', profileId: 'network_empty' }, { kind: 'environment', profileId: 'missing' }])

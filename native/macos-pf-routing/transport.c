@@ -195,7 +195,9 @@ static int write_config(const char *filename, const char *name, const char *ipv4
           "\"external-controller-unix\":\"\",\"external-controller-pipe\":\"\",\"external-ui\":\"\",\"external-ui-url\":\"\","
           "\"mode\":\"rule\",\"log-level\":\"silent\",\"ipv6\":false,\"find-process-mode\":\"off\","
           "\"geo-auto-update\":false,\"geodata-mode\":false,\"geox-url\":{\"geo-ip\":\"\",\"mmdb\":\"\",\"asn\":\"\",\"geosite\":\"\"},"
-          "\"sniffer\":{\"enable\":false},\"ntp\":{\"enable\":false,\"write-to-system\":false},"
+          "\"sniffer\":{\"enable\":true,\"force-dns-mapping\":true,\"parse-pure-ip\":true,\"override-destination\":true,"
+          "\"sniff\":{\"TLS\":{\"ports\":[443,8443]},\"HTTP\":{\"ports\":[80,8080,8880]}}},"
+          "\"ntp\":{\"enable\":false,\"write-to-system\":false},"
           "\"profile\":{\"store-selected\":false,\"store-fake-ip\":false},"
           "\"dns\":{\"enable\":false,\"listen\":\"\",\"ipv6\":false,\"use-hosts\":false,\"use-system-hosts\":false,"
           "\"enhanced-mode\":\"redir-host\",\"default-nameserver\":[\"https://1.1.1.1/dns-query\"],\"nameserver\":[],\"fallback\":[],\"fake-ip-range\":", file);

@@ -526,14 +526,16 @@ static int pf_read(int info,char output[16385]) {
     close(channel[0]);if(!ended){(void)kill(child,SIGKILL);for(int i=0;i<100;i++){pid_t r=waitpid(child,&status,WNOHANG);if(r==child){ended=1;break;}if(r<0)break;poll(NULL,0,10);}}
     if(failed||!ended||!WIFEXITED(status)||WEXITSTATUS(status)||!used||memchr(output,0,used))return 0;output[used]=0;return 1;
 }
-static int loopback_filtering(void) {
+static int pf_nonloopback_filtering(const struct envara_app_native_factory *f) {
     char output[16385];if(!pf_read(0,output))return 0;
     int found=0;char names[256][33];size_t entries=0;char *save=NULL;
     for(char *line=strtok_r(output,"\n",&save);line;line=strtok_r(NULL,"\n",&save)) {
         size_t n=strlen(line);int skip=n>7&&!strcmp(line+n-7," (skip)");if(skip){line[n-7]=0;n-=7;}
         if(!n||n>32||entries>=256)return 0;for(size_t i=0;i<n;i++)if(!strchr("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.:-",line[i]))return 0;
         for(size_t i=0;i<entries;i++)if(!strcmp(names[i],line))return 0;strcpy(names[entries++],line);
-        if(!strcmp(line,"lo0")){if(skip)return 0;found=1;}if(skip&&(!strcmp(line,"all")||!strcmp(line,"lo")))return 0;
+        if(!strcmp(line,"lo0"))found=1;
+        if(skip&&(!strcmp(line,"all")||!strcmp(line,"ALL")||!strcmp(line,"utun")||!strcmp(line,"en")||
+            (f&&f->config.utun[0]&&!strcmp(line,f->config.utun))))return 0;
     }
     return found;
 }
@@ -556,17 +558,17 @@ static int pf_running(struct envara_app_native_factory *f) {
 static int dependencies(struct envara_app_native_factory *f) {
     return root_process(&f->owned.controller,INSTALL "/node",0)&&root_process(&f->owned.core,INSTALL "/mihomo",getpid())&&root_process(&f->owned.frontend,INSTALL "/node",getpid());
 }
-/* The single live routing mode for this factory's profile. FRONT is the scoped
- * Notion loopback exception under its child Seatbelt boundary; ROUTED is the
- * generic owned-utun route. Neither is generic application readiness. */
+/* Transparent kernel-level !lo0 route-to owned-utun forwarding by dedicated
+ * GID. Applications never receive proxy flags or proxy environment variables. */
 static EnvaraPFProductionMode live_mode(const struct envara_app_native_factory *f) {
-    return f->notion_front?ENVARA_PF_PRODUCTION_FRONT:ENVARA_PF_PRODUCTION_ROUTED;
+    (void)f;
+    return ENVARA_PF_PRODUCTION_ROUTED;
 }
 static int mode_is_live(EnvaraPFProductionMode mode) {
     return mode==ENVARA_PF_PRODUCTION_FRONT||mode==ENVARA_PF_PRODUCTION_ROUTED;
 }
 static int basic(struct envara_app_native_factory *f,int live) {
-    return (!f->poisoned||(f->cleanup_only&&f->cleanup_reconciled))&&immutable_lease(f,f->cleanup_only&&!live?-1:live)&&utun_original(f)&&listener_original(f)&&pipes_original(f)&&(!live||(dependencies(f)&&pf_running(f)))&&f->hook&&envara_pf_hook_filter_guard(f->hook,f->pf_fd)&&(f->cleanup_only||loopback_filtering());
+    return (!f->poisoned||(f->cleanup_only&&f->cleanup_reconciled))&&immutable_lease(f,f->cleanup_only&&!live?-1:live)&&utun_original(f)&&listener_original(f)&&pipes_original(f)&&(!live||(dependencies(f)&&pf_running(f)))&&f->hook&&envara_pf_hook_filter_guard(f->hook,f->pf_fd)&&(f->cleanup_only||pf_nonloopback_filtering(f));
 }
 static int cleanup_owned(struct envara_app_native_factory *f) {
     return f&&f->owner==getpid()&&immutable_lease(f,-1)&&utun_original(f)&&listener_original(f)&&pipes_original(f)&&

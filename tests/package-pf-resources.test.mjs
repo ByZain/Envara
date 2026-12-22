@@ -15,40 +15,6 @@ const macHeader = () => {
   const bytes = Buffer.alloc(64); bytes.writeUInt32LE(0xfeedfacf); bytes.writeUInt32LE(0x0100000c, 4); return bytes;
 };
 const fixtureNames = ['Entry.swift', 'FixtureRuntime.swift', 'FixtureProbe.swift', 'FixtureProtocol.swift', 'ProcessIdentity.swift'];
-const upgradeInputs = ['installer-upgrade-f8.h', 'known-installations/f8.manifest.json',
-  'installer-upgrade-e940.h', 'known-installations/e940.manifest.json',
-  'installer-upgrade-518.h', 'known-installations/518.manifest.json',
-  'installer-upgrade-2a7.h', 'known-installations/2a7.manifest.json',
-  'installer-upgrade-832.h', 'known-installations/832.manifest.json',
-  'installer-upgrade-ff9.h', 'known-installations/ff9.manifest.json',
-  'installer-upgrade-6f8.h', 'known-installations/6f8.manifest.json',
-  'installer-upgrade-199.h', 'known-installations/199.manifest.json',
-  'installer-upgrade-46a.h', 'known-installations/46a.manifest.json',
-  'installer-upgrade-c37.h', 'known-installations/c37.manifest.json',
-  'installer-upgrade-f99.h', 'known-installations/f99.manifest.json',
-  'installer-upgrade-05d6.h', 'known-installations/05d6.manifest.json',
-  'installer-upgrade-14b87.h', 'known-installations/14b87.manifest.json',
-  'installer-upgrade-dbcf.h', 'known-installations/dbcf.manifest.json',
-  'installer-upgrade-43b.h', 'known-installations/43b.manifest.json',
-  'installer-upgrade-acfc.h', 'known-installations/acfc.manifest.json',
-  'installer-upgrade-c34.h', 'known-installations/c34.manifest.json',
-  'installer-upgrade-4b9f85.h', 'known-installations/4b9f85.manifest.json',
-  'installer-upgrade-43392e.h', 'known-installations/43392e.manifest.json', 'installer-upgrade-03245359.h', 'known-installations/03245359.manifest.json',
-  'installer-upgrade-2059a0.h', 'known-installations/2059a0.manifest.json',
-  'installer-upgrade-127e83.h', 'known-installations/127e83.manifest.json',
-  'installer-upgrade-010117.h', 'known-installations/010117.manifest.json', 'installer-upgrade-9b51cf.h', 'known-installations/9b51cf.manifest.json', 'installer-upgrade-91b62a.h', 'known-installations/91b62a.manifest.json', 'installer-upgrade-7c91a1.h', 'known-installations/7c91a1.manifest.json', 'installer-upgrade-af79b1.h', 'known-installations/af79b1.manifest.json', 'installer-upgrade-dceba9.h', 'known-installations/dceba9.manifest.json', 'installer-upgrade-fa70a2.h', 'known-installations/fa70a2.manifest.json', 'installer-upgrade-32811e.h', 'known-installations/32811e.manifest.json', 'installer-upgrade-22a6f3.h', 'known-installations/22a6f3.manifest.json', 'installer-upgrade-78c3.h', 'known-installations/78c3.manifest.json', 'installer-upgrade-fb74.h', 'known-installations/fb74.manifest.json',
-  'installer-upgrade-f0b99f.h', 'known-installations/f0b99f.manifest.json',
-  'installer-upgrade-f39101.h', 'known-installations/f39101.manifest.json',
-  'installer-upgrade-a8bd00.h', 'known-installations/a8bd00.manifest.json',
-  'installer-upgrade-da6e7c.h', 'known-installations/da6e7c.manifest.json',
-  'installer-upgrade-554c.h', 'known-installations/554c.manifest.json',
-  'installer-upgrade-2af8.h', 'known-installations/2af8.manifest.json',
-  'installer-upgrade-005f.h', 'known-installations/005f.manifest.json',
-  'installer-upgrade-88f8.h', 'known-installations/88f8.manifest.json',
-  'installer-upgrade-0b6d.h', 'known-installations/0b6d.manifest.json',
-  'installer-upgrade-0359.h', 'known-installations/0359.manifest.json',
-  'installer-upgrade-6e95.h', 'known-installations/6e95.manifest.json',
-  'installer-upgrade-9ff6.h', 'known-installations/9ff6.manifest.json'];
 const linkedAppFilterInputs = [
   'pf-filter-command.c', 'pf-filter-command.h',
   'pf-filter-transaction.c', 'pf-filter-transaction.h',
@@ -89,7 +55,7 @@ async function fixture(t) {
   const nativeSourceFiles = {};
   const nativeInputs = [
     ...['Makefile', 'native.h', 'main.c', 'launcher.c', 'tunnel.c', 'transport.c', 'authorize-install.c',
-      ...upgradeInputs, 'pf-hook.c', 'pf-hook.h', 'pf-hook-abi.h', 'pf-run-ledger.c', 'pf-run-ledger.h', ...linkedAppFilterInputs].map(name => `native/macos-pf-routing/${name}`),
+      'pf-hook.c', 'pf-hook.h', 'pf-hook-abi.h', 'pf-run-ledger.c', 'pf-run-ledger.h', ...linkedAppFilterInputs].map(name => `native/macos-pf-routing/${name}`),
     'scripts/build-macos-pf-routing.mjs', ...fixtureNames.map(name => `native/macos-pf-routing/fixture/${name}`),
   ];
   for (const name of nativeInputs) {
@@ -207,43 +173,19 @@ test('PF source updates invalidate an otherwise complete native payload', { skip
   await assert.rejects(value.inspect(), /main.c differs from build-time native source/);
 });
 
-test('PF fixed upgrade and linked FILTER/app inputs must be complete and byte-identical to the source build', { skip }, async t => {
+test('PF linked FILTER/app inputs must be complete and byte-identical to the source build', { skip }, async t => {
   const value = await fixture(t), original = { ...value.manifest.nativeSourceFiles };
-  for (const name of [...upgradeInputs, 'pf-hook.c', 'pf-hook.h', 'pf-hook-abi.h', 'pf-run-ledger.c', 'pf-run-ledger.h', ...linkedAppFilterInputs]) {
+  for (const name of ['pf-hook.c', 'pf-hook.h', 'pf-hook-abi.h', 'pf-run-ledger.c', 'pf-run-ledger.h', ...linkedAppFilterInputs]) {
     value.manifest.nativeSourceFiles = { ...original };
     delete value.manifest.nativeSourceFiles[`native/macos-pf-routing/${name}`]; await value.save();
     await assert.rejects(value.inspect(), /native source inventory differs/);
   }
   value.manifest.nativeSourceFiles = original; await value.save();
-  for (const name of [...upgradeInputs, ...linkedAppFilterInputs]) {
+  for (const name of linkedAppFilterInputs) {
     const filename = path.join(value.sourceRoot, 'native/macos-pf-routing', name), bytes = await readFile(filename);
     await writeFile(filename, 'changed pinned native input');
     await assert.rejects(value.inspect(), error => {
       assert.equal(error.message.split('\n')[0], `native/macos-pf-routing/${name} differs from build-time native source`); return true;
-    });
-    await writeFile(filename, bytes);
-  }
-});
-
-test('PF e940 upgrade inputs must exist in the source checkout', { skip }, async t => {
-  const value = await fixture(t);
-  for (const name of ['installer-upgrade-e940.h', 'known-installations/e940.manifest.json']) {
-    const filename = path.join(value.sourceRoot, 'native/macos-pf-routing', name), bytes = await readFile(filename);
-    await rm(filename);
-    await assert.rejects(value.inspect(), error => {
-      assert.equal(error.code, 'ENOENT'); assert.equal(error.path, filename); return true;
-    });
-    await writeFile(filename, bytes);
-  }
-});
-
-test('PF reviewed upgrade inputs must exist in the source checkout', { skip }, async t => {
-  const value = await fixture(t);
-  for (const name of upgradeInputs.slice(4)) {
-    const filename = path.join(value.sourceRoot, 'native/macos-pf-routing', name), bytes = await readFile(filename);
-    await rm(filename);
-    await assert.rejects(value.inspect(), error => {
-      assert.equal(error.code, 'ENOENT'); assert.equal(error.path, filename); return true;
     });
     await writeFile(filename, bytes);
   }
@@ -257,6 +199,6 @@ test('PF acceptance fixture inputs must match the current dedicated source inven
 
 test('a self-authored complete manifest cannot replace the pinned source build', { skip }, async t => {
   const value = await fixture(t);
-  assert.equal(Object.keys(value.manifest.nativeSourceFiles).length, 143);
+  assert.equal(Object.keys(value.manifest.nativeSourceFiles).length, 53);
   await assert.rejects(value.inspect(), { code: 'ENOENT' });
 });

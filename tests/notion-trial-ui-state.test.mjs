@@ -53,9 +53,11 @@ test('a live cleanup-only endpoint permits Stop without reopening launch or repl
   assert.equal(notionTrialControls({ ...application, notionTrialHistory: trial }, routing, true).canStop, false);
 });
 
-test('a refused PF baseline explains the restart and VPN causes without changing trial controls', () => {
+test('refused PF baselines explain Envara residue and a replaced root ruleset without changing trial controls', () => {
   const hint = notionTrialErrorHint('PF_OWNED_RUNTIME_NOT_EMPTY');
-  assert.match(hint, /重启电脑/); assert.match(hint, /VPN/);
+  assert.match(hint, /Envara/); assert.match(hint, /重启电脑/); assert.doesNotMatch(hint, /VPN/);
+  const foreign = notionTrialErrorHint('PF_FOREIGN_ROOT_RULESET');
+  assert.match(foreign, /主规则/); assert.match(foreign, /共存/);
   for (const code of [null, undefined, 42, 'PF_NOTION_TRIAL_FAILED', '__proto__', 'toString', 'constructor']) assert.equal(notionTrialErrorHint(code), null, String(code));
 });
 

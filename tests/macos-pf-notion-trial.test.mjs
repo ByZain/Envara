@@ -22,7 +22,8 @@ const request = () => ({ application: { id: 'notion_bound', profileId: 'owned_pr
   workspace: { cwd: '/tmp', timezone: 'Asia/Manila', locale: 'en-PH', timezoneSource: 'proxy-egress' },
   route: { protocol: 'socks5', host: '127.0.0.1', port: 20101, username: 'PRIVATE_TRIAL_USERNAME', password: 'PRIVATE_TRIAL_PASSWORD', udpPolicy: 'block' },
   managedRoute: { profileId: 'owned_profile', proxyId: 'owned_node', nodeType: 'anytls', routeIdentity: randomUUID(), coreGeneration: randomUUID(), corePid: 999, coreVersion: 'v1.19.32' } });
-function fixture({ dirty = false, selectedRefused = false, missingEOF = false, foreignSnapshot = false, foreignStatus = false,
+function fixture({ dirty = false, selectedRefused = false, coexistence = false, foreignRootRuleset = false,
+  missingEOF = false, foreignSnapshot = false, foreignStatus = false,
   resumeFailure = false, snapshotFailure = false, prepareDelayMs = 0, prepareTimeoutMs = null, resumeDelayMs = 0, now,
   stageTimeout = false, stopInitialFailureOnly = false, preparationFailure = false, preparationAfterTimeout = false, stopDelayMs = 0,
   diagnosticOverride = null, onEvent = () => {}, watchMs = 0, applicationEndedAfterMs = null,
@@ -44,8 +45,9 @@ function fixture({ dirty = false, selectedRefused = false, missingEOF = false, f
     ...Object.fromEntries(facts.map(key => [key, true])) } });
   const statusController = new MacOSPFController({ inspectInstallation: async () => ({ verified: true, runtimeVerified: true }),
     identity: { uid: 0, euid: 0, callerUID: 501, controlledSession: true }, executor: { readOnlyStatus: async ({ runId } = {}) => ({ consoleUID: 501,
-      pf: { priorAnchorsCompatible: true, lo0FilteringVerified: true }, ownedRootHook: { canCreateOwnedHook: Boolean(runId) && !dirty && !selectedRefused,
-        pfDisabled: true, pinsVerified: true, originalRootCompatible: true } }) } });
+      pf: { priorAnchorsCompatible: true, lo0FilteringVerified: true }, ownedRootHook: { canCreateOwnedHook: Boolean(runId) && !dirty && !selectedRefused && !foreignRootRuleset,
+        pfDisabled: !coexistence && !foreignRootRuleset, pfCoexistence: coexistence, foreignRootRuleset,
+        pinsVerified: true, originalRootCompatible: !foreignRootRuleset } }) } });
   if (dirty) statusController.runs.set('old', { runId: randomUUID(), phase: 'cleanup-required', cleanupUncertain: true });
   const controller = { closed: false,
     status: async params => { statusRequests.push(params); const result = await statusController.status(params);
@@ -327,6 +329,20 @@ test('old owned runtime is refused before prepare and clean outer EOF cannot era
   assert.equal(report.errorCode, 'PF_OWNED_RUNTIME_NOT_EMPTY'); assert.equal(report.phase, 'cleanup-required');
   assert.equal(report.cleanupUncertain, true); assert.equal(report.lifecyclePassed, false); assert.deepEqual(value.calls, ['shutdown']);
   await assert.rejects(run(value), { code: 'PF_OWNED_RUNTIME_NOT_EMPTY' });
+});
+
+test('coexistence status facts allow the trial workflow while PF stays enabled', async () => {
+  const value = fixture({ coexistence: true }), report = await run(value);
+  assert.equal(report.errorCode, null); assert.equal(report.lifecyclePassed, true); assert.equal(report.staged, true);
+  assert.deepEqual(value.calls, ['prepareRoute', 'prepare', 'resume', 'stop', 'snapshot', 'shutdown']);
+});
+
+test('a foreign root ruleset is reported distinctly before prepare without cleanup uncertainty', async () => {
+  const value = fixture({ foreignRootRuleset: true }), report = await run(value);
+  assert.equal(report.errorCode, 'PF_FOREIGN_ROOT_RULESET'); assert.equal(report.phase, 'failed');
+  assert.equal(report.cleanupUncertain, false); assert.equal(report.statusOnlySessionClosed, true);
+  assert.equal(report.cleanupComplete, false); assert.equal(report.lifecyclePassed, false); assert.equal(report.staged, false); assert.equal(report.resumed, false);
+  assert.deepEqual(value.calls, ['shutdown']); assert.deepEqual(report.sessionDiagnostics.callHistory, ['status']);
 });
 
 test('foreign selected status scope cannot prepare or erase the failed trial through normal EOF', async () => {

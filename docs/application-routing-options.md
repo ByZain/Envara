@@ -24,6 +24,8 @@ HTTPS 可作为环境直接绑定的单节点使用，并保持上游 TLS 证书
 
 默认原生路线使用专用 GID、作用域内 PF 规则、自有 utun 和固定 Mihomo 传输，经环境的认证节点入口出网。安装与激活通过显式操作和 macOS 授权提示完成，不要求先购买 Apple Developer 账号。只读状态与计划不创建组、启用 PF、改路由/DNS或启动目标。
 
+当 macOS PF 已由虚拟机共享网络（vmnet/Internet Sharing）、VPN 或其他软件启用，且根规则集仍保持原生兼容结构时，Envara 使用 PF 共存模式：不要求关闭系统 PF、清空外部锚点规则或既有状态，但仍校验固定组件、根可读与原生兼容、自身 run 锚点为空、账本与精确租约，并完整读取计数以计算既有规则摘要。Envara 只修改自己的锚点和引用计数，仍以 `pfctl -E` 获取 token、只释放自己的 token，任何路径都不执行 `pfctl -d`、flush 或改写外部锚点与根规则；路由仅作用于 Envara 管理的进程。若根规则集已被其他软件替换而不再兼容，启用会被拒绝并报告 `PF_FOREIGN_ROOT_RULESET`。共存模式尚未在真实 vmnet/Internet Sharing 或第三方 VPN 环境完成实机验收。
+
 原生启动器根据签名 Electron/Chromium 引擎识别适配能力，并复核原应用、密封副本和运行目标。无法识别或不满足条件的软件拒绝启动，不退回普通冷启动。清理需核对进程、入口、规则、隧道和租约；清理未确认时保留归属和失败状态，不显示为已停止。
 
 Chromium/Electron 软件在外层 Seatbelt 网络围栏内以 `--no-sandbox` 运行，因为 macOS 不能嵌套该沙箱。代价是关闭应用自身的 Chromium 内层沙箱；外层围栏不是相同的内部进程隔离机制。DNS、子进程、继承描述符、外部系统服务、IPv6、整个守护进程故障及无关应用网络仍需各自验收。
@@ -40,7 +42,7 @@ Chromium/Electron 软件在外层 Seatbelt 网络围栏内以 `--no-sandbox` 运
 
 - 共享系统 DNS Client 代发请求的可靠归属与拦截。
 - 整个 guard/驱动失效时不出现直接连接窗口。
-- 无关应用既有连接、IPv6、进程/端口复用、资源耗尽及 VPN 共存。
+- 无关应用既有连接、IPv6、进程/端口复用、资源耗尽及 Windows 上的 VPN 共存。
 - Windows 实机安装、驱动信任、GUI 生命周期与退出清理。
 
 Windows 不能因交叉构建或包校验而开放保护启动。ARM64 helper 构建不代表 ARM64 capture 支持；不使用虚拟机替代原生验收。参见[Windows 原生说明](../native/windows-app-routing/README.md)及[桌面打包](windows-desktop-packaging.md)。

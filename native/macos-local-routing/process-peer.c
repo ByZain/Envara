@@ -4,6 +4,8 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <Security/Security.h>
 #include <libproc.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/proc_info.h>
@@ -83,12 +85,126 @@ done:
     printf("{\"verified\":true,\"pid\":%d,\"uid\":%u,\"teamIdentifier\":\"S8XHQB96PW\",\"identifier\":\"org.mitmproxy.macos-redirector.network-extension\",\"cdhash\":\"%s\"}\n",pid,uid,hash);
     return 0;
 }
+static int scan_pid_tcp(pid_t pid, uint16_t local_port, uint16_t remote_port) {
+    int length = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, NULL, 0);
+    if (length <= 0 || length > 262144) return 0;
+    size_t alloc = (size_t)length + sizeof(struct proc_fdinfo) * 32;
+    struct proc_fdinfo *fds = calloc(1, alloc);
+    if (!fds) return 0;
+    int count = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, fds, (int)alloc);
+    int matched = 0;
+    if (count > 0 && count % (int)sizeof(*fds) == 0) {
+        size_t total = (size_t)count / sizeof(*fds);
+        for (size_t i = 0; i < total; i++) {
+            if (fds[i].proc_fdtype != PROX_FDTYPE_SOCKET) continue;
+            struct socket_fdinfo s;
+            if (proc_pidfdinfo(pid, fds[i].proc_fd, PROC_PIDFDSOCKETINFO, &s, sizeof(s)) != (int)sizeof(s)) continue;
+            if (s.psi.soi_kind != SOCKINFO_TCP || s.psi.soi_family != AF_INET || s.psi.soi_protocol != IPPROTO_TCP) continue;
+            struct in_sockinfo *in = &s.psi.soi_proto.pri_tcp.tcpsi_ini;
+            if (ntohs((uint16_t)in->insi_lport) == local_port && ntohs((uint16_t)in->insi_fport) == remote_port &&
+                in->insi_laddr.ina_46.i46a_addr4.s_addr == htonl(INADDR_LOOPBACK) &&
+                in->insi_faddr.ina_46.i46a_addr4.s_addr == htonl(INADDR_LOOPBACK)) {
+                matched = 1;
+                break;
+            }
+        }
+    }
+    free(fds);
+    return matched;
+}
+static int is_descendant_of(pid_t pid, pid_t root_pid, uid_t uid, uint64_t root_sec, uint64_t root_usec) {
+    pid_t current = pid;
+    for (int depth = 0; depth < 24 && current > 1; depth++) {
+        struct proc_bsdinfo info;
+        memset(&info, 0, sizeof(info));
+        if (proc_pidinfo(current, PROC_PIDTBSDINFO, 0, &info, sizeof(info)) != (int)sizeof(info) ||
+            info.pbi_pid != (uint32_t)current || info.pbi_uid != uid) return 0;
+        if (current == root_pid) {
+            return info.pbi_start_tvsec == root_sec && info.pbi_start_tvusec == root_usec;
+        }
+        if (info.pbi_start_tvsec < root_sec || (info.pbi_start_tvsec == root_sec && info.pbi_start_tvusec < root_usec)) return 0;
+        if (info.pbi_ppid == (uint32_t)current) return 0;
+        current = (pid_t)info.pbi_ppid;
+    }
+    return 0;
+}
+static pid_t find_family_tcp_owner(pid_t root_pid, uint16_t client_port, uint16_t front_port) {
+    uid_t uid = getuid();
+    struct proc_bsdinfo root_info;
+    memset(&root_info, 0, sizeof(root_info));
+    if (root_pid < 2 || proc_pidinfo(root_pid, PROC_PIDTBSDINFO, 0, &root_info, sizeof(root_info)) != (int)sizeof(root_info) ||
+        root_info.pbi_pid != (uint32_t)root_pid || root_info.pbi_uid != uid || !root_info.pbi_start_tvsec) return 0;
+    /* Fast path: scan only processes sharing root_pid's process group. */
+    pid_t group_pids[1024];
+    int group_bytes = proc_listpgrppids(root_pid, group_pids, (int)sizeof(group_pids));
+    if (group_bytes > 0) {
+        size_t count = (size_t)group_bytes / sizeof(pid_t);
+        for (size_t i = 0; i < count; i++) {
+            pid_t candidate = group_pids[i];
+            if (candidate < 2) continue;
+            if (scan_pid_tcp(candidate, client_port, front_port)) return candidate;
+        }
+    }
+    /* Fallback: descendants that changed process group (e.g. setsid). */
+    pid_t uid_pids[4096];
+    int uid_bytes = proc_listpids(PROC_UID_ONLY, uid, uid_pids, (int)sizeof(uid_pids));
+    if (uid_bytes > 0) {
+        size_t count = (size_t)uid_bytes / sizeof(pid_t);
+        for (size_t i = 0; i < count; i++) {
+            pid_t candidate = uid_pids[i];
+            if (candidate < 2) continue;
+            if (!is_descendant_of(candidate, root_pid, uid, root_info.pbi_start_tvsec, root_info.pbi_start_tvusec)) continue;
+            if (scan_pid_tcp(candidate, client_port, front_port)) return candidate;
+        }
+    }
+    return 0;
+}
+static int parse_u32(const char *raw, uint32_t *out) {
+    if (!raw || !*raw || raw[0] == '-') return 0;
+    char *end = NULL; errno = 0;
+    unsigned long value = strtoul(raw, &end, 10);
+    if (errno || !end || *end || value > UINT32_MAX) return 0;
+    *out = (uint32_t)value;
+    return 1;
+}
+static int tcp_family_watch(pid_t root_pid, uint16_t front_port) {
+    char line[64];
+    while (fgets(line, sizeof(line), stdin)) {
+        size_t len = strlen(line);
+        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = 0;
+        uint32_t client_port = 0;
+        if (!parse_u32(line, &client_port) || client_port < 1 || client_port > 65535) {
+            printf("{\"verified\":false,\"reason\":\"INVALID_PORT\"}\n");
+            fflush(stdout);
+            continue;
+        }
+        pid_t owner = find_family_tcp_owner(root_pid, (uint16_t)client_port, front_port);
+        if (owner > 0) printf("{\"verified\":true,\"pid\":%d}\n", owner);
+        else printf("{\"verified\":false,\"reason\":\"PEER_NOT_IN_FAMILY\"}\n");
+        fflush(stdout);
+    }
+    return 0;
+}
 int main(int argc,char **argv) {
     if(argc==2 && !strcmp(argv[1],"peer"))return peer();
     if(argc==3 && !strcmp(argv[1],"identity")) {
         char *end=NULL;errno=0;long value=strtol(argv[2],&end,10);
         if(errno || !end || *end || value<2 || value>INT32_MAX)return fail();
         return identity((pid_t)value);
+    }
+    if(argc==5 && !strcmp(argv[1],"tcp-family-check")) {
+        uint32_t root_pid=0,client_port=0,front_port=0;
+        if(!parse_u32(argv[2],&root_pid)||!parse_u32(argv[3],&client_port)||!parse_u32(argv[4],&front_port)||
+           root_pid<2||root_pid>INT32_MAX||client_port<1||client_port>65535||front_port<1||front_port>65535)return fail_reason("INVALID_ARGUMENTS");
+        pid_t owner=find_family_tcp_owner((pid_t)root_pid,(uint16_t)client_port,(uint16_t)front_port);
+        if(owner>0){printf("{\"verified\":true,\"pid\":%d}\n",owner);return 0;}
+        return fail_reason("PEER_NOT_IN_FAMILY");
+    }
+    if(argc==4 && !strcmp(argv[1],"tcp-family-watch")) {
+        uint32_t root_pid=0,front_port=0;
+        if(!parse_u32(argv[2],&root_pid)||!parse_u32(argv[3],&front_port)||
+           root_pid<2||root_pid>INT32_MAX||front_port<1||front_port>65535)return fail_reason("INVALID_ARGUMENTS");
+        return tcp_family_watch((pid_t)root_pid,(uint16_t)front_port);
     }
     return fail();
 }

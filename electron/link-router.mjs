@@ -72,10 +72,11 @@ export function attachedRegistrationForCommand(command, { registrationRoot, regi
 }
 
 export class LinkRouter {
-  constructor({ service, applications, terminal, openDefault, notify = () => {}, registrationRoot, ps = execute, enabled = () => true,
+  constructor({ service, applications, terminal, openDefault, notify = () => {}, registrationRoot, activeManagedRegistrations = null, ps = execute, enabled = () => true,
     protectBrowserOperation = (_profileId, operation) => operation() }) {
     this.service = service; this.applications = applications; this.terminal = terminal; this.enabled = enabled;
-    this.openDefault = openDefault; this.notify = notify; this.registrationRoot = registrationRoot; this.ps = ps;
+    this.openDefault = openDefault; this.notify = notify; this.registrationRoot = registrationRoot;
+    this.activeManagedRegistrations = activeManagedRegistrations; this.ps = ps;
     this.protectBrowserOperation = protectBrowserOperation;
     this.pending = new Set();
   }
@@ -104,8 +105,18 @@ export class LinkRouter {
     for (const application of applications) {
       try { registrations.set(pfApplicationRegistrationId(application.path), application); } catch {}
     }
+    const managedByPid = new Map();
+    if (typeof this.activeManagedRegistrations === 'function') {
+      try {
+        for (const [registrationId, info] of this.activeManagedRegistrations()) {
+          if (Number.isInteger(info?.rootPid) && info.rootPid >= 2 && registrations.has(registrationId)) {
+            managedByPid.set(info.rootPid, registrationId);
+          }
+        }
+      } catch {}
+    }
     for (const candidate of chain) {
-      const registrationId = attachedRegistrationForCommand(rows.get(candidate)?.command ?? '', { registrationRoot: this.registrationRoot, registrationIds: [...registrations.keys()] });
+      const registrationId = managedByPid.get(candidate) ?? attachedRegistrationForCommand(rows.get(candidate)?.command ?? '', { registrationRoot: this.registrationRoot, registrationIds: [...registrations.keys()] });
       if (!registrationId) continue;
       const application = registrations.get(registrationId);
       const workspace = await this.service.snapshot();

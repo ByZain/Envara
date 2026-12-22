@@ -365,7 +365,8 @@ const uncertainResult = result => result?.cleanupUncertain === true || result?.c
 function publicResult(method, result, request = {}) {
   if (method === 'status') {
     const keys = ['rootOwnedInstallationVerified', 'callerConsoleUIDVerified', 'privilegedOperationsAuthorized',
-      'privilegedRuntimeVerified', 'ownedRootHookCanCreate', 'priorPFAnchorsCompatible', 'lo0FilteringVerified'];
+      'privilegedRuntimeVerified', 'ownedRootHookCanCreate', 'pfCoexistence', 'foreignRootRuleset',
+      'priorPFAnchorsCompatible', 'lo0FilteringVerified'];
     /* Whether the controller still lists this status run as a live
      * application: a run it created stays listed until its cleanup is
      * confirmed, so an unlisted run after a refused preparation was never

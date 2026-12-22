@@ -26,78 +26,49 @@
 #include <unistd.h>
 #include "installer-manifest.h"
 typedef struct { const char *manifest_sha256; const EnvaraPFInstallFile *files; size_t count; } InstallSnapshot;
-#include "installer-upgrade-f8.h"
-#include "installer-upgrade-e940.h"
-#include "installer-upgrade-518.h"
-#include "installer-upgrade-2a7.h"
-#include "installer-upgrade-832.h"
-#include "installer-upgrade-ff9.h"
-#include "installer-upgrade-6f8.h"
-#include "installer-upgrade-199.h"
-#include "installer-upgrade-46a.h"
-#include "installer-upgrade-c37.h"
-#include "installer-upgrade-f99.h"
-#include "installer-upgrade-05d6.h"
-#include "installer-upgrade-14b87.h"
-#include "installer-upgrade-dbcf.h"
-#include "installer-upgrade-43b.h"
-#include "installer-upgrade-acfc.h"
-#include "installer-upgrade-c34.h"
-#include "installer-upgrade-4b9f85.h"
-#include "installer-upgrade-43392e.h"
-#include "installer-upgrade-f0b99f.h"
-#include "installer-upgrade-f39101.h"
-#include "installer-upgrade-a8bd00.h"
-#include "installer-upgrade-da6e7c.h"
-#include "installer-upgrade-03245359.h"
-#include "installer-upgrade-2059a0.h"
-#include "installer-upgrade-127e83.h"
-#include "installer-upgrade-010117.h"
-#include "installer-upgrade-9b51cf.h"
-#include "installer-upgrade-91b62a.h"
-#include "installer-upgrade-7c91a1.h"
-#include "installer-upgrade-af79b1.h"
-#include "installer-upgrade-dceba9.h"
-#include "installer-upgrade-fa70a2.h"
-#include "installer-upgrade-32811e.h"
-#include "installer-upgrade-22a6f3.h"
-#include "installer-upgrade-78c3.h"
-#include "installer-upgrade-fb74.h"
-#include "installer-upgrade-554c.h"
-#include "installer-upgrade-2af8.h"
-#include "installer-upgrade-005f.h"
-#include "installer-upgrade-88f8.h"
-#include "installer-upgrade-0b6d.h"
-#include "installer-upgrade-0359.h"
-#include "installer-upgrade-6e95.h"
-#include "installer-upgrade-9ff6.h"
-static const InstallSnapshot *const known_prior_snapshots[] = {
-    &ENVARA_PF_UPGRADE_F8_SNAPSHOT, &ENVARA_PF_UPGRADE_E940_SNAPSHOT,
-    &ENVARA_PF_UPGRADE_518_SNAPSHOT, &ENVARA_PF_UPGRADE_2A7_SNAPSHOT,
-    &ENVARA_PF_UPGRADE_832_SNAPSHOT, &ENVARA_PF_UPGRADE_FF9_SNAPSHOT,
-    &ENVARA_PF_UPGRADE_6F8_SNAPSHOT, &ENVARA_PF_UPGRADE_199_SNAPSHOT,
-    &ENVARA_PF_UPGRADE_46A_SNAPSHOT, &ENVARA_PF_UPGRADE_C37_SNAPSHOT,
-    &ENVARA_PF_UPGRADE_F99_SNAPSHOT, &ENVARA_PF_UPGRADE_05D6_SNAPSHOT,
-    &ENVARA_PF_UPGRADE_14B87_SNAPSHOT, &ENVARA_PF_UPGRADE_DBCF_SNAPSHOT,
-    &ENVARA_PF_UPGRADE_43B_SNAPSHOT, &ENVARA_PF_UPGRADE_ACFC_SNAPSHOT,
-    &ENVARA_PF_UPGRADE_C34_SNAPSHOT, &ENVARA_PF_UPGRADE_4B9F85_SNAPSHOT,
-    &ENVARA_PF_UPGRADE_43392E_SNAPSHOT, &ENVARA_PF_UPGRADE_F0B99F_SNAPSHOT,
-    &ENVARA_PF_UPGRADE_F39101_SNAPSHOT, &ENVARA_PF_UPGRADE_A8BD00_SNAPSHOT,
-    &ENVARA_PF_UPGRADE_DA6E7C_SNAPSHOT, &ENVARA_PF_UPGRADE_03245359_SNAPSHOT,
-    &ENVARA_PF_UPGRADE_2059A0_SNAPSHOT, &ENVARA_PF_UPGRADE_127E83_SNAPSHOT,
-    &ENVARA_PF_UPGRADE_010117_SNAPSHOT, &ENVARA_PF_UPGRADE_9B51CF_SNAPSHOT, &ENVARA_PF_UPGRADE_91B62A_SNAPSHOT,
-    &ENVARA_PF_UPGRADE_7C91A1_SNAPSHOT, &ENVARA_PF_UPGRADE_AF79B1_SNAPSHOT,
-    &ENVARA_PF_UPGRADE_DCEBA9_SNAPSHOT, &ENVARA_PF_UPGRADE_FA70A2_SNAPSHOT, &ENVARA_PF_UPGRADE_32811E_SNAPSHOT,
-    &ENVARA_PF_UPGRADE_22A6F3_SNAPSHOT, &ENVARA_PF_UPGRADE_78C3_SNAPSHOT, &ENVARA_PF_UPGRADE_FB74_SNAPSHOT,
-    &ENVARA_PF_UPGRADE_554C_SNAPSHOT, &ENVARA_PF_UPGRADE_2AF8_SNAPSHOT, &ENVARA_PF_UPGRADE_005F_SNAPSHOT, &ENVARA_PF_UPGRADE_88F8_SNAPSHOT, &ENVARA_PF_UPGRADE_0B6D_SNAPSHOT, &ENVARA_PF_UPGRADE_0359_SNAPSHOT, &ENVARA_PF_UPGRADE_6E95_SNAPSHOT, &ENVARA_PF_UPGRADE_9FF6_SNAPSHOT
+typedef struct { const char *name; mode_t mode; bool required; } AllowedPriorFile;
+
+/* Every file permitted in an existing root-owned Envara PF installation.
+ * Self-consistent upgrades verify root ownership, exact allowed filenames,
+ * fixed POSIX modes, zero symlinks/hardlinks, valid Envara manifest schema,
+ * and SHA-256 match of every file against that installation's manifest.json. */
+static const AllowedPriorFile PRIOR_ALLOWED_FILES[] = {
+    {"EnvaraPFHelper", 0755, true},
+    {"LICENSE", 0644, true},
+    {"controller.mjs", 0644, true},
+    {"envara-pf-native", 0755, true},
+    {"fixtures/EnvaraRoutingAcceptanceFixture", 0755, false},
+    {"helper-production-native.mjs", 0644, false},
+    {"helper.mjs", 0644, true},
+    {"mihomo", 0755, true},
+    {"mihomo-LICENSE", 0644, true},
+    {"mihomo-SOURCE.md", 0644, true},
+    {"mihomo-corresponding-source.tar.gz", 0644, true},
+    {"node", 0755, true},
+    {"node-LICENSE", 0644, true},
+    {"notion-front-service.mjs", 0644, false},
+    {"notion-socks-front.mjs", 0644, false},
+    {"notion-socks-reader.mjs", 0644, false},
+    {"policy.mjs", 0644, true},
+    {"stateless-verifier.mjs", 0644, false},
 };
-#define KNOWN_PRIOR_COUNT (sizeof(known_prior_snapshots) / sizeof(known_prior_snapshots[0]))
+#define PRIOR_ALLOWED_COUNT (sizeof(PRIOR_ALLOWED_FILES) / sizeof(PRIOR_ALLOWED_FILES[0]))
+#define MAX_PRIOR_MANIFEST_BYTES (128ULL * 1024ULL)
+
+typedef struct {
+    char manifest_sha256[65];
+    char hashes[PRIOR_ALLOWED_COUNT][65];
+    EnvaraPFInstallFile files[PRIOR_ALLOWED_COUNT + 1];
+    size_t count;
+    InstallSnapshot snapshot;
+} OwnedPriorSnapshot;
 
 #define INSTALL_NAME "io.envara.pf-routing"
 #define INSTALL_PARENT "/Library/PrivilegedHelperTools"
 #define INSTALL_TARGET INSTALL_PARENT "/" INSTALL_NAME
 #define RUNTIME_NAME "io.envara.pf-runtime"
 #define SCHEMA "envara.macos-pf-install/v1"
+#define PF_INSTALLATION_SCHEMA "envara.macos-pf-installation/v1"
 #define MAX_FILE_BYTES (512ULL * 1024ULL * 1024ULL)
 #define MAX_TOTAL_BYTES (1024ULL * 1024ULL * 1024ULL)
 #define ACTUAL_FILE_COUNT (sizeof(ENVARA_PF_INSTALL_FILES) / sizeof(ENVARA_PF_INSTALL_FILES[0]))
@@ -114,6 +85,7 @@ static const char *failure = "installation-unconfirmed";
  * authorization objects, credentials, caller input or private request data. */
 static const char *authorization_stage;
 static OSStatus authorization_status;
+static char upgraded_from_buf[65];
 static const char *upgraded_from;
 static bool needs_manual_review;
 static uint64_t total_bytes;
@@ -518,30 +490,261 @@ static int install_parent(bool create) {
     int library = absolute_directory("/Library", true); if (library < 0) return -1;
     int parent = directory_at(library, "PrivilegedHelperTools", true, create); close(library); return parent;
 }
-static const InstallSnapshot *prior_snapshot(int classification) {
-    return classification >= 2 && (size_t)(classification - 2) < KNOWN_PRIOR_COUNT ? known_prior_snapshots[classification - 2] : NULL;
+typedef struct { const char *p; const char *end; } JsonCursor;
+static void json_ws(JsonCursor *c) {
+    while (c->p < c->end && (*c->p == ' ' || *c->p == '\t' || *c->p == '\r' || *c->p == '\n')) c->p++;
 }
-static const char *known_prior_receipt(const char *output) {
-    const char *found = NULL;
-    for (size_t i = 0; i < KNOWN_PRIOR_COUNT; i++) {
-        char field[128]; int size = snprintf(field, sizeof(field), "\"priorManifestSHA256\":\"%s\"", known_prior_snapshots[i]->manifest_sha256);
-        if (size < 0 || (size_t)size >= sizeof(field)) return NULL;
-        if (strstr(output, field)) {
-            if (found) return NULL;
-            found = known_prior_snapshots[i]->manifest_sha256;
+static bool json_parse_string(JsonCursor *c, char *out, size_t cap) {
+    json_ws(c);
+    if (c->p >= c->end || *c->p != '"') return false;
+    c->p++;
+    size_t len = 0;
+    while (c->p < c->end) {
+        unsigned char ch = (unsigned char)*c->p++;
+        if (ch == '"') { if (out && cap) out[len] = 0; return true; }
+        if (ch < 0x20) return false;
+        if (ch == '\\') {
+            if (c->p >= c->end) return false;
+            unsigned char esc = (unsigned char)*c->p++;
+            if (esc == '"' || esc == '\\' || esc == '/') ch = esc;
+            else if (esc == 'b') ch = '\b';
+            else if (esc == 'f') ch = '\f';
+            else if (esc == 'n') ch = '\n';
+            else if (esc == 'r') ch = '\r';
+            else if (esc == 't') ch = '\t';
+            else if (esc == 'u') {
+                if (c->end - c->p < 4) return false;
+                for (int i = 0; i < 4; i++) {
+                    char h = c->p[i];
+                    if (!((h >= '0' && h <= '9') || (h >= 'a' && h <= 'f') || (h >= 'A' && h <= 'F'))) return false;
+                }
+                c->p += 4;
+                if (out) return false;
+                continue;
+            } else return false;
+        }
+        if (out) {
+            if (len + 1 >= cap) return false;
+            out[len++] = (char)ch;
         }
     }
-    return found;
+    return false;
 }
-/* 0 absent, 1 exact current, 2+ fixed known-prior index, -1 unknown. */
-static int existing_installation(int parent) {
+static bool json_skip_value(JsonCursor *c, int depth) {
+    if (depth > 32) return false;
+    json_ws(c);
+    if (c->p >= c->end) return false;
+    char ch = *c->p;
+    if (ch == '"') return json_parse_string(c, NULL, 0);
+    if (ch == '{') {
+        c->p++; json_ws(c);
+        if (c->p < c->end && *c->p == '}') { c->p++; return true; }
+        for (;;) {
+            if (!json_parse_string(c, NULL, 0)) return false;
+            json_ws(c);
+            if (c->p >= c->end || *c->p != ':') return false;
+            c->p++;
+            if (!json_skip_value(c, depth + 1)) return false;
+            json_ws(c);
+            if (c->p >= c->end) return false;
+            if (*c->p == '}') { c->p++; return true; }
+            if (*c->p != ',') return false;
+            c->p++;
+        }
+    }
+    if (ch == '[') {
+        c->p++; json_ws(c);
+        if (c->p < c->end && *c->p == ']') { c->p++; return true; }
+        for (;;) {
+            if (!json_skip_value(c, depth + 1)) return false;
+            json_ws(c);
+            if (c->p >= c->end) return false;
+            if (*c->p == ']') { c->p++; return true; }
+            if (*c->p != ',') return false;
+            c->p++;
+        }
+    }
+    if (c->end - c->p >= 4 && !memcmp(c->p, "true", 4)) { c->p += 4; return true; }
+    if (c->end - c->p >= 5 && !memcmp(c->p, "false", 5)) { c->p += 5; return true; }
+    if (c->end - c->p >= 4 && !memcmp(c->p, "null", 4)) { c->p += 4; return true; }
+    if (ch == '-' || (ch >= '0' && ch <= '9')) {
+        if (*c->p == '-') c->p++;
+        if (c->p >= c->end || *c->p < '0' || *c->p > '9') return false;
+        if (*c->p == '0') c->p++;
+        else while (c->p < c->end && *c->p >= '0' && *c->p <= '9') c->p++;
+        if (c->p < c->end && *c->p == '.') {
+            c->p++;
+            if (c->p >= c->end || *c->p < '0' || *c->p > '9') return false;
+            while (c->p < c->end && *c->p >= '0' && *c->p <= '9') c->p++;
+        }
+        if (c->p < c->end && (*c->p == 'e' || *c->p == 'E')) {
+            c->p++;
+            if (c->p < c->end && (*c->p == '+' || *c->p == '-')) c->p++;
+            if (c->p >= c->end || *c->p < '0' || *c->p > '9') return false;
+            while (c->p < c->end && *c->p >= '0' && *c->p <= '9') c->p++;
+        }
+        return true;
+    }
+    return false;
+}
+static int allowed_prior_index(const char *name) {
+    for (size_t i = 0; i < PRIOR_ALLOWED_COUNT; i++)
+        if (!strcmp(PRIOR_ALLOWED_FILES[i].name, name)) return (int)i;
+    return -1;
+}
+static bool parse_prior_manifest(const char *data, size_t size, const char manifest_sha256[65], OwnedPriorSnapshot *out) {
+    memset(out, 0, sizeof(*out));
+    memcpy(out->manifest_sha256, manifest_sha256, 65);
+    JsonCursor c = { data, data + size };
+    json_ws(&c);
+    if (c.p >= c.end || *c.p != '{') return false;
+    c.p++; json_ws(&c);
+    if (c.p < c.end && *c.p == '}') return false;
+    bool has_schema = false, has_component = false, has_backend = false, has_platform = false, has_arch = false, has_files = false;
+    bool seen_allowed[PRIOR_ALLOWED_COUNT] = {0};
+    for (;;) {
+        char key[128];
+        if (!json_parse_string(&c, key, sizeof(key))) return false;
+        json_ws(&c);
+        if (c.p >= c.end || *c.p != ':') return false;
+        c.p++;
+        if (!strcmp(key, "schema")) {
+            char val[128];
+            if (has_schema || !json_parse_string(&c, val, sizeof(val)) || strcmp(val, PF_INSTALLATION_SCHEMA)) return false;
+            has_schema = true;
+        } else if (!strcmp(key, "component")) {
+            char val[128];
+            if (has_component || !json_parse_string(&c, val, sizeof(val)) || strcmp(val, "envara-pf-routing")) return false;
+            has_component = true;
+        } else if (!strcmp(key, "backend")) {
+            char val[128];
+            if (has_backend || !json_parse_string(&c, val, sizeof(val)) || strcmp(val, "pf-utun")) return false;
+            has_backend = true;
+        } else if (!strcmp(key, "platform")) {
+            char val[128];
+            if (has_platform || !json_parse_string(&c, val, sizeof(val)) || strcmp(val, "darwin")) return false;
+            has_platform = true;
+        } else if (!strcmp(key, "arch")) {
+            char val[128];
+            if (has_arch || !json_parse_string(&c, val, sizeof(val)) || (strcmp(val, "arm64") && strcmp(val, "x64"))) return false;
+            has_arch = true;
+        } else if (!strcmp(key, "files")) {
+            if (has_files) return false;
+            has_files = true;
+            json_ws(&c);
+            if (c.p >= c.end || *c.p != '{') return false;
+            c.p++; json_ws(&c);
+            if (c.p < c.end && *c.p == '}') return false;
+            for (;;) {
+                char fname[256], fhash[128];
+                if (!json_parse_string(&c, fname, sizeof(fname))) return false;
+                json_ws(&c);
+                if (c.p >= c.end || *c.p != ':') return false;
+                c.p++;
+                if (!json_parse_string(&c, fhash, sizeof(fhash)) || !hash_string(fhash)) return false;
+                int idx = allowed_prior_index(fname);
+                if (idx < 0 || seen_allowed[idx]) return false;
+                seen_allowed[idx] = true;
+                memcpy(out->hashes[idx], fhash, 65);
+                out->files[out->count].name = PRIOR_ALLOWED_FILES[idx].name;
+                out->files[out->count].sha256 = out->hashes[idx];
+                out->files[out->count].mode = PRIOR_ALLOWED_FILES[idx].mode;
+                out->count++;
+                json_ws(&c);
+                if (c.p >= c.end) return false;
+                if (*c.p == '}') { c.p++; break; }
+                if (*c.p != ',') return false;
+                c.p++;
+            }
+        } else {
+            if (!json_skip_value(&c, 1)) return false;
+        }
+        json_ws(&c);
+        if (c.p >= c.end) return false;
+        if (*c.p == '}') { c.p++; break; }
+        if (*c.p != ',') return false;
+        c.p++;
+    }
+    json_ws(&c);
+    if (c.p != c.end) return false;
+    if (!has_schema || !has_component || !has_backend || !has_platform || !has_arch || !has_files) return false;
+    for (size_t i = 0; i < PRIOR_ALLOWED_COUNT; i++)
+        if (PRIOR_ALLOWED_FILES[i].required && !seen_allowed[i]) return false;
+    out->files[out->count].name = "manifest.json";
+    out->files[out->count].sha256 = out->manifest_sha256;
+    out->files[out->count].mode = 0644;
+    out->count++;
+    out->snapshot.manifest_sha256 = out->manifest_sha256;
+    out->snapshot.files = out->files;
+    out->snapshot.count = out->count;
+    return valid_snapshot(&out->snapshot);
+}
+static bool load_self_consistent_prior(int fd, bool root_owned, OwnedPriorSnapshot *out) {
+    struct stat dir_info;
+    if ((root_owned && !secure_root_object(fd, true)) || fstat(fd, &dir_info) || !S_ISDIR(dir_info.st_mode) ||
+        (root_owned && (dir_info.st_mode & 07777) != 0755)) return false;
+    int mfd = openat(fd, "manifest.json", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (mfd < 0) return false;
+    struct stat before, after;
+    bool okay = fstat(mfd, &before) == 0 && S_ISREG(before.st_mode) && before.st_nlink == 1 &&
+        before.st_size >= 2 && (uint64_t)before.st_size <= MAX_PRIOR_MANIFEST_BYTES &&
+        (before.st_mode & 07777) == 0644 && (!root_owned || secure_root_object(mfd, false));
+    char *buffer = okay ? (char *)malloc((size_t)before.st_size + 1) : NULL;
+    if (!buffer) { close(mfd); return false; }
+    size_t got = 0;
+    while (okay && got < (size_t)before.st_size) {
+        ssize_t n = read(mfd, buffer + got, (size_t)before.st_size - got);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) { okay = false; break; }
+        got += (size_t)n;
+    }
+    unsigned char extra = 0;
+    if (okay && (read(mfd, &extra, 1) != 0 || fstat(mfd, &after) || got != (size_t)before.st_size ||
+        before.st_dev != after.st_dev || before.st_ino != after.st_ino || before.st_size != after.st_size ||
+        before.st_mtimespec.tv_sec != after.st_mtimespec.tv_sec || before.st_mtimespec.tv_nsec != after.st_mtimespec.tv_nsec ||
+        before.st_ctimespec.tv_sec != after.st_ctimespec.tv_sec || before.st_ctimespec.tv_nsec != after.st_ctimespec.tv_nsec ||
+        after.st_nlink != 1)) okay = false;
+    close(mfd);
+    if (!okay) { free(buffer); return false; }
+    buffer[got] = 0;
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(buffer, (CC_LONG)got, digest);
+    char hex[65]; for (size_t i = 0; i < sizeof(digest); i++) snprintf(hex + i * 2, 3, "%02x", digest[i]);
+    if (!strcmp(hex, ENVARA_PF_INSTALL_MANIFEST_SHA256)) { free(buffer); return false; }
+    okay = parse_prior_manifest(buffer, got, hex, out);
+    free(buffer);
+    return okay && snapshot_matches(fd, &out->snapshot, root_owned);
+}
+static const char *known_prior_receipt(const char *output) {
+    static char found[65];
+    found[0] = 0;
+    const char *needle = "\"priorManifestSHA256\":\"";
+    const size_t nlen = strlen(needle);
+    const char *cursor = output;
+    while ((cursor = strstr(cursor, needle)) != NULL) {
+        cursor += nlen;
+        if (strlen(cursor) < 65 || cursor[64] != '"') return NULL;
+        char candidate[65];
+        memcpy(candidate, cursor, 64); candidate[64] = 0;
+        if (!hash_string(candidate) || !strcmp(candidate, ENVARA_PF_INSTALL_MANIFEST_SHA256)) return NULL;
+        if (found[0]) return NULL;
+        memcpy(found, candidate, 65);
+        cursor += 65;
+    }
+    return found[0] ? found : NULL;
+}
+/* 0 absent, 1 exact current, 2 verified self-consistent prior, -1 unknown. */
+static int existing_installation(int parent, OwnedPriorSnapshot *prior_out) {
     if (!valid_manifest()) return -1;
     struct stat info;
     if (fstatat(parent, INSTALL_NAME, &info, AT_SYMLINK_NOFOLLOW)) return errno == ENOENT ? 0 : -1;
     int fd = directory_at(parent, INSTALL_NAME, true, false); if (fd < 0) return -1;
     int result = snapshot_matches(fd, &current_snapshot, true) ? 1 : -1;
-    for (size_t i = 0; result < 0 && i < KNOWN_PRIOR_COUNT; i++)
-        if (snapshot_matches(fd, known_prior_snapshots[i], true)) result = (int)i + 2;
+    if (result < 0) {
+        OwnedPriorSnapshot local_prior;
+        OwnedPriorSnapshot *target = prior_out ? prior_out : &local_prior;
+        if (load_self_consistent_prior(fd, true, target)) result = 2;
+    }
     close(fd); return result;
 }
 static bool self_source(char executable[PATH_MAX], char source[PATH_MAX]) {
@@ -592,11 +795,12 @@ static bool install_resources(int source, bool *changed) {
     int parent = install_parent(true); if (parent < 0) return fail("destination-parent-unsafe");
     if (flock(parent, LOCK_EX | LOCK_NB)) { close(parent); return fail("installation-maintenance-busy"); }
     if (pending_stage(parent)) { needs_manual_review = true; close(parent); return fail("owned-staging-review-required"); }
-    int existing = existing_installation(parent);
+    OwnedPriorSnapshot prior_storage;
+    int existing = existing_installation(parent, &prior_storage);
     if (existing == 1) { close(parent); return true; }
     if (existing < 0) { close(parent); return fail("existing-installation-conflict"); }
     if (!runtime_registry_absent()) { close(parent); return fail("controlled-runtime-still-present"); }
-    const InstallSnapshot *prior = prior_snapshot(existing);
+    const InstallSnapshot *prior = existing == 2 ? &prior_storage.snapshot : NULL;
     int old = prior ? directory_at(parent, INSTALL_NAME, true, false) : -1;
     if (prior && (old < 0 || !snapshot_matches(old, prior, true))) {
         if (old >= 0) close(old); close(parent); return fail("existing-installation-conflict");
@@ -632,7 +836,9 @@ static bool install_resources(int source, bool *changed) {
         was_swapped = exchange != EXCHANGE_REFUSED;
         okay = exchange == EXCHANGE_COMMITTED;
         if (okay) {
-            *changed = true; upgraded_from = prior->manifest_sha256;
+            *changed = true;
+            memcpy(upgraded_from_buf, prior->manifest_sha256, 65);
+            upgraded_from = upgraded_from_buf;
             okay = cleanup_exact_snapshot(parent, name, old, prior, true);
             if (!okay) { needs_manual_review = true; failure = "upgrade-cleanup-required"; }
         } else {
@@ -664,8 +870,9 @@ static int plan(const char *source_path) {
     uint64_t bytes = total_bytes; if (source >= 0) close(source);
     int parent = manifest_valid ? install_parent(false) : -1;
     needs_manual_review = parent >= 0 && pending_stage(parent);
-    int existing = parent >= 0 ? existing_installation(parent) : -1; if (parent >= 0) close(parent);
-    const InstallSnapshot *prior = prior_snapshot(existing);
+    OwnedPriorSnapshot prior_storage;
+    int existing = parent >= 0 ? existing_installation(parent, &prior_storage) : -1; if (parent >= 0) close(parent);
+    const InstallSnapshot *prior = existing == 2 ? &prior_storage.snapshot : NULL;
     if (manifest_valid && parent < 0) {
         int library = absolute_directory("/Library", true); struct stat info;
         if (library >= 0 && fstatat(library, "PrivilegedHelperTools", &info, AT_SYMLINK_NOFOLLOW) < 0 && errno == ENOENT) existing = 0;
@@ -711,7 +918,7 @@ static bool installed_helper_verified(void) {
     if (!listed_helper) return fail("fixed-helper-missing");
     int parent = install_parent(false);
     if (parent >= 0 && pending_stage(parent)) { needs_manual_review = true; close(parent); return fail("owned-staging-review-required"); }
-    int installed = parent < 0 ? -1 : existing_installation(parent);
+    int installed = parent < 0 ? -1 : existing_installation(parent, NULL);
     if (parent >= 0) close(parent);
     return installed == 1 || fail("reviewed-installed-payload-required");
 }
@@ -838,11 +1045,11 @@ static int request_install(const char *executable, const char *source_path) {
     int parent = install_parent(false);
     if (parent >= 0) {
         bool review = pending_stage(parent);
-        int existing = existing_installation(parent); close(parent);
+        int existing = existing_installation(parent, NULL); close(parent);
         if (review || existing < 0) { needs_manual_review = review; result_json(false, false, review ? "owned-staging-review-required" : "existing-installation-conflict"); return 1; }
     }
     if (runtime_inspection() == RUNTIME_REFUSED) { result_json(false, false, "controlled-runtime-still-present"); return 1; }
-    const char prompt[] = "Envara: inspect private runtime evidence as administrator, then install reviewed PF helper files only if no runtime evidence remains. Replace only an exact previously reviewed f8, e940, 518, 2a7, 832, ff9, 6f8, 199, 46a, c37, f99, 05d6, 14b87, dbcf or 43b snapshot. No network rules, tunnels, groups, daemon or applications will be started.";
+    const char prompt[] = "Envara: inspect private runtime evidence as administrator, then install reviewed PF helper files only if no runtime evidence remains. Replace only an existing verified root-owned Envara PF installation. No network rules, tunnels, groups, daemon or applications will be started.";
     FILE *communications = NULL;
     if (!authorized_self(executable, "--install-fixed-manifest", prompt, &reference, &communications)) { result_json(false, false, failure); return 1; }
     int fd = fileno(communications); char output[4096]; size_t size = 0; bool completed = false;
@@ -861,7 +1068,7 @@ static int request_install(const char *executable, const char *source_path) {
         size += (size_t)count;
     }
     output[size] = 0; fclose(communications); AuthorizationFree(reference, kAuthorizationFlagDestroyRights);
-    parent = install_parent(false); int installed = parent < 0 ? -1 : existing_installation(parent);
+    parent = install_parent(false); int installed = parent < 0 ? -1 : existing_installation(parent, NULL);
     bool review = parent >= 0 && pending_stage(parent); if (parent >= 0) close(parent);
     bool okay = completed && strstr(output, "\"installed\":true") && strstr(output, ENVARA_PF_INSTALL_MANIFEST_SHA256) && installed == 1;
     okay = okay && !review; needs_manual_review = review;

@@ -21,8 +21,8 @@ import { createPersistentPFNotionSessionClient, validatePFNotionSessionRequest,
 export const PF_ATTACH_POLL_INTERVAL_MS = 2000;
 
 export const PF_NOTION_TRIAL_CANDIDATE = Object.freeze({
-  authorizerSHA256: '62d40c44e4af73519b286041c5d28961f6abbf0532f79a54222fcf5815b1bbda',
-  manifestSHA256: '39456950454eedd9ba4913bc3829f8ecdbfe661ad5ac7ea8e11ae1302ef92d6a',
+  authorizerSHA256: 'f3edc3b388c393dc7388b0297062dec117e9f52055811877ed83a4b764dc37fc',
+  manifestSHA256: 'b261cffedbaa86e8ec530e6dbe5383008143c49c3c203cc8d6560ee9cfc5ae17',
 });
 /* The bundled carrier is named after the manifest it carries. Deriving the path
  * from the pin keeps a single source of truth: a pinned candidate with a stale
@@ -32,7 +32,7 @@ const fixedFlags = Object.freeze({ ready: false, protected: false, productionRea
 const suffix = '/Contents/Resources/app-routing/macos-pf/EnvaraPFInstall';
 const error = code => Object.assign(new Error('Controlled Notion trial refused'), { code });
 const codes = new Set(['PF_INSTALLED_CANDIDATE_MISMATCH', 'PF_NOTION_CARRIER_MISMATCH', 'PF_NOTION_SIGNATURE_REFUSED',
-  'PF_OWNED_RUNTIME_NOT_EMPTY', 'PF_NOTION_TRIAL_BUSY', 'PF_NOTION_TRIAL_NOT_ENABLED', 'PF_NOTION_TRIAL_REQUEST_INVALID',
+  'PF_OWNED_RUNTIME_NOT_EMPTY', 'PF_FOREIGN_ROOT_RULESET', 'PF_NOTION_TRIAL_BUSY', 'PF_NOTION_TRIAL_NOT_ENABLED', 'PF_NOTION_TRIAL_REQUEST_INVALID',
   'PF_NOTION_TRIAL_STOPPED', 'PF_NOTION_TRIAL_FAILED', 'PF_NOTION_TRIAL_CONTEXT_REQUIRED', 'PF_NOTION_TRIAL_PLATFORM_REQUIRED',
   'PF_HELPER_REQUEST_INVALID', 'PF_HELPER_RESPONSE_INVALID', 'PF_HELPER_CLEANUP_UNCERTAIN', 'PF_HELPER_DEADLINE',
   'PF_HELPER_TIMEOUT', 'PF_HELPER_UNAVAILABLE', 'PF_HELPER_INPUT_FAILED', 'PF_HELPER_UNEXPECTED_EXIT', 'PF_HELPER_RESPONSE_TOO_LARGE',
@@ -555,6 +555,7 @@ export class MacOSPFNotionTrial {
       const status = await call('status', { runId }, { timeoutMs: 60000 });
       if (status.anchor !== pfRoutingAnchor(runId)) throw error('PF_HELPER_RESPONSE_INVALID');
       this.state.statusFacts = Object.fromEntries(statusFacts.map(key => [key, status[key] === true]));
+      if (status.foreignRootRuleset === true) throw error('PF_FOREIGN_ROOT_RULESET');
       if (status.ownedRootHookCanCreate !== true) throw error('PF_OWNED_RUNTIME_NOT_EMPTY');
       if (statusFacts.some(key => status[key] !== true)) throw error('APPLICATION_ROUTING_NOT_READY');
       checkStop(); advance('preparing'); routeRequested = true;

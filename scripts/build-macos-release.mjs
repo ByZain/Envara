@@ -184,9 +184,23 @@ async function retainBuilderMetadata(workspace) {
   }
 }
 
+async function mapLimit(items, limit, task) {
+  const results = new Array(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const index = next++;
+      results[index] = await task(items[index], index);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  return results;
+}
+
 export async function inventory(root) {
   requireValue(await fs.realpath(root) === root && !(await fs.lstat(root)).isSymbolicLink(), 'Noncanonical app bundle.');
   const rows = {};
+  const files = [];
   async function visit(item) {
     const stat = await fs.lstat(item), relative = path.relative(root, item) || '.';
     const row = { mode: stat.mode & 0o7777 };
@@ -198,11 +212,13 @@ export async function inventory(root) {
       for (const name of (await fs.readdir(item)).sort()) await visit(path.join(item, name));
     } else {
       requireValue(stat.isFile(), 'Special file in app bundle.');
-      Object.assign(row, { kind: 'file', bytes: stat.size, sha256: hash(await fs.readFile(item)) });
+      Object.assign(row, { kind: 'file', bytes: stat.size });
+      files.push({ item, row });
     }
     rows[relative] = row;
   }
   await visit(root);
+  await mapLimit(files, 8, async ({ item, row }) => { row.sha256 = hash(await fs.readFile(item)); });
   return Object.fromEntries(Object.entries(rows).sort(([a], [b]) => a.localeCompare(b)));
 }
 
@@ -544,12 +560,14 @@ export async function buildMacRelease({ env = process.env, platform = process.pl
     await workspace.claim('payload');
     await checked('/usr/bin/ditto', ['--noqtn', '--norsrc', '--noextattr', workspace.candidateApp, workspace.payloadApp]);
     await workspace.seal('payload');
-    await checked('/usr/bin/ditto', zipArchiveArguments(workspace.candidateApp, archiveFile('zip')));
+    requireValue(JSON.stringify((await fs.readdir(workspace.payloadDir)).sort()) === JSON.stringify(['Envara.app']), 'Unknown file in archive payload.');
+    await Promise.all([
+      checked('/usr/bin/ditto', zipArchiveArguments(workspace.candidateApp, archiveFile('zip'))),
+      checked('/usr/bin/hdiutil', ['create', '-volname', `Envara ${pkg.version}`, '-srcfolder', workspace.payloadDir, '-format', 'UDZO', archiveFile('dmg')]),
+    ]);
     await workspace.claim('zip');
     await checked('/usr/bin/ditto', ['-x', '-k', '--noqtn', '--norsrc', '--noextattr', archiveFile('zip'), workspace.zipDir]);
     await workspace.seal('zip');
-    requireValue(JSON.stringify((await fs.readdir(workspace.payloadDir)).sort()) === JSON.stringify(['Envara.app']), 'Unknown file in archive payload.');
-    await checked('/usr/bin/hdiutil', ['create', '-volname', `Envara ${pkg.version}`, '-srcfolder', workspace.payloadDir, '-format', 'UDZO', archiveFile('dmg')]);
     await workspace.claim('mounted');
     const mount = await checked('/usr/bin/hdiutil', ['attach', '-readonly', '-nobrowse', '-noautoopen', '-plist', '-mountpoint', workspace.mountDir, archiveFile('dmg')]);
     const mountPlist = path.join(workspace.evidenceDir, 'mount.plist');
@@ -561,10 +579,14 @@ export async function buildMacRelease({ env = process.env, platform = process.pl
     for (const directory of [workspace.payloadDir, workspace.zipDir, workspace.mountDir]) {
       requireValue(JSON.stringify((await fs.readdir(directory)).sort()) === JSON.stringify(['Envara.app']), 'Unknown file outside archived application.');
     }
-    for (const app of [workspace.payloadApp, workspace.zipApp, workspace.mountedApp]) {
-      requireValue(JSON.stringify(await inventory(app)) === JSON.stringify(manifest), 'Archived application differs from the signed candidate.');
-      await checked('/usr/bin/codesign', ['--verify', '--deep', '--strict', app]);
-    }
+    const expectedManifest = JSON.stringify(manifest);
+    await Promise.all([workspace.payloadApp, workspace.zipApp, workspace.mountedApp].map(async app => {
+      const [actual] = await Promise.all([
+        inventory(app),
+        checked('/usr/bin/codesign', ['--verify', '--deep', '--strict', app]),
+      ]);
+      requireValue(JSON.stringify(actual) === expectedManifest, 'Archived application differs from the signed candidate.');
+    }));
     await frozen();
     for (const suffix of ['dmg', 'zip']) outputs[`${stem}.${suffix}`] = hash(await fs.readFile(archiveFile(suffix)));
     receipt = { sourceCommit: commit, version: pkg.version, identity, outputs, signedManifestSHA256: hash(JSON.stringify(manifest)),

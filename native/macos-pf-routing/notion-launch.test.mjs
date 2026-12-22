@@ -14,8 +14,7 @@ import { fileURLToPath } from 'node:url';
 // production profile so Seatbelt inheritance can be exercised without a broker.
 const directory = path.dirname(fileURLToPath(import.meta.url));
 const profile = '(version 1)(allow default)'
-  + '(deny mach-lookup (global-name "com.apple.dnssd.service")'
-  + ' (global-name "com.apple.nsurlsessiond") (global-name "com.apple.nsurlsessiond-launchondemand"))'
+  + '(deny mach-lookup (global-name "com.apple.nsurlsessiond") (global-name "com.apple.nsurlsessiond-launchondemand"))'
   + '(deny iokit-get-properties (iokit-property "IOPlatformSerialNumber" "IOPlatformUUID"))'
   + '(deny iokit-get-properties (iokit-property "IOMACAddress"))'
   + '(deny syscall-unix (syscall-number SYS_gethostuuid))'
@@ -27,14 +26,7 @@ const profile = '(version 1)(allow default)'
   + ' (global-name "com.apple.locationd.desktop.agent")'
   + ' (global-name "com.apple.locationd.desktop.spi")'
   + ' (global-name "com.apple.locationd.registration")'
-  + ' (global-name "com.apple.locationd.synchronous"))'
-  + '(deny file-read* file-write* (literal "/private/var/run/mDNSResponder")'
-  + ' (literal "/var/run/mDNSResponder") (literal "/private/var/tmp/mDNSResponder") (literal "/var/tmp/mDNSResponder"))'
-  + '(deny network-outbound (remote unix-socket (literal "/private/var/run/mDNSResponder"))'
-  + ' (remote unix-socket (literal "/var/run/mDNSResponder")) (remote unix-socket (literal "/private/var/tmp/mDNSResponder"))'
-  + ' (remote unix-socket (literal "/var/tmp/mDNSResponder")))'
-  + '(deny network-outbound (remote tcp "*:53") (remote udp "*:53")'
-  + ' (remote tcp "*:853") (remote udp "*:853") (remote udp "*:5353"))';
+  + ' (global-name "com.apple.locationd.synchronous"))';
 const identityLocationFragments = [
   '(deny iokit-get-properties (iokit-property "IOPlatformSerialNumber" "IOPlatformUUID"))',
   '(deny iokit-get-properties (iokit-property "IOMACAddress"))',
@@ -158,10 +150,8 @@ test('attached-application Seatbelt profile denies device identity and locationd
       const scoped = await run(executable, ['scoped-profile', '23456', socketRoot]);
       for (const fragment of identityLocationFragments) assert.ok(scoped.includes(fragment), fragment);
       assert.ok(Buffer.byteLength(scoped) < 4096, 'scoped profile must fit the enlarged native buffer');
-      assert.ok(scoped.endsWith('(deny network-outbound)' +
-        '(allow network-outbound (remote tcp4 "localhost:23456"))' +
-        `(allow network-outbound (remote unix-socket (subpath "${socketRoot}")))`));
-      assert.ok(scoped.includes('(remote tcp "*:53")') && scoped.includes('(remote udp "*:53")'));
+      assert.equal(scoped, profile);
+      assert.ok(!scoped.includes('(deny network-outbound)'), 'transparent PF ROUTED mode does not block network-outbound in Seatbelt');
     } finally {
       rmSync(temporary, { recursive: true, force: true });
     }
@@ -195,13 +185,11 @@ test('Notion launch preparation refuses fixtures and preserves process-local Sea
         assert.ok(`${context.TempAlias}/scoped_dirXXXXXX/SingletonSocket`.length < 104, 'Chromium singleton socket fits');
         for (const flag of [`--user-data-dir=${context.UserDataAlias}`, `--extensions-dir=${context.Extensions}`,
           `--shared-data-dir=${context.SharedData}`, `--disk-cache-dir=${context.Cache}`, '--no-sandbox',
-          '--proxy-bypass-list=<-loopback>', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1']) assert.ok(context.arguments.includes(flag), flag);
-        const webRTCIndex = assertArgumentOnce(context, webRTCPolicyArgument, 'VS Code context');
-        assert.equal(webRTCIndex, context.arguments.indexOf('--proxy-bypass-list=<-loopback>') + 1,
-          'WebRTC policy follows the proxy bypass list');
-        assert.equal(context.arguments.indexOf('--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'), webRTCIndex + 1,
-          'host-resolver-rules follows the WebRTC policy');
-        assert.equal(context.arguments.length, 18, 'VS Code uses the full fixed argument capacity');
+          webRTCPolicyArgument]) assert.ok(context.arguments.includes(flag), flag);
+        assert.ok(!context.arguments.some(arg => /^--(?:proxy-server|proxy-bypass-list|host-resolver-rules)=/.test(arg)),
+          'transparent PF ROUTED mode passes zero proxy flags');
+        assertArgumentOnce(context, webRTCPolicyArgument, 'VS Code context');
+        assert.equal(context.arguments.length, 15, 'VS Code uses transparent argument set without proxy flags');
         assertFixedEnglish(context);
         assert.ok(context.environment.includes(`HOME=${context.Home}`));
         assert.ok(context.environment.includes(`TMPDIR=${context.TempAlias}/`));
@@ -228,15 +216,11 @@ test('Notion launch preparation refuses fixtures and preserves process-local Sea
           inactive(plan);
           assertFixedEnglish(plan);
           assert.equal(plan.environment.includes('ENVARA_BROWSER_LOCALE=zh-CN'), true, 'browser-locale metadata stays separate from fixed English');
-          assert.equal(plan.arguments.filter(argument => argument === '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1').length,
-            item.resolver ? 1 : 0, item.identifier);
-          const webRTCIndex = assertArgumentOnce(plan, webRTCPolicyArgument, item.identifier);
-          assert.equal(webRTCIndex, plan.arguments.indexOf('--proxy-bypass-list=<-loopback>') + 1,
-            `${item.identifier}: WebRTC policy follows the proxy bypass list`);
-          if (item.resolver) assert.equal(plan.arguments.indexOf('--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'), webRTCIndex + 1,
-            `${item.identifier}: host-resolver-rules follows the WebRTC policy`);
-          assert.equal(plan.arguments.length, 15 + Number(item.resolver) + (item.vscodeDirectories ? 2 : 0), item.identifier);
-          for (const flag of [`--proxy-server=socks5://127.0.0.1:23456`, '--proxy-bypass-list=<-loopback>', webRTCPolicyArgument, '--no-sandbox',
+          assert.ok(!plan.arguments.some(argument => /^--(?:proxy-server|proxy-bypass-list|host-resolver-rules)=/.test(argument)),
+            `${item.identifier}: transparent PF ROUTED mode omits all proxy/resolver flags`);
+          assertArgumentOnce(plan, webRTCPolicyArgument, item.identifier);
+          assert.equal(plan.arguments.length, 13 + (item.vscodeDirectories ? 2 : 0), item.identifier);
+          for (const flag of [webRTCPolicyArgument, '--no-sandbox',
             `--user-data-dir=${item.vscodeDirectories ? plan.UserDataAlias : plan.UserData}`, `--disk-cache-dir=${plan.Cache}`])
             assert.ok(plan.arguments.includes(flag), `${item.identifier}: ${flag}`);
           assert.equal(plan.arguments.some(argument => argument.startsWith('--extensions-dir=')), item.vscodeDirectories, item.identifier);
@@ -245,24 +229,20 @@ test('Notion launch preparation refuses fixtures and preserves process-local Sea
         }
       });
 
-      await t.test('CLI proxy settings use only the selected front, clear bypasses and exclude inherited credentials', async () => {
+      await t.test('transparent PF ROUTED environment omits all proxy variables and strips inherited host credentials', async () => {
         const environment = '00000000-0000-4000-8000-000000000204', registration = '00000000-0000-4000-8000-000000000201';
-        const proxyKeys = ['ALL_PROXY', 'all_proxy', 'HTTP_PROXY', 'http_proxy', 'HTTPS_PROXY', 'https_proxy'];
         const allowedKeys = ['HOME', 'USER', 'LOGNAME', 'PATH', 'LANG', 'LC_CTYPE', 'LC_ALL', 'TZ', 'ENVARA_BROWSER_LOCALE',
-          'TMPDIR', 'TMP', 'TEMP', 'XDG_CACHE_HOME', 'XDG_CONFIG_HOME', ...proxyKeys, 'NO_PROXY', 'no_proxy'];
+          'TMPDIR', 'TMP', 'TEMP', 'XDG_CACHE_HOME', 'XDG_CONFIG_HOME'];
         for (const port of [1024, 23457, 65535]) {
           const context = JSON.parse(await run(executable, ['context-port', environment, registration, 'en-US', String(port)]));
           inactive(context); assert.equal(context.environmentRefused, false); assert.equal(context.frontPort, port);
           const entries = context.environment.map(value => { const index = value.indexOf('='); return [value.slice(0, index), value.slice(index + 1)]; });
           const values = Object.fromEntries(entries);
-          assert.equal(entries.length, allowedKeys.length, 'only the fixed whitelist is passed to the application');
-          assert.deepEqual(Object.keys(values).sort(), allowedKeys.toSorted(), 'no duplicate or inherited host variables');
-          for (const key of proxyKeys) assert.equal(values[key], `socks5h://127.0.0.1:${port}`, key);
-          assert.equal(values.NO_PROXY, ''); assert.equal(values.no_proxy, '');
+          assert.equal(entries.length, allowedKeys.length, 'only the fixed secretless non-proxy whitelist is passed to the application');
+          assert.deepEqual(Object.keys(values).sort(), allowedKeys.toSorted(), 'no proxy variables or inherited host variables');
           assertFixedEnglish(context);
-          assert.ok(context.arguments.includes(`--proxy-server=socks5://127.0.0.1:${port}`));
-          assert.ok(context.arguments[2].includes(`(allow network-outbound (remote tcp4 "localhost:${port}"))`),
-            'CLI settings use the same exact front as the engine and its existing network fence');
+          assert.ok(!context.arguments.some(arg => arg.startsWith('--proxy-server=')), 'no --proxy-server flag in transparent mode');
+          assert.equal(context.arguments[2], profile, 'privacy Seatbelt profile is passed to sandbox-exec');
           assert.ok(!context.environment.some(value => /fixture-host-|@|65432/.test(value)), 'synthetic host credentials and bypasses do not escape');
         }
         for (const port of ['null', '0', '1', '1023']) {
@@ -367,45 +347,17 @@ test('Notion launch preparation refuses fixtures and preserves process-local Sea
         for (const fragment of identityLocationFragments) assert.ok(actual.includes(fragment), fragment);
         assert.ok(Buffer.byteLength(actual) < 4096, 'production profile must fit the enlarged native buffer');
       });
-      await t.test('exact held TCP front is allowed; other TCP, IPv6 and UDP are blocked in child and descendants', async () => {
-        let allowedConnections = 0, deniedConnections = 0, ipv6Connections = 0, packets = 0;
-        const ownedTCP = async (host, counter, port = 0) => {
-          const s = createServer(client => { counter(); client.destroy(); }); networkServers.push(s);
-          await new Promise((resolve, reject) => { s.once('error', reject); s.listen(port, host, resolve); }); return s.address().port;
-        };
-        const frontPort = await ownedTCP('127.0.0.1', () => allowedConnections++);
-        const deniedPort = await ownedTCP('127.0.0.1', () => deniedConnections++);
-        const ipv6Port = await ownedTCP('::1', () => ipv6Connections++, frontPort);
-        udp = createSocket('udp4'); udp.on('message', () => packets++);
-        await new Promise((resolve, reject) => { udp.once('error', reject); udp.bind(0, '127.0.0.1', resolve); });
+      await t.test('privacy Seatbelt profile validates socket root hygiene while leaving transparent PF networking enabled', async () => {
+        const frontPort = 23456;
         const scoped = await run(executable, ['scoped-profile', String(frontPort)]);
-        assert.ok(scoped.endsWith(`(deny network-outbound)(allow network-outbound (remote tcp4 "localhost:${frontPort}"))`));
+        assert.equal(scoped, profile);
         for (const fragment of identityLocationFragments) assert.ok(scoped.includes(fragment), fragment);
         assert.ok(Buffer.byteLength(scoped) < 4096, 'scoped profile must fit the enlarged native buffer');
-        // Only the application's own scoped directory admits local socket connects.
         const socketRoot = '/Library/PrivilegedHelperTools/io.envara.pf-app-data/c18de15a-7946-423e-9fee-7ec215e188e5/cbf1365d-358c-4081-a6a3-3053cfdebd7f';
         const local = await run(executable, ['scoped-profile', String(frontPort), socketRoot]);
-        assert.ok(local.endsWith(`(allow network-outbound (remote tcp4 "localhost:${frontPort}"))` +
-          `(allow network-outbound (remote unix-socket (subpath "${socketRoot}")))`));
+        assert.equal(local, profile);
         for (const bad of [socketRoot + '/UserData', socketRoot.replace('pf-app-data', 'pf-apps'), socketRoot.replace('c18de15a', 'c18de15"'), '/tmp'])
           await assert.rejects(run(executable, ['scoped-profile', String(frontPort), bad]), undefined, bad);
-        for (const mode of ['direct','inherit']) {
-          const before = { allowedConnections, deniedConnections, ipv6Connections, packets };
-          const probe = async (host, port, protocol, sandboxed) => JSON.parse(await run(sandboxed ? '/usr/bin/sandbox-exec' : executable,
-            [...(sandboxed ? ['-p', scoped, executable] : []), 'inet-probe', host, String(port), protocol, mode]));
-          const allowed = await probe('127.0.0.1', frontPort, 'tcp', true); assert.equal(allowed.connected, true); inactive(allowed);
-          for (const [host,port,protocol] of [['127.0.0.1',deniedPort,'tcp'],['::1',ipv6Port,'tcp'],['127.0.0.1',udp.address().port,'udp']]) {
-            assert.equal((await probe(host,port,protocol,false)).connected, true, 'own unsandboxed control must reach each server');
-            const blocked = await probe(host,port,protocol,true);
-            assert.equal(blocked.connected, false); assert.ok([1,13].includes(blocked.error)); inactive(blocked);
-            assert.equal(blocked.childObserved, mode === 'inherit');
-          }
-          await new Promise(resolve => setTimeout(resolve, 30));
-          assert.equal(allowedConnections, before.allowedConnections + 1);
-          assert.equal(deniedConnections, before.deniedConnections + 1);
-          assert.equal(ipv6Connections, before.ipv6Connections + 1);
-          assert.equal(packets, before.packets + 1);
-        }
       });
 
       await t.test('unsigned self-owned notion.id bundle cannot plan or stage a protected launch', async () => {

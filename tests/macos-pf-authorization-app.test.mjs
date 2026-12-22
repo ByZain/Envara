@@ -63,93 +63,44 @@ test('installer and official runtime bytes remain fixed despite carrier signing'
   await assert.rejects(inspectAuthorizationPayload(second.options), /mihomo differs from fixed runtime bytes/);
 });
 
-test('read-only authorizer plan rejects readiness, network operations or a different prior snapshot', async t => {
+test('read-only authorizer plan rejects readiness, network operations or invalid prior metadata', async t => {
   const value = await fixture(t), original = value.plan(value.payload);
   assert.equal(validateAuthorizationPlan(original, value.options.expectedManifestSHA256).requiresUpgradeApproval, true);
   for (const altered of [{ ...original, ready: true }, { ...original, systemInstallation: true },
-    { ...original, bootstrapIdentityBound: true }, { ...original, priorManifestSHA256: '0'.repeat(64) },
+    { ...original, bootstrapIdentityBound: true }, { ...original, priorManifestSHA256: 'not-a-sha256' },
+    { ...original, priorManifestSHA256: value.options.expectedManifestSHA256 },
     { ...original, requiresUpgradeApproval: false }, { ...original, operations: { ...original.operations, changePF: true } }])
     assert.throws(() => validateAuthorizationPlan(altered, value.options.expectedManifestSHA256));
 });
 
-test('later updates accept only fixed reviewed priors and report private runtime inspection honestly', async t => {
+test('later updates accept any valid distinct prior manifest hash and report private runtime inspection honestly', async t => {
   const value = await fixture(t), original = value.plan(value.payload);
   for (const priorManifestSHA256 of [
-    'e940e171ac39624cd3cfeaea09234f4e8e035bfba141a843950cb0209e00db04',
-    '518a75d94bac4f17d9e1ce60e842648ba6ff657a68cc62e95ce13718abda6d5a',
-    '2a7f4ad635041c434b511034e9535b688cee8eeaebce97617586ad142db5f02d',
-    '83256899dc6db90bb6a21dcd18d17cb08a46d3ba4e79177098629475cc107f78',
-    'ff9f6a77bb8eeb105e35ce9b9bdd55f69d2995ab63d8f64f42b7004d7899951b',
-  '6f8386e1586af12775c9aadd1de339568d29cf93dc4135d8de00b8661407026f',
-  '199ff3f1e9b5c36a41f27903db0c592471516d35c44147803b3e09fc6bb29053',
-  '46ae6acddd4f7b0a941bfbf6d6cc12aaedf59dd0c681b9aa440e72c38536d56b',
-  'c37c49f9ca94b285d7b362ee4a42a01203d3632874d803e90ff38e48dd66c5e0',
-  'f99aac934122ac3cafe992ac6fbf232ff917c1b8632034d19491b3dca7ab0d51',
-  '05d6eb6ab3d63870d37825b47e2847789a6b5b8c3cf93c434636e0b8aad4f061',
-  '14b87d3452af4acaf67709c2494d637163d108a101f6d07fb27ce8e61c2d1d50',
-  'dbcf5262ae01da769a85d1f4c104b9f3402d3b54b69e7c6ff862ea871e85c56d',
-  '9b51cf9b161d1add0ea86049adc535ea298b6bb6e44ff7496989cd0662fa4743',
-  '91b62aeeb17c2f38339f5e749b996e30537cbf9d36434acd830ec496882d38a8',
-  '7c91a10d3935887a082f8602d74c1d5d188b5870ebba452d429953f17c704ed2',
-  'af79b180ede3776f94ac057c8558f8eb8629fcdc7d690be7c91543bd40e7a63e',
-  'dceba9d272ef7cb74fbfb09cc2e15eb0108a838183ba8841da734c5409babbe4',
-  'fa70a2ff212cf478f2165e086288815c9bd87c8c9538b40c5d75186a4398a7d4',
-  '32811e9718b4c803c23b79f90828131709f6d0e139bc6713fd3482b0122214bb',
-  '22a6f3ea8e9354c3b32b488c50e8ae6ab0d9c5aa565a80911b1848f40aea87de',
-  '78c3fcff00b6d66273290fb38e1bbfd14811b3ca6af81fe92baa87bd72e091e4',
-  'fb74d63e38710d8129e409cc72840b6a8bfc0ac3917de4905d7d5357e61c66f2',
-  '554c5ac706c108b7530842a4a5e156e095004ad0fb11e3fe821b255ac2ab6f2e',
-  '2af8c63918675c5ccca1d46fd763e462ea8cefabd6cc41ebdcefa85bc45049b6',
-  '005f91acca0cecfc7ef7c2f731e9a7e178a6a8268e88a048caf54ac762047dcc',
-  '88f8c7363d7b689829e712b39f26c09ca9856685cc71fd8b1e05cbeb43027715',
-  '0b6d9bffd6629d4855bf44b5d7f2e99b88e9732020cd84f72919dcae35020a13',
-  '03596ac0849e4e91a39367934e7555ab166eb9084a5ca2bb15a3a0230b9d0539',
-  '6e95b89a2a3ca407abf6b80591d03c9b7581db32103f51e3f6db29b3cf726f7c',
-  '9ff646e3ea1f2be1d70cad2c5e2457e8c9e0aa513a435f29a227f94b15b8b347',
-  '43b392665e496cba2bc2675284fd2d03390ea92db85496d07e49ba696cd7c2a7',
-  'acfc112b497c680001c7ce37dcdc99021b51de615072b15c096895900ecfa0c6',
-  'c34cba313dad0712fc53eaea514d8466c6710eb70cc7840a1ca4238eea3817e4',
-  '4b9f859585a10e31eb98d43682595a9e152b3f93439ebea6ef1de0a4659ba557',
-  '43392e3095a921e1531d459a93d5d7329bfc5a28bab5192179eb1fc4fadd0fce',
-  'f0b99f600185ecadd9c862fe826193a52e348cde3fb77d353ab5bd7471ab1bfc',
-  'f39101dd94c622c886ca6709f2f13f8c826cdd1f3fe609112d5445ad2fd6f305',
-  'a8bd008ae1b54f656e52ecba509e706811df386ac7a2b12bb269cd095fc74575',
-  'da6e7c9714ec57781f68d875d131e9ee178adbaab401793a153ac7b216ceef05',
+    '934e406f390a7f9220069dfe9f77289eb226842fe67cc1ad34d21c5d8ea42c05',
+    'a'.repeat(64),
   ]) {
-  const inspected = { ...original, priorManifestSHA256,
-    privateRuntimeInspectionRequired: true, controlledRuntimeAbsent: false, canRequestAuthorizationForInspection: true,
-    reason: 'privileged-runtime-inspection-required' };
-  assert.equal(validateAuthorizationPlan(inspected, value.options.expectedManifestSHA256).controlledRuntimeAbsent, false);
-  assert.throws(() => validateAuthorizationPlan({ ...inspected, controlledRuntimeAbsent: true }, value.options.expectedManifestSHA256),
-    /Private content not observed/);
-  assert.throws(() => validateAuthorizationPlan({ ...inspected, priorManifestSHA256: '1'.repeat(64) }, value.options.expectedManifestSHA256),
-    /fixed reviewed prior/);
-  assert.throws(() => validateAuthorizationPlan({ ...inspected, canRequestAuthorizationForInspection: false }, value.options.expectedManifestSHA256),
-    /administrator inspection/);
-  assert.throws(() => validateAuthorizationPlan({ ...inspected, priorManifestSHA256: `${priorManifestSHA256.slice(0, 63)}${priorManifestSHA256.endsWith('0') ? '1' : '0'}` }, value.options.expectedManifestSHA256),
-    /fixed reviewed prior/);
+    const inspected = { ...original, priorManifestSHA256,
+      privateRuntimeInspectionRequired: true, controlledRuntimeAbsent: false, canRequestAuthorizationForInspection: true,
+      reason: 'privileged-runtime-inspection-required' };
+    assert.equal(validateAuthorizationPlan(inspected, value.options.expectedManifestSHA256).controlledRuntimeAbsent, false);
+    assert.throws(() => validateAuthorizationPlan({ ...inspected, controlledRuntimeAbsent: true }, value.options.expectedManifestSHA256),
+      /Private content not observed/);
+    assert.throws(() => validateAuthorizationPlan({ ...inspected, priorManifestSHA256: 'UPPER'.padEnd(64, '0') }, value.options.expectedManifestSHA256),
+      /valid distinct manifest SHA-256/);
+    assert.throws(() => validateAuthorizationPlan({ ...inspected, priorManifestSHA256: value.options.expectedManifestSHA256 }, value.options.expectedManifestSHA256),
+      /valid distinct manifest SHA-256/);
+    assert.throws(() => validateAuthorizationPlan({ ...inspected, canRequestAuthorizationForInspection: false }, value.options.expectedManifestSHA256),
+      /administrator inspection/);
   }
 });
 
-test('authorization plans accept every exact installer prior and reject a changed manifest hash', async t => {
-  const value = await fixture(t), original = value.plan(value.payload);
+test('installer validates self-consistent prior files against the fixed allowed Envara PF inventory', async () => {
   const base = new URL('../native/macos-pf-routing/', import.meta.url);
   const installer = await readFile(new URL('authorize-install.c', base), 'utf8');
-  const table = installer.match(/known_prior_snapshots\[\]\s*=\s*\{([^}]+)\}/)?.[1];
-  assert.ok(table, 'The installer must declare its fixed prior table');
-  const tags = [...table.matchAll(/&ENVARA_PF_UPGRADE_([A-Z0-9]+)_SNAPSHOT/g)].map(([, tag]) => tag.toLowerCase());
-  assert.ok(tags.includes('554c') && tags.includes('2af8') && tags.includes('005f') && tags.includes('88f8') && tags.includes('0b6d') && tags.includes('0359') && tags.includes('6e95') && tags.includes('9ff6'));
-  assert.equal(new Set(tags).size, tags.length);
-  for (const tag of tags) {
-    const bytes = await readFile(new URL(`known-installations/${tag}.manifest.json`, base));
-    const header = await readFile(new URL(`installer-upgrade-${tag}.h`, base), 'utf8');
-    const priorManifestSHA256 = digest(bytes);
-    assert.equal(header.match(/#define ENVARA_PF_UPGRADE_[A-Z0-9]+_SHA256 "([0-9a-f]{64})"/)?.[1], priorManifestSHA256);
-    const plan = { ...original, priorManifestSHA256 };
-    assert.equal(validateAuthorizationPlan(plan, value.options.expectedManifestSHA256), plan);
-    const changed = `${priorManifestSHA256.slice(0, 63)}${priorManifestSHA256.endsWith('0') ? '1' : '0'}`;
-    assert.throws(() => validateAuthorizationPlan({ ...plan, priorManifestSHA256: changed }, value.options.expectedManifestSHA256), /fixed reviewed prior/);
-  }
+  const table = installer.match(/PRIOR_ALLOWED_FILES\[\]\s*=\s*\{([\s\S]*?)\n\};/)?.[1];
+  assert.ok(table, 'The installer must declare PRIOR_ALLOWED_FILES');
+  const names = [...table.matchAll(/\{"([^"\n]+)",\s*(0[0-7]{3}),\s*(true|false)\}/g)].map(([, name]) => name).sort();
+  assert.deepEqual(names, Object.keys(PF_MANIFEST_FILES).sort());
 });
 
 // The following construction fixtures are inert bytes. Only system command
