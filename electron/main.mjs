@@ -145,9 +145,13 @@ async function fullWorkspaceSnapshot(value) {
   const applicationState = applications ? await runtimeStep('snapshot.applications', () => applications.snapshot()) : { applications: [], applicationRouting: { ready: false, installed: false, authorized: false, status: 'unavailable', message: '应用网络组件尚未安装。' } };
   if (typeof applications?.routing?.controlledNotionTrialAvailability === 'function') {
     const availability = await runtimeStep('snapshot.availability', () => getNotionTrialAvailability());
+    const tunConflict = typeof applications.routing.detectCompetingTunVpn === 'function'
+      ? await runtimeStep('snapshot.tun-conflict', () => applications.routing.detectCompetingTunVpn().catch(() => null))
+      : null;
     applicationState.applicationRouting = { ...applicationState.applicationRouting,
       controlledNotionTrialAvailable: availability.controlledNotionTrialAvailable === true,
       controlledNotionTrialErrorCode: availability.errorCode ?? null,
+      tunConflict: tunConflict?.detected === true ? tunConflict : null,
       ...(!applicationState.applicationRouting.ready && availability.controlledNotionTrialAvailable !== true ? {
         message: '应用网络组件尚未通过完整验证，软件暂不能启动。',
         status: 'incomplete',
@@ -954,9 +958,9 @@ async function initializeDesktopServices({ checkOpen }) {
             : new MacOSTransparentPFRouting({
               dataRoot: attachedAppDataRoot,
               helperPath: path.join(routingRoot, 'macos-transparent-pf/EnvaraTransparentPF'),
+              tunRouterPath: path.join(routingRoot, 'macos-transparent-pf/EnvaraTunRouter'),
               daemonScript: path.join(routingRoot, 'macos-transparent-pf/root-daemon.mjs'),
               nodePath: path.join(app.isPackaged ? process.resourcesPath : path.join(root, 'build'), 'backend', 'playwright-driver', 'node'),
-              mihomoPath: path.join(app.isPackaged ? process.resourcesPath : path.join(root, 'build'), 'proxy-core', 'mihomo'),
               prepareKeychain: ({ home }) => claudeKeychain.prepare({ home, hostHome: app.getPath('home') }),
               onNotionTrialEvent: event => { console.info('Envara attached application', JSON.stringify(event)); void publish(); },
               onNotionTrialDiagnostics: report => notionDiagnostics.save(report),

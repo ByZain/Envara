@@ -795,3 +795,17 @@ test('terminal workspace and encrypted exports preserve user state without SSH p
     for (const privateValue of [f.privateKey, f.privateRecord, 'synthetic-private-key-not-a-real-key', 'SSH_AUTH_SOCK', 'ENVARA_SSH_CONFIG', 'ENVARA_SSH_CONNECTIONS', 'ENVARA_SSH_TARGETS', 'ENVARA_SSH_PROXY_URL', 'synthetic-route-password']) assert.ok(!exported.includes(privateValue), `${scope}: ${privateValue}`);
   }
 });
+
+test('non-SSH route resolver errors keep proxy diagnostic on resolveSshRoute without breaking terminal start', async t => {
+  for (const thrown of [
+    Object.assign(new Error('内置代理网络身份无效'), { code: 'INVALID_PROXY_CORE' }),
+    Object.assign(new Error('自动时区匹配失败'), { code: 'AUTO_TIMEZONE_FAILED' }),
+    new Error('synthetic untyped context failure'),
+  ]) {
+    const f = await fixture(t, { resolveSshContext: async () => { throw thrown; } });
+    await assert.rejects(
+      f.service.resolveSshRoute({ ownerProfileId: 'chosen', route: { kind: 'environment', profileId: 'network_b' }, sessionId: 'sshprep_0123456789abcdef' }),
+      error => error.code === thrown.code && error.sshDiagnostic?.stage === 'route' && error.sshDiagnostic?.reason === 'proxy-unavailable',
+    );
+  }
+});

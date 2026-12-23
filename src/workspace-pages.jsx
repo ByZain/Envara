@@ -192,6 +192,7 @@ export function ApplicationsWorkspace({
     {/* While software can start there is nothing to say here. Only a state that
        * stops it from starting is shown, with the action that resolves it. */}
     {!ready && !startable && <div className="routing-readiness" role="status"><ShieldCheck size={17} /><strong>{readinessHeading}</strong>{!repeatedReadiness && <span>{readinessMessage}</span>}{canUpgrade && <button className="button primary" title={t("已安装的网络组件早于当前应用版本，需要更新后才能附加软件。")} onClick={onInstall} disabled={pending["setupApplicationRouting:"]}>{t(pending["setupApplicationRouting:"] ? "更新中…" : "更新网络组件")}</button>}{canInstall && <button className="button" onClick={onInstall} disabled={pending["setupApplicationRouting:"]}>{t(pending["setupApplicationRouting:"] ? "安装中…" : "安装网络组件")}</button>}</div>}
+    {startable && routing?.tunConflict?.detected && <div className="routing-readiness" role="alert"><WarningCircle size={17} /><strong>{t("检测到其他全局 TUN VPN 正在接管公网路由")}{routing.tunConflict.interface ? `（${routing.tunConflict.interface}）` : ""}</strong><span>{t("运行附加软件前请先关闭其他全局 TUN VPN，避免路由冲突或真实 IP 泄漏（仅接管内网的公司 VPN 不受影响）。")}</span></div>}
     <div className="workspace-segments"><button className={tab === "environment" ? "selected" : ""} onClick={() => setTab("environment")}>{t("当前境舱")}</button><button className={tab === "all" ? "selected" : ""} onClick={() => setTab("all")}>{t("全部软件")}<span>{applications.length}</span></button>{desktop && typeof onCheckSignInData === "function" && <button className={tab === "signInData" ? "selected" : ""} onClick={() => setTab("signInData")}>{t("应用数据")}</button>}</div>
     {tab === "signInData" ? <ApplicationDataPanel items={data?.items} totalBytes={data?.totalBytes ?? 0} pending={pending} formatBytes={formatBytes} t={t}
       onReload={async () => { const result = await onCheckSignInData(); if (result?.ok) setData(result.result); }}
@@ -253,6 +254,7 @@ export function ApplicationsWorkspace({
       <ul>{["附加的应用会一直运行，直到你停止它、它自行退出，或你退出境舱。指纹浏览器和终端不计入其中。",
         "关闭窗口不会退出软件，点「打开窗口」或程序坞图标即可重新打开。",
         "再次启动会沿用此境舱的应用数据；停止和移除软件都不会删除。",
+        "附加软件运行期间请勿同时开启其他接管公网路由的全局 TUN VPN；若检测到路由被抢占，境舱会自动中止软件以防真实 IP 泄漏（仅接管内网的公司 VPN 可正常共存）。",
         "独立数据目录不等于系统沙箱；软件的硬件信息、系统定位与钥匙串不会被替换。"].map(text => <li key={text}><span>{t(text)}</span></li>)}</ul>
     </details>}
   </div>;

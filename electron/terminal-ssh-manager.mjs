@@ -1178,7 +1178,8 @@ export class TerminalSshManager {
           // An unavailable saved route stays in configuredConnections below,
           // so the shim refuses it rather than treating it as an unknown host.
           check();
-          if (['SSH_ROUTE_UNAVAILABLE', 'SSH_ROUTE_UNCONFIGURED', 'SSH_ROUTE_CHANGED'].includes(error.code)) continue;
+          if (['SSH_ROUTE_UNAVAILABLE', 'SSH_ROUTE_UNCONFIGURED', 'SSH_ROUTE_CHANGED'].includes(error.code)
+            || sanitizeSshDiagnostic(error?.sshDiagnostic)?.stage === 'route') continue;
           throw error;
         }
         lease.routeContexts.set(record.alias, context); check(); records.push(record);

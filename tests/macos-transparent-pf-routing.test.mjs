@@ -2,15 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync, spawn } from 'node:child_process';
-import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
+import { execFileSync } from 'node:child_process';
+import { mkdtemp, mkdir, readFile, writeFile, rm } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
-import {
-  mergeRootPFRuleset,
-  buildRunAnchorRules,
-  buildMihomoTunConfig,
-  parsePFEnableToken,
-} from '../native/macos-transparent-pf/root-daemon.mjs';
+import { TransparentTunRootDaemon } from '../native/macos-transparent-pf/root-daemon.mjs';
 import {
   MacOSTransparentPFRouting,
   buildTransparentPrivacySeatbeltProfile,
@@ -18,71 +15,152 @@ import {
   buildTransparentAppEnvironment,
 } from '../electron/macos-transparent-pf-routing.mjs';
 import { LinkRouter } from '../electron/link-router.mjs';
+import { publicApplicationRoutingStatus } from '../electron/application-routing.mjs';
 import { notionTrialErrorHint, safeNotionTrial } from '../src/notion-trial-state.mjs';
 import { pfApplicationRegistrationId } from '../native/macos-pf-routing/policy.mjs';
 
 const onlyMac = { skip: process.platform !== 'darwin' };
 const helperBin = fileURLToPath(new URL('../build/app-routing/macos-transparent-pf/EnvaraTransparentPF', import.meta.url));
+const tunRouterBin = fileURLToPath(new URL('../build/app-routing/macos-transparent-pf/EnvaraTunRouter', import.meta.url));
 const daemonScript = fileURLToPath(new URL('../build/app-routing/macos-transparent-pf/root-daemon.mjs', import.meta.url));
-const mihomoBin = fileURLToPath(new URL('../build/proxy-core/mihomo', import.meta.url));
+const daemonSource = fileURLToPath(new URL('../native/macos-transparent-pf/root-daemon.mjs', import.meta.url));
+const tunRouterSourceDir = fileURLToPath(new URL('../native/macos-transparent-pf/tun-router', import.meta.url));
 
-test('mergeRootPFRuleset preserves lo0 (skip) and host anchors, validates with real pfctl -n, and rejects ALL/en/utun skip', onlyMac, () => {
-  const merged = mergeRootPFRuleset({
-    filterText: 'scrub-anchor "com.apple/*" all\ndummynet-anchor "com.apple/*" all\nanchor "com.apple/*" all\n',
-    natText: 'nat-anchor "com.apple/*" all\nrdr-anchor "com.apple/*" all\n',
-    interfacesText: 'ALL\nen0\nlo0 (skip)\nutun0\nutun8\n',
-  });
-  assert.equal(merged.ok, true);
-  assert.equal(merged.changed, true);
-  assert.ok(merged.ruleset.includes('set skip on lo0\n'));
-  assert.ok(merged.ruleset.includes('anchor "io.envara.app/*"\nanchor "com.apple/*" all'));
+test('zero-PF daemon never invokes pfctl or installs PF group rules', async () => {
+  const src = await readFile(daemonSource, 'utf8');
+  assert.equal(src.includes('/sbin/pfctl'), false, 'must not call pfctl');
+  assert.equal(src.includes('route-to ('), false, 'must not construct PF route-to rules');
+});
 
-  // Dry-run validate with actual macOS /sbin/pfctl -n -f -
-  execFileSync('/sbin/pfctl', ['-n', '-f', '-'], { input: merged.ruleset, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] });
-
-  // Idempotent when anchor is already present.
-  const second = mergeRootPFRuleset({
-    filterText: 'scrub-anchor "com.apple/*" all\nanchor "io.envara.app/*" all\nanchor "com.apple/*" all\n',
-    natText: '',
-    interfacesText: 'ALL\nen0\nlo0 (skip)\n',
-  });
-  assert.deepEqual(second, { ok: true, changed: false, ruleset: null });
-
-  // Rejects ALL/en/utun skip.
-  for (const skipped of ['ALL (skip)\nen0\nlo0\n', 'en (skip)\nlo0\n', 'utun (skip)\nlo0\n']) {
-    const res = mergeRootPFRuleset({ filterText: 'anchor "com.apple/*" all\n', natText: '', interfacesText: skipped });
-    assert.equal(res.ok, false);
+test('EnvaraTunRouter Go test suite passes and unprivileged invocation fails closed with ROOT_REQUIRED', onlyMac, () => {
+  execFileSync('go', ['test', '-tags', 'with_gvisor', './...'], { cwd: tunRouterSourceDir, encoding: 'utf8' });
+  let failed = false;
+  try {
+    execFileSync(tunRouterBin, [], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  } catch (err) {
+    failed = true;
+    assert.equal(err.status, 126);
+    const parsed = JSON.parse(String(err.stdout || '').trim());
+    assert.equal(parsed.code, 'ROOT_REQUIRED');
   }
+  assert.equal(failed, true);
 });
 
-test('buildRunAnchorRules produces valid pfctl syntax for live route-to and deny-only modes', onlyMac, () => {
-  const liveRules = buildRunAnchorRules({ gid: 7105, utun: 'utun9', ipv4: '198.18.10.1' });
-  const parsed = execFileSync('/sbin/pfctl', ['-v', '-n', '-f', '-'], { input: liveRules, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] });
-  assert.ok(parsed.includes('route-to (utun9 198.18.10.1)'));
-  assert.ok(parsed.includes('group = 7105'));
-  assert.ok(parsed.includes('inet6 proto tcp'));
+test('TransparentTunRootDaemon orders add-gid -> spawn -> block-gid -> kill -> remove-gid -> router shutdown', async () => {
+  const ops = [];
+  const emitted = [];
+  let appChild = null;
+  let routerChild = null;
+  const killedSignals = [];
 
-  const denyRules = buildRunAnchorRules({ gid: 7105, denyOnly: true });
-  execFileSync('/sbin/pfctl', ['-n', '-f', '-'], { input: denyRules, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] });
+  const fakeSpawn = (cmd, args) => {
+    const child = new EventEmitter();
+    child.pid = cmd === '/fake/EnvaraTunRouter' ? 50001 : 50002;
+    child.exitCode = null;
+    child.signalCode = null;
+    child.killed = false;
+    child.kill = sig => {
+      child.killed = true;
+      child.signalCode = sig;
+      child.emit('exit', null, sig);
+      child.emit('close', null, sig);
+    };
 
-  assert.equal(parsePFEnableToken('pf enabled\nToken : 1234567890123456\n'), '1234567890123456');
-});
+    if (cmd === '/fake/EnvaraTunRouter') {
+      routerChild = child;
+      child.stdin = new PassThrough();
+      child.stdout = new PassThrough();
+      let buf = '';
+      child.stdin.on('data', chunk => {
+        buf += chunk.toString('utf8');
+        let idx;
+        while ((idx = buf.indexOf('\n')) >= 0) {
+          const line = buf.slice(0, idx).trim();
+          buf = buf.slice(idx + 1);
+          if (!line) continue;
+          const msg = JSON.parse(line);
+          ops.push(msg.op);
+          child.stdout.write(`${JSON.stringify({ type: 'reply', id: msg.id, ok: true, result: { ok: true } })}\n`);
+          if (msg.op === 'shutdown') {
+            child.exitCode = 0;
+            child.emit('exit', 0, null);
+            child.emit('close', 0, null);
+          }
+        }
+      });
+      queueMicrotask(() => {
+        child.stdout.write(`${JSON.stringify({ type: 'ready', utun: 'utun12', defaultIf: 'en0' })}\n`);
+      });
+    } else {
+      appChild = child;
+      ops.push(`spawn:${args[0]}`);
+    }
+    return child;
+  };
 
-test('buildMihomoTunConfig passes real mihomo -t validation with SNI sniffer enabled', onlyMac, async t => {
-  const tmp = await mkdtemp(path.join(os.tmpdir(), 'envara-tpf-mihomo-'));
-  t.after(() => rm(tmp, { recursive: true, force: true }));
-  const cfgPath = path.join(tmp, 'config.json');
-  const cfg = buildMihomoTunConfig({
-    utun: 'utun99',
-    ipv4: '198.18.22.1',
+  const fakeRun = async (file, args) => {
+    if (file === '/usr/bin/dscl') return { ok: true, code: 0, stdout: 'staff 20\n', stderr: '' };
+    if (args[0] === '--kill-gid') {
+      const sig = args[2];
+      if (sig !== '0') {
+        killedSignals.push(sig);
+        ops.push(`kill:${sig}`);
+      }
+      return { ok: true, code: 0, stdout: JSON.stringify({ count: 0 }), stderr: '' };
+    }
+    return { ok: true, code: 0, stdout: '', stderr: '' };
+  };
+
+  const daemon = new TransparentTunRootDaemon('/fake/EnvaraTransparentPF', {
+    spawn: fakeSpawn,
+    run: fakeRun,
+    emit: msg => emitted.push(msg),
+    defaultTunRouter: '/fake/EnvaraTunRouter',
+  });
+
+  const started = await daemon.handleStart({
+    runId: 'run-1',
+    uid: 501,
+    cwd: '/tmp',
+    executable: '/usr/bin/sandbox-exec',
+    args: ['-p', '(version 1)(allow default)', '/Applications/Claude.app/Contents/MacOS/Claude'],
+    env: { HOME: '/tmp/home' },
+    tunRouterPath: '/fake/EnvaraTunRouter',
     route: { host: '127.0.0.1', port: 10808, username: 'u', password: 'p' },
   });
-  assert.equal(cfg.sniffer.enable, true);
-  assert.equal(cfg.sniffer['parse-pure-ip'], true);
-  assert.equal(cfg.sniffer['override-destination'], true);
-  await writeFile(cfgPath, `${JSON.stringify(cfg)}\n`);
-  const out = execFileSync(mihomoBin, ['-t', '-d', tmp, '-f', cfgPath], { encoding: 'utf8' });
-  assert.ok(out.includes('test is successful'));
+  assert.equal(started.ok, true);
+  assert.equal(started.gid, 7100);
+  assert.equal(started.utun, 'utun12');
+  assert.ok(appChild && routerChild);
+
+  const stopped = await daemon.cleanupRun('run-1', 'stopped', null, { notify: false });
+  assert.deepEqual(stopped, { ok: true, cleaned: true });
+  assert.deepEqual(ops, ['add-gid', 'spawn:--spawn-gid', 'block-gid', 'kill:SIGTERM', 'remove-gid', 'shutdown']);
+  assert.deepEqual(killedSignals, ['SIGTERM']);
+  assert.equal(daemon.router.isAlive(), false);
+  assert.equal(emitted.length, 0);
+
+  // Unexpected TUN router crash must SIGKILL the managed GID immediately (zero SIGTERM grace window).
+  ops.length = 0;
+  killedSignals.length = 0;
+  await daemon.handleStart({
+    runId: 'run-2',
+    uid: 501,
+    cwd: '/tmp',
+    executable: '/usr/bin/sandbox-exec',
+    args: ['-p', '(version 1)(allow default)', '/Applications/Claude.app/Contents/MacOS/Claude'],
+    env: { HOME: '/tmp/home' },
+    tunRouterPath: '/fake/EnvaraTunRouter',
+    route: { host: '127.0.0.1', port: 10808, username: 'u', password: 'p' },
+  });
+  routerChild.exitCode = 1;
+  routerChild.emit('close', 1, null);
+  for (let i = 0; i < 40 && emitted.length === 0; i++) {
+    await new Promise(r => setTimeout(r, 15));
+  }
+  assert.equal(emitted.length, 1);
+  assert.equal(emitted[0].reason, 'tun-router-exited');
+  assert.deepEqual(killedSignals, ['SIGKILL']);
 });
 
 test('transparent launch emits zero proxy flags/env vars and privacy Seatbelt blocks hardware UUIDs', onlyMac, async () => {
@@ -129,7 +207,7 @@ test('transparent launch emits zero proxy flags/env vars and privacy Seatbelt bl
   assert.equal(killOut.count, 0);
 });
 
-test('MacOSTransparentPFRouting runs clean start/stop lifecycle, prepares Keychain, routes links, and handles auth cancellation', onlyMac, async t => {
+test('MacOSTransparentPFRouting runs clean start/stop lifecycle with EnvaraTunRouter, prepares Keychain, routes links, and handles auth cancellation', onlyMac, async t => {
   const tmp = await mkdtemp(path.join(os.tmpdir(), 'envara-tpf-mgr-'));
   t.after(() => rm(tmp, { recursive: true, force: true }));
   const dataRoot = path.join(tmp, 'attached-app-data');
@@ -151,7 +229,7 @@ test('MacOSTransparentPFRouting runs clean start/stop lifecycle, prepares Keycha
     },
     async request(payload) {
       daemonRequests.push(payload);
-      if (payload.op === 'start') return { ok: true, runId: payload.runId, pid: 44444, gid: 7100, utun: 'utun9', ipv4: '198.18.1.1' };
+      if (payload.op === 'start') return { ok: true, runId: payload.runId, pid: 44444, gid: 7100, utun: 'utun9', defaultIf: 'en0' };
       if (payload.op === 'stop') return { ok: true, cleaned: true };
       return { ok: true };
     },
@@ -162,9 +240,9 @@ test('MacOSTransparentPFRouting runs clean start/stop lifecycle, prepares Keycha
     dataRoot,
     aliasRoot,
     helperPath: helperBin,
+    tunRouterPath: tunRouterBin,
     daemonScript,
     nodePath: process.execPath,
-    mihomoPath: mihomoBin,
     daemonClient: mockDaemon,
     prepareKeychain: async ({ home }) => { preparedHomes.push(home); return { status: 'ready', changed: true }; },
     inspectApplication: async () => ({ path: fakeApp, executablePath: fakeExec, identity: 'bundle:com.anthropic.claudefordesktop', name: 'Claude' }),
@@ -207,6 +285,7 @@ test('MacOSTransparentPFRouting runs clean start/stop lifecycle, prepares Keycha
   assert.ok(preparedHomes.length >= 1 && preparedHomes.at(-1).endsWith('/Home'));
   const startReq = daemonRequests.find(r => r.op === 'start');
   assert.ok(startReq);
+  assert.equal(startReq.tunRouterPath, tunRouterBin);
   assert.equal(startReq.env.HTTP_PROXY, undefined);
   assert.equal(startReq.env.HTTPS_PROXY, undefined);
   assert.ok(!startReq.args.some(a => a.includes('--proxy-server')));
@@ -235,4 +314,86 @@ test('MacOSTransparentPFRouting runs clean start/stop lifecycle, prepares Keycha
   assert.equal(stopped.phase, 'cleaned');
   assert.equal(finished.cleanupComplete, true);
   assert.equal(routing.activePidForRegistration(regId), null);
+});
+
+test('competing global TUN VPN is surfaced in status, blocks pre-launch, and SIGKILLs immediately on runtime conflict', onlyMac, async t => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'envara-tun-conflict-'));
+  t.after(() => rm(tmp, { recursive: true, force: true }));
+  const dataRoot = path.join(tmp, 'attached-app-data');
+  const aliasRoot = path.join(tmp, 'aliases');
+  const fakeApp = path.join(tmp, 'Claude.app');
+  const fakeExec = path.join(fakeApp, 'Contents/MacOS/Claude');
+  await mkdir(path.dirname(fakeExec), { recursive: true });
+  await writeFile(fakeExec, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+
+  let conflictResult = { conflict: true, interface: 'utun9', destination: '0.0.0.0/1', reason: 'competing-tun-vpn' };
+  let connectedCalls = 0;
+  let daemonOnRunEnded = null;
+  const mockDaemon = {
+    isAlive() { return true; },
+    async ensureConnected() { connectedCalls++; },
+    async request(payload) {
+      if (payload.op === 'start') return { ok: true, runId: payload.runId, pid: 55555, gid: 7100, utun: 'utun12', defaultIf: 'en0' };
+      return { ok: true, cleaned: true };
+    },
+    async close() {},
+  };
+
+  const routing = new MacOSTransparentPFRouting({
+    dataRoot,
+    aliasRoot,
+    helperPath: helperBin,
+    tunRouterPath: tunRouterBin,
+    daemonScript,
+    nodePath: process.execPath,
+    daemonClient: mockDaemon,
+    checkTunConflict: async () => conflictResult,
+    inspectApplication: async () => ({ path: fakeApp, executablePath: fakeExec, identity: 'bundle:com.anthropic.claudefordesktop', name: 'Claude' }),
+    inspectCompatibility: async () => ({ supported: true, adapter: 'chromium-front' }),
+    verifyUpstream: async () => {},
+    exec: (_file, _args, _opts, cb) => cb(null, ''),
+  });
+  daemonOnRunEnded = event => routing.handleDaemonRunEnded(event);
+  t.after(() => routing.shutdown());
+
+  // 1. status() + publicApplicationRoutingStatus preserve tunConflict for UI banner.
+  const rawStatus = await routing.status();
+  assert.deepEqual(rawStatus.tunConflict, { detected: true, interface: 'utun9', destination: '0.0.0.0/1', reason: 'competing-tun-vpn' });
+  const pub = publicApplicationRoutingStatus(rawStatus, 'darwin');
+  assert.deepEqual(pub.tunConflict, rawStatus.tunConflict);
+  assert.ok(notionTrialErrorHint('APPLICATION_TUN_CONFLICT')?.includes('全局 TUN VPN'));
+
+  const req = {
+    application: { id: 'app_claude', profileId: 'prof_hawaii', path: fakeApp, executablePath: fakeExec, identity: 'bundle:com.anthropic.claudefordesktop', args: [] },
+    context: {
+      profileId: 'prof_hawaii',
+      cwd: tmp,
+      timezone: 'Pacific/Honolulu',
+      locale: 'en-US',
+      network: { ok: true, ip: '198.51.100.2' },
+      proxyEndpoint: { protocol: 'socks5', host: '127.0.0.1', port: 10808, username: 'u', password: 'p' },
+    },
+    activationAuthorized: true,
+  };
+
+  // 2. Pre-launch check refuses before requesting admin authorization.
+  await assert.rejects(() => routing.controlledNotionTrial(req), { code: 'APPLICATION_TUN_CONFLICT' });
+  assert.equal(connectedCalls, 0);
+
+  // 3. Runtime route-conflict ends the run in failed state with APPLICATION_TUN_CONFLICT.
+  conflictResult = { conflict: false };
+  const runPromise = routing.controlledNotionTrial(req);
+  for (let i = 0; i < 40; i++) {
+    if (routing.controlledNotionTrialSnapshot({ applicationId: 'app_claude' }).phase === 'running') break;
+    await new Promise(r => setTimeout(r, 25));
+  }
+  const activeSnap = routing.controlledNotionTrialSnapshot({ applicationId: 'app_claude' });
+  assert.equal(activeSnap.phase, 'running');
+  daemonOnRunEnded({ runId: activeSnap.runId, reason: 'route-conflict', code: 'APPLICATION_TUN_CONFLICT', cleaned: true, conflictInterface: 'utun9' });
+  const finished = await runPromise;
+  assert.equal(finished.phase, 'failed');
+  assert.equal(finished.errorCode, 'APPLICATION_TUN_CONFLICT');
+  assert.equal(finished.cleanupComplete, true);
+  const safe = safeNotionTrial({ id: 'app_claude', notionTrial: finished });
+  assert.equal(safe?.errorCode, 'APPLICATION_TUN_CONFLICT');
 });

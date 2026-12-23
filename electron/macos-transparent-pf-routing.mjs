@@ -1,10 +1,11 @@
-// Clean macOS transparent PF + utun + dedicated-GID attached-application router.
-// Launches signed applications directly (no 600MB app cloning, no proxy flags,
-// no HTTP_PROXY/HTTPS_PROXY/ALL_PROXY env vars). Outbound IPv4 TCP/UDP is
-// transparently routed in kernel by GID (!lo0 -> owned utun -> Mihomo TUN with
+// Zero-PF macOS transparent userspace utun + dedicated-GID attached-application router.
+// Launches signed applications directly (no app cloning, no proxy flags, no
+// HTTP_PROXY/HTTPS_PROXY/ALL_PROXY env vars). Outbound traffic from the app's
+// dedicated GID is routed in userspace by EnvaraTunRouter (sing-tun + gVisor,
 // TLS SNI / HTTP Host sniffing -> authenticated Envara upstream SOCKS5 proxy),
-// while IPv6 outbound is blocked by GID. Compatible with macOS 13-26+ and host
-// lo0 (skip) / OrbStack / Docker / VPN setups without touching unrelated rules.
+// while unrelated host traffic bypasses private/LAN routes in kernel and flows
+// DIRECT via the active default physical interface (IP_BOUND_IF). Zero PF rules
+// and zero pfctl calls — completely avoids the XNU pf_socket_lookup() deadlock.
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -292,7 +293,8 @@ export class MacOSTransparentPFRouting {
     helperPath,
     daemonScript,
     nodePath,
-    mihomoPath,
+    tunRouterPath = null,
+    mihomoPath = null,
     prepareKeychain = null,
     inspectApplication = inspectLocalApplication,
     inspectCompatibility = inspectApplicationCompatibility,
@@ -304,6 +306,7 @@ export class MacOSTransparentPFRouting {
     spawn = spawnChild,
     exec = execFile,
     verifyUpstream = authenticateUpstreamSocks,
+    checkTunConflict = null,
     aliasRoot = null,
     daemonClient = null,
   } = {}) {
@@ -313,6 +316,7 @@ export class MacOSTransparentPFRouting {
     this.helperPath = helperPath;
     this.daemonScript = daemonScript;
     this.nodePath = nodePath;
+    this.tunRouterPath = tunRouterPath ?? (helperPath ? path.join(path.dirname(helperPath), 'EnvaraTunRouter') : null);
     this.mihomoPath = mihomoPath;
     this.prepareKeychain = prepareKeychain;
     this.inspectApplication = inspectApplication;
@@ -324,7 +328,9 @@ export class MacOSTransparentPFRouting {
     this.spawn = spawn;
     this.exec = exec;
     this.verifyUpstream = verifyUpstream;
+    this.checkTunConflictFn = checkTunConflict;
     this.runs = new Map();
+    this.activeUtun = null;
     this.lastStateByApp = new Map();
     this.latestApplicationId = null;
     this.housekeeping = null;
@@ -351,7 +357,14 @@ export class MacOSTransparentPFRouting {
   handleDaemonRunEnded(event) {
     for (const run of this.runs.values()) {
       if (run.state.runId === event.runId) {
-        run.endedResolve?.({ kind: 'ended', cleaned: event.cleaned !== false, reason: event.reason });
+        run.endedResolve?.({
+          kind: 'ended',
+          cleaned: event.cleaned !== false,
+          reason: event.reason,
+          code: typeof event.code === 'string' ? event.code : null,
+          conflictInterface: typeof event.conflictInterface === 'string' ? event.conflictInterface : null,
+          conflictDestination: typeof event.conflictDestination === 'string' ? event.conflictDestination : null,
+        });
         return;
       }
     }
@@ -398,12 +411,45 @@ export class MacOSTransparentPFRouting {
     try {
       await access(SANDBOX_EXEC, constants.R_OK | constants.X_OK);
       if (this.helperPath) await access(this.helperPath, constants.R_OK | constants.X_OK);
+      if (this.tunRouterPath) await access(this.tunRouterPath, constants.R_OK | constants.X_OK);
       if (this.daemonScript) await access(this.daemonScript, constants.R_OK);
       if (this.nodePath) await access(this.nodePath, constants.R_OK | constants.X_OK);
-      if (this.mihomoPath) await access(this.mihomoPath, constants.R_OK | constants.X_OK);
       return { controlledNotionTrialAvailable: true, errorCode: null };
     } catch {
       return { controlledNotionTrialAvailable: false, errorCode: 'APPLICATION_ROUTING_UNAVAILABLE' };
+    }
+  }
+
+  async detectCompetingTunVpn() {
+    const ignoreIface = this.runs.size > 0 && typeof this.activeUtun === 'string' ? this.activeUtun : '';
+    if (typeof this.checkTunConflictFn === 'function') {
+      try {
+        const res = await this.checkTunConflictFn({ ignoreIface });
+        return res?.conflict === true
+          ? { detected: true, interface: String(res.interface || ''), destination: String(res.destination || ''), reason: String(res.reason || 'competing-tun-vpn') }
+          : null;
+      } catch {
+        return null;
+      }
+    }
+    if (process.platform !== 'darwin' || !this.tunRouterPath) return null;
+    try {
+      const args = ignoreIface ? ['--check-conflict', ignoreIface] : ['--check-conflict'];
+      const { stdout } = await new Promise((resolve, reject) =>
+        this.exec(this.tunRouterPath, args, { timeout: 4000, maxBuffer: 65536, env: { PATH: '/usr/sbin:/sbin:/usr/bin:/bin', LC_ALL: 'C' } },
+          (error, out) => error ? reject(error) : resolve({ stdout: String(out ?? '') })));
+      const parsed = JSON.parse(stdout.trim() || '{}');
+      if (parsed?.conflict === true) {
+        return {
+          detected: true,
+          interface: typeof parsed.interface === 'string' ? parsed.interface : '',
+          destination: typeof parsed.destination === 'string' ? parsed.destination : '',
+          reason: typeof parsed.reason === 'string' ? parsed.reason : 'competing-tun-vpn',
+        };
+      }
+      return null;
+    } catch {
+      return null;
     }
   }
 
@@ -411,6 +457,7 @@ export class MacOSTransparentPFRouting {
     const availability = await this.controlledNotionTrialAvailability();
     const ok = availability.controlledNotionTrialAvailable === true;
     const authorized = ok && this.daemon.isAlive();
+    const tunConflict = ok ? await this.detectCompetingTunVpn() : null;
     return {
       platform: 'darwin',
       backend: MACOS_TRANSPARENT_PF_BACKEND,
@@ -421,8 +468,9 @@ export class MacOSTransparentPFRouting {
       productionReady: false,
       protected: false,
       status: ok ? 'ready' : 'unavailable',
-      message: ok ? '内核级透明隧道组件已就绪，首次启动软件时将通过 macOS 系统密码框授权。' : '透明网络隧道组件不可用。',
-      component: { name: 'envara-transparent-pf', version: '1', available: ok, verified: ok, installed: ok },
+      message: ok ? '透明网络隧道组件已就绪（用户态 utun 按进程组分流，不启用 PF 规则），首次启动软件时将通过 macOS 系统密码框授权。' : '透明网络隧道组件不可用。',
+      component: { name: 'envara-transparent-tun', version: '2', available: ok, verified: ok, installed: ok },
+      tunConflict,
       controlledNotionTrialAvailable: ok,
       controlledNotionTrialErrorCode: availability.errorCode,
     };
@@ -556,6 +604,12 @@ export class MacOSTransparentPFRouting {
         });
         if (alreadyRunning) throw fail('APPLICATION_ORIGINAL_RUNNING');
 
+        const tunConflict = await this.detectCompetingTunVpn();
+        if (tunConflict?.detected) {
+          const detail = tunConflict.interface ? `（${tunConflict.interface}${tunConflict.destination ? ` · ${tunConflict.destination}` : ''}）` : '';
+          throw fail('APPLICATION_TUN_CONFLICT', `检测到其他全局 TUN VPN${detail}正在接管公网路由，可能与境舱透明隧道冲突并导致真实 IP 泄漏。请先关闭其他全局 TUN VPN 后重试。`);
+        }
+
         if (typeof this.afterHousekeeping === 'function') {
           await this.afterHousekeeping({ applicationId: application.id });
         }
@@ -615,7 +669,7 @@ export class MacOSTransparentPFRouting {
           executable: SANDBOX_EXEC,
           args: launchArgs,
           env: childEnv,
-          mihomoPath: this.mihomoPath,
+          tunRouterPath: this.tunRouterPath,
           route: {
             host: route.host,
             port: route.port,
@@ -626,6 +680,7 @@ export class MacOSTransparentPFRouting {
 
         run.rootPid = started.pid;
         run.executablePath = local.executablePath;
+        if (typeof started.utun === 'string' && started.utun) this.activeUtun = started.utun;
         state.staged = true;
         state.resumed = true;
         state.phase = 'running';
@@ -645,6 +700,12 @@ export class MacOSTransparentPFRouting {
           cleaned = stopRes?.cleaned === true;
         }
 
+        const conflictEnded = outcome.kind === 'ended' && (outcome.reason === 'route-conflict' || outcome.code === 'APPLICATION_TUN_CONFLICT');
+        if (conflictEnded) {
+          state.errorCode = 'APPLICATION_TUN_CONFLICT';
+          state.initialFailure ??= { stage: 'running', code: 'APPLICATION_TUN_CONFLICT' };
+        }
+
         if (!cleaned) {
           state.cleanupFailure = { stage: 'cleanup', code: 'APPLICATION_APP_CLEANUP_UNCONFIRMED' };
           state.cleanupUncertain = true;
@@ -658,9 +719,9 @@ export class MacOSTransparentPFRouting {
         state.cleanupComplete = true;
         state.cleanupUncertain = false;
         state.active = false;
-        state.phase = 'cleaned';
+        state.phase = conflictEnded ? 'failed' : 'cleaned';
         state.lifecyclePassed = !state.errorCode;
-        this.emitEvent(state, 'cleaned');
+        this.emitEvent(state, state.phase, conflictEnded ? 'APPLICATION_TUN_CONFLICT' : null);
         return structuredClone(state);
       } catch (failure) {
         const code = typeof failure?.code === 'string' ? failure.code : 'PF_NOTION_TRIAL_FAILED';
@@ -676,6 +737,7 @@ export class MacOSTransparentPFRouting {
         throw fail(code, failure?.message ?? '附加软件无法启动。');
       } finally {
         if (this.runs.get(application.id) === run) this.runs.delete(application.id);
+        if (this.runs.size === 0) this.activeUtun = null;
         this.scheduleHousekeeping({ environmentId, registrationId, applicationId: application.id });
       }
     };
