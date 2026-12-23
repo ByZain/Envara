@@ -45,7 +45,7 @@ window.savedApi = async (method, args) => {
   const state = window.savedFixture;
   const snapshot = id => clone({ profiles: state.snapshot.profiles.filter(item => !id || item.profileId === id) });
   if (method === 'terminalSnapshot') return snapshot(args.id);
-  if (method === 'resizeTerminal') return {};
+  if (method === 'resizeTerminal' || method === 'writeTerminal') return {};
   if (!['reopenSavedTerminal', 'renameSavedTerminal', 'removeSavedTerminal', 'setSavedTerminalPinned', 'moveSavedTerminal'].includes(method))
     throw Object.assign(new Error('Unexpected fixture call: ' + method), { code: 'SAVED_UI_UNEXPECTED_CALL' });
   if (state.deferMethod === method) await new Promise(resolve => { window.savedFinishOperation = resolve; });
@@ -150,7 +150,7 @@ async function revealEntries() {
 }
 async function assertNoFallback() {
   const invoked = await methods();
-  assert.ok(invoked.every(method => ['terminalSnapshot', 'resizeTerminal', 'reopenSavedTerminal', 'renameSavedTerminal', 'removeSavedTerminal'].includes(method)), invoked.join(', '));
+  assert.ok(invoked.every(method => ['terminalSnapshot', 'resizeTerminal', 'writeTerminal', 'reopenSavedTerminal', 'renameSavedTerminal', 'removeSavedTerminal'].includes(method)), invoked.join(', '));
 }
 
 test('empty saved terminals open on request without covering the workspace or starting a session', { skip: noDisplay }, async () => {
@@ -181,6 +181,7 @@ test('opening a running saved entry selects its exact session ahead of a newer u
   assert.equal(opened.length, 1);
   assert.equal(opened[0].args.id, profileId); assert.equal(opened[0].args.entryId, entry.id);
   assert.equal(typeof opened[0].args.requestId, 'string'); assert.ok(opened[0].args.requestId.length > 0);
+  assert.deepEqual((await calls()).filter(call => call.method === 'writeTerminal'), []);
   await assertNoFallback();
 });
 
@@ -212,6 +213,7 @@ test('same-name live tabs are numbered within their environment and the saved en
   assert.equal(await page.locator('.terminal-session-name').textContent(), other.name, 'another environment does not contribute to duplicate numbering');
   assert.equal(await page.locator('.terminal-session-tab').getAttribute('title'), `${other.name}\nClaude 账号：${other.claudeAccountName}\n${other.cwd}`, 'the tooltip uses the selected environment’s bound profile');
   assert.equal((await methods()).filter(method => method === 'reopenSavedTerminal').length, 1);
+  assert.deepEqual((await calls()).filter(call => call.method === 'writeTerminal'), []);
   await assertNoFallback();
 });
 
@@ -233,7 +235,25 @@ test('reopening a saved Claude entry preserves its named account and folder inst
   const opened = (await calls()).filter(call => call.method === 'reopenSavedTerminal');
   assert.equal(opened.length, 1);
   assert.deepEqual(Object.keys(opened[0].args).sort(), ['entryId', 'id', 'requestId']);
+  const writes = (await calls()).filter(call => call.method === 'writeTerminal');
+  assert.deepEqual(writes, [{ method: 'writeTerminal', args: { sessionId: state.snapshot.profiles[0].sessions[0].sessionId, data: 'claude\r' } }]);
   await assertNoFallback();
+});
+
+test('reopening a saved shell or a Claude entry with auto-start disabled never sends claude', { skip: noDisplay }, async () => {
+  await mount({ snapshot: { profiles: [metadata([shellEntry])] } });
+  await rowFor(shellEntry.id).getByRole('button', { name: `打开终端「${shellEntry.name}」`, exact: true }).click();
+  await page.locator('.terminal-session-view:not([hidden]) .xterm').waitFor({ state: 'visible' });
+  assert.deepEqual((await calls()).filter(call => call.method === 'writeTerminal'), []);
+  await page.evaluate(() => localStorage.setItem('envara.terminal.autoStartClaude', 'off'));
+  try {
+    await mount({ snapshot: { profiles: [metadata([entry])] } });
+    await rowFor(entry.id).getByRole('button', { name: `打开终端「${entry.name}」`, exact: true }).click();
+    await page.locator('.terminal-session-view:not([hidden]) .xterm').waitFor({ state: 'visible' });
+    assert.deepEqual((await calls()).filter(call => call.method === 'writeTerminal'), []);
+  } finally {
+    await page.evaluate(() => localStorage.removeItem('envara.terminal.autoStartClaude'));
+  }
 });
 
 test('renaming and removing an entry keeps its live PTY and named account intact', { skip: noDisplay }, async () => {
@@ -311,6 +331,7 @@ test('a pending reopen is submitted once and cannot select a session after switc
   assert.equal(await page.locator('.terminal-session-view:not([hidden])').count(), 0);
   assert.equal(await rowFor(other.id).getByText(other.name, { exact: true }).count(), 1);
   assert.equal((await methods()).filter(method => method === 'reopenSavedTerminal').length, 1);
+  assert.deepEqual((await calls()).filter(call => call.method === 'writeTerminal'), []);
   await assertNoFallback();
 });
 
@@ -330,7 +351,7 @@ test('starting and closing entries explain their state without allowing a second
 
 test('refused context, account and folder reopening displays the error without a new session or fallback', { skip: noDisplay }, async () => {
   for (const failure of [
-    { code: 'TERMINAL_ENTRY_CONTEXT_CHANGED', message: '此终端的网络或浏览器配置已改变，请新建终端确认配置。' },
+    { code: 'TERMINAL_ENTRY_CONTEXT_CHANGED', message: '此终端关联的浏览器已改变，请新建终端确认配置。' },
     { code: 'CLAUDE_ACCOUNT_NOT_FOUND', message: '此 Claude 登录档案已不存在，请重新选择。' },
     { code: 'TERMINAL_ENTRY_DIRECTORY_UNAVAILABLE', message: '此终端的工作目录已改变，请重新选择。' },
   ]) {

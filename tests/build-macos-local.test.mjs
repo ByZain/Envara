@@ -32,6 +32,7 @@ test('missingPreparationScripts skips already-prepared native outputs unless for
     'build/app-routing/macos-local/EnvaraPeerVerifier',
     'build/app-routing/macos-link-router/Contents/MacOS/EnvaraLinkRouter',
     'build/app-routing/macos-transparent-pf/EnvaraTransparentPF',
+    'build/app-routing/macos-transparent-pf/EnvaraTunRouter',
     'build/package-resources/local-authorization',
   ]) {
     const full = path.join(root, relative);

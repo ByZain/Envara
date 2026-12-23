@@ -1443,3 +1443,35 @@ test('legacy password records remain readable without credentials and gain encry
   await restored.setPassword({ id: 'profile-a', connectionId: saved.id, password: 'synthetic-migrated-secret' });
   assert.equal((await f.createManager().list({ id: 'profile-a' })).connections[0].passwordReady, true);
 });
+
+test('an environment SSH route failing with a non-SSH error is skipped instead of failing session creation with SSH_AGENT_FAILED', async t => {
+  const brokers = passwordBrokers(t);
+  let failEnvironment = false;
+  const f = await fixture(t, { createPasswordBroker: brokers.create });
+  const manager = f.createManager({
+    createPasswordBroker: brokers.create,
+    resolveRoute: async ({ route, sessionId }) => {
+      if (route.kind === 'environment') {
+        if (failEnvironment) throw Object.assign(new Error('proxy core unavailable'), { code: 'INVALID_PROXY_CORE', sshDiagnostic: { stage: 'route', reason: 'proxy-unavailable' } });
+        return { route, proxyUrl, routeIdentity: `env:${route.profileId}`, isActive: () => true, dispose: async () => {} };
+      }
+      return { route, routeIdentity: 'host', isActive: () => true, dispose: async () => {} };
+    },
+    probeHost: async options => ({ routeBinding: options.routeBinding, unverified: true, hostKeys: [parseSshPublicKey(f.hostPublicKey)] }),
+  });
+  await manager.ready;
+  const hostPrep = await manager.preparePassword({ id: 'profile-a', host: 'host-ok.invalid', port: 2222, user: 'ops', route: { kind: 'host' } });
+  const hostSaved = await manager.save({ hostKeyConfirmed: true, id: 'profile-a', name: 'Host route', selectionToken: hostPrep.selectionToken, password: 'synthetic-password-only' });
+  const envPrep = await manager.preparePassword({ id: 'profile-a', host: 'env-broken.invalid', port: 2222, user: 'ops', route: { kind: 'environment', profileId: 'env-broken' } });
+  const envSaved = await manager.save({ hostKeyConfirmed: true, id: 'profile-a', name: 'Env route', selectionToken: envPrep.selectionToken, password: 'synthetic-password-only' });
+  failEnvironment = true;
+  const session = await manager.createSession({ profileId: 'profile-a', sessionId: 'skip-broken-env-route', directories: { home: f.hostHome }, proxyUrl });
+  try {
+    const described = session.describe();
+    assert.equal(described.status, 'ready');
+    assert.deepEqual(described.connections.map(item => item.id), [hostSaved.id]);
+    assert.ok(!described.connections.some(item => item.id === envSaved.id));
+  } finally {
+    await session.dispose();
+  }
+});

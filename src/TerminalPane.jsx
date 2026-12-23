@@ -348,7 +348,14 @@ export function TerminalDock({ profiles = [], visible = true, onHide, openReques
     const result = await openForProfile(host.id, { forceNew: true, startClaude, directoryToken: newSession.directory?.token ?? null, kind: newSession.kind, browserProfileId: newSession.browserId, claudeAccountId, requestId, ...(newSession.kind === CLAUDE_SESSION ? claudeInstallationOptions(claudeInstallation, host.id, newSession.installSource) : {}) });
     if (result !== false) setNewSession(null);
   };
-  const openForProfile = useCallback((profileId, { forceNew = false, directoryToken = null, kind = 'shell', browserProfileId = null, claudeAccountId, requestId, claudeInstallSource, startClaude = false } = {}) => {
+  /* Types the unchanged command once, exactly as the user would at the
+   * prompt; no arguments are added. The shell buffers it until ready. */
+  const autoStartClaude = useCallback(async (session, enabled = readAutoStartClaude()) => {
+    if (!enabled || !session?.sessionId || session.canceled || session.status !== 'running' || session.kind !== CLAUDE_SESSION) return;
+    try { await api.call('writeTerminal', { sessionId: session.sessionId, data: 'claude\r' }); }
+    catch { /* The terminal stays open at its prompt; the user can type claude. */ }
+  }, []);
+  const openForProfile = useCallback((profileId, { forceNew = false, directoryToken = null, kind = 'shell', browserProfileId = null, claudeAccountId, requestId, claudeInstallSource, startClaude = readAutoStartClaude() } = {}) => {
     if (!desktopAvailable || !profileId) return Promise.resolve();
     if (openingRef.current.has(profileId)) return openingRef.current.get(profileId);
     const operation = (async () => {
@@ -364,12 +371,7 @@ export function TerminalDock({ profiles = [], visible = true, onHide, openReques
           ? await api.call('openTerminal', { id: profileId, columns: 100, rows: 12, fresh: true, ...terminalSessionOptions(kind, browserProfileId, claudeAccountId), ...(claudeInstallSource ? { claudeInstallSource } : {}), ...(requestId ? { requestId } : {}), ...(directoryToken ? { directoryToken } : {}) })
           : source ? await api.call('duplicateTerminal', { sessionId: source.sessionId }) : await api.call('openTerminal', { id: profileId, columns: 100, rows: 12 });
         if (!session?.canceled && mountedRef.current) { acceptSession(session, { select: selectionRevision === selectionRevisionRef.current }); await refresh(); }
-        /* Types the unchanged command once, exactly as the user would at the
-         * prompt; no arguments are added. The shell buffers it until ready. */
-        if (startClaude && kind === CLAUDE_SESSION && !session?.canceled && session?.status === 'running' && session.kind === CLAUDE_SESSION) {
-          try { await api.call('writeTerminal', { sessionId: session.sessionId, data: 'claude\r' }); }
-          catch { /* The terminal stays open at its prompt; the user can type claude. */ }
-        }
+        await autoStartClaude(session, startClaude);
         return true;
       } catch (error) {
         if (requestId) setNewSession(value => value?.requestId === requestId ? { ...invalidatePickedTerminalDirectory(value), requestId: null, error: claudeErrorMessage(error.message, error.code) || '终端无法启动。', keychainDiagnostic: terminalKeychainDiagnosticText(error.keychainDiagnostic) } : value);
@@ -380,7 +382,7 @@ export function TerminalDock({ profiles = [], visible = true, onHide, openReques
     })();
     openingRef.current.set(profileId, operation);
     return operation;
-  }, [desktopAvailable, refresh, acceptSession, reportError, clearFailure, selectProfile]);
+  }, [desktopAvailable, refresh, acceptSession, autoStartClaude, reportError, clearFailure, selectProfile]);
 
   useEffect(() => {
     if (!openRequest?.profileId) return;
@@ -488,12 +490,19 @@ export function TerminalDock({ profiles = [], visible = true, onHide, openReques
     try {
       const args = { id: profileId, entryId: entry.id };
       if (action === 'open') {
+        const runningSessionIds = new Set(
+          (storeRef.current.snapshot().profiles.find(item => item.profileId === profileId)?.sessions ?? [])
+            .filter(item => item.status === 'running')
+            .map(item => item.sessionId)
+        );
         const session = await api.call('reopenSavedTerminal', { ...args, requestId: crypto.randomUUID() });
+        const newlyStarted = Boolean(session?.sessionId && !runningSessionIds.has(session.sessionId));
         if (inCurrentScope() && !session?.canceled) {
           const select = selectionRevision === selectionRevisionRef.current;
           acceptSession(session, { select }); setNewSession(null); setContextOpen(false);
           setSavedEntriesOpen(value => ({ ...value, [profileId]: false }));
           if (select) setFocusVersion(value => value + 1);
+          if (newlyStarted) await autoStartClaude(session, readAutoStartClaude());
         }
       } else if (action === 'pin') {
         await api.call('setSavedTerminalPinned', { ...args, pinned: entry.pinned !== true });

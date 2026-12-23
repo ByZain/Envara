@@ -56,6 +56,12 @@ export function publicApplicationRoutingStatus(value, platform = process.platfor
     checks: Object.fromEntries(APPLICATION_ROUTING_CHECKS.map(key => [key, value?.verification?.checks?.[key] === true])) };
   const ready = applicationRoutingReady(value);
   const status = ready ? 'ready' : value?.installed !== true ? component?.available && component.verified ? 'prepared' : 'unavailable' : value?.authorized !== true ? 'authorization-required' : 'incomplete';
+  const tunConflict = value?.tunConflict?.detected === true ? {
+    detected: true,
+    interface: typeof value.tunConflict.interface === 'string' && /^[A-Za-z0-9_.:-]{1,32}$/.test(value.tunConflict.interface) ? value.tunConflict.interface : '',
+    destination: typeof value.tunConflict.destination === 'string' && value.tunConflict.destination.length <= 64 ? value.tunConflict.destination : '',
+    reason: typeof value.tunConflict.reason === 'string' && /^[a-z0-9_-]{1,48}$/.test(value.tunConflict.reason) ? value.tunConflict.reason : 'competing-tun-vpn',
+  } : null;
   return { platform, protocolVersion: APPLICATION_ROUTING_VERSION, installed: value?.installed === true,
     authorized: value?.authorized === true, ready, status, capabilities, verification,
     ...(value?.backend === 'pf-utun' ? { backend: 'pf-utun',
@@ -63,6 +69,7 @@ export function publicApplicationRoutingStatus(value, platform = process.platfor
     ...(typeof value?.processScopeVerified === 'boolean' ? { processScopeVerified: value.processScopeVerified } : {}),
     ...(component ? { component } : {}),
     ...(diagnosticComponent ? { diagnosticComponent: { ...diagnosticComponent, authorized: value.diagnosticComponent.authorized === true } } : {}),
+    ...(tunConflict ? { tunConflict } : {}),
     message: ready ? '应用网络接管已就绪。' : status === 'prepared' ? '组件已准备，等待安装与系统授权。' : errorMessages[status === 'unavailable' ? 'APPLICATION_ROUTING_UNAVAILABLE' : status === 'authorization-required' ? 'APPLICATION_ROUTING_AUTHORIZATION_REQUIRED' : 'APPLICATION_ROUTING_NOT_READY'] };
 }
 

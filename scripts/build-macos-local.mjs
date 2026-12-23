@@ -27,6 +27,7 @@ const REQUIRED_NATIVE_OUTPUTS = Object.freeze([
   { path: 'build/app-routing/macos-local/EnvaraPeerVerifier', scripts: ['routing:build:mac:local'] },
   { path: 'build/app-routing/macos-link-router/Contents/MacOS/EnvaraLinkRouter', scripts: ['routing:build:mac:link-router'] },
   { path: 'build/app-routing/macos-transparent-pf/EnvaraTransparentPF', scripts: ['routing:build:mac:transparent-pf'] },
+  { path: 'build/app-routing/macos-transparent-pf/EnvaraTunRouter', scripts: ['routing:build:mac:transparent-pf'] },
   { path: 'build/package-resources/local-authorization', scripts: ['routing:build:mac:pf', 'routing:prepare:mac:package'] },
 ]);
 
