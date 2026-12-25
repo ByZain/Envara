@@ -9,6 +9,7 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { TERMINAL_TOOLS } from './terminal-browser-mcp.mjs';
 import { describeSshSession } from './terminal-ssh-command.mjs';
 import { sanitizeClaudeKeychainDiagnostic } from './claude-keychain.mjs';
+import { currentUid, ownedBy } from './file-trust.mjs';
 
 const fail = (message, code = 'CLAUDE_BROWSER_UNAVAILABLE') => Object.assign(new Error(message), { code });
 const id = value => { if (typeof value !== 'string' || !/^[A-Za-z0-9_-]{1,96}$/.test(value)) throw fail('Invalid browser binding.', 'CLAUDE_BROWSER_INVALID_BINDING'); return value; };
@@ -123,7 +124,12 @@ export class TerminalBrowserBroker {
     this.protectBrowserOperation = protectBrowserOperation;
     this.sessions = new Map(); this.pending = new Set(); this.closed = false;
   }
-  async createSession({ sessionId, profileId, browserProfileId, context, readSshConnections = null, prepareCredentials = null }) {
+  /** transport 'socket' (macOS): a private Unix-socket server and the stdio
+   *  script Claude starts. 'direct' (Windows Linux environment): no socket or
+   *  script; the caller carries each MCP message to `call`, which goes to the
+   *  same checks and tools. */
+  async createSession({ sessionId, profileId, browserProfileId, context, readSshConnections = null, prepareCredentials = null, transport = 'socket' }) {
+    if (!['socket', 'direct'].includes(transport)) throw fail('Invalid browser transport.', 'CLAUDE_BROWSER_INVALID_BINDING');
     id(sessionId); id(profileId);
     if (!browserProfileId || browserProfileId === 'system') throw fail('Choose an Envara browser for Claude Code.', 'CLAUDE_BROWSER_REQUIRED');
     id(browserProfileId);
@@ -136,11 +142,19 @@ export class TerminalBrowserBroker {
     try {
       const chosen = await this.validateBinding(session, { initial: true });
       session.browser = { profileId: browserProfileId, name: chosen.name };
+      if (transport === 'direct') {
+        if (session.disposed || this.closed) throw fail('Browser session ended.');
+        return { browser: session.browser,
+          call: payload => session.disposed || this.closed ? Promise.reject(fail('This terminal browser session has ended.', 'CLAUDE_BROWSER_SESSION_ENDED')) : this.rpc(session, payload),
+          dispose: () => this.dispose(session) };
+      }
       let temporary = await realpath(os.tmpdir());
-      if (Buffer.byteLength(path.join(temporary, 'evb-XXXXXX', 'browser.sock')) > 100) temporary = await realpath('/tmp');
-      session.directory = await mkdtemp(path.join(temporary, 'evb-')); await chmod(session.directory, 0o700);
+      const useNamedPipe = process.platform === 'win32';
+      if (!useNamedPipe && Buffer.byteLength(path.join(temporary, 'evb-XXXXXX', 'browser.sock')) > 100) temporary = await realpath('/tmp');
+      session.directory = await mkdtemp(path.join(temporary, 'evb-'));
+      if (!useNamedPipe) await chmod(session.directory, 0o700);
       if (session.disposed || this.closed) throw fail('Browser session ended.');
-      session.socketPath = path.join(session.directory, 'browser.sock');
+      session.socketPath = useNamedPipe ? `\\\\.\\pipe\\envara-browser-${randomBytes(16).toString('hex')}` : path.join(session.directory, 'browser.sock');
       const script = path.join(session.directory, 'terminal-browser-mcp.mjs');
       // Electron can read its asar; the physical bundled Node cannot. Always
       // copy this self-contained, credential-free script to a private directory.
@@ -149,12 +163,15 @@ export class TerminalBrowserBroker {
       session.server.requestTimeout = 15000; session.server.headersTimeout = 10000;
       session.server.on('connection', socket => { session.sockets.add(socket); socket.on('close', () => session.sockets.delete(socket)); });
       await new Promise((resolve, reject) => { session.server.once('error', reject); session.server.listen(session.socketPath, resolve); });
-      await chmod(session.socketPath, 0o600);
+      if (!useNamedPipe) await chmod(session.socketPath, 0o600);
       if (session.disposed || this.closed) throw fail('Browser session ended.');
       return { environment: { ENVARA_BROWSER_SOCKET: session.socketPath, ENVARA_BROWSER_TOKEN: session.token,
           ENVARA_LINK_SOCKET: session.socketPath, ENVARA_LINK_TOKEN: session.token },
         mcpServer: { command: this.nodeExecutable, args: [script] }, browser: session.browser,
-        openLink: url => this.enqueue(session, () => this.operate(session, 'browser_tabs', { action: 'new', url: webURL(url) })).then(() => ({ opened: 'environment', profileId: browserProfileId, browser: session.browser.name })),
+        openLink: url => this.enqueue(session, async () => {
+          await this.operate(session, 'browser_tabs', { action: 'new', url: webURL(url) });
+          void this.service.focusProfile?.({ id: browserProfileId })?.catch?.(() => {});
+        }).then(() => ({ opened: 'environment', profileId: browserProfileId, browser: session.browser.name })),
         dispose: () => this.dispose(session) };
     } catch (error) { await this.dispose(session); throw error; }
   }
@@ -273,7 +290,12 @@ export class TerminalBrowserBroker {
     }
   }
   async handle(session, request, response) {
-    const send = (status, payload) => { if (response.destroyed) return; response.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }); response.end(payload == null ? '' : JSON.stringify(payload)); };
+    const send = (status, payload) => {
+      if (response.destroyed) return;
+      const body = payload == null ? '' : JSON.stringify(payload);
+      response.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body), 'Cache-Control': 'no-store' });
+      response.end(body);
+    };
     if (session.disposed || this.closed) return send(403, { error: 'session-ended' });
     const received = request.headers.authorization;
     const expected = `Bearer ${session.token}`;
@@ -310,7 +332,10 @@ export class TerminalBrowserBroker {
         // The shell shim has a 30-second limit; a cold browser can take longer.
         // Confirm the pinned destination immediately, as the existing link
         // router does. Never redirect a failed opening to a host browser.
-        this.enqueue(session, () => this.operate(session, 'browser_tabs', { action: 'new', url })).catch(() => {
+        this.enqueue(session, async () => {
+          await this.operate(session, 'browser_tabs', { action: 'new', url });
+          void this.service.focusProfile?.({ id: session.browserProfileId })?.catch?.(() => {});
+        }).catch(() => {
           try { this.onError({ sessionId: session.sessionId, profileId: session.browserProfileId, code: 'CLAUDE_BROWSER_LINK_FAILED', message: 'Claude Code 的链接未能在所选境舱浏览器打开，请检查该浏览器和网络。' }); } catch {}
         });
         return send(200, { opened: 'environment', browser: session.browser.name, profileId: session.browserProfileId });
@@ -330,7 +355,7 @@ export class TerminalBrowserBroker {
       if (session.server?.listening) await new Promise(resolve => session.server.close(resolve));
       if (session.directory) {
         const info = await lstat(session.directory).catch(error => { if (error.code === 'ENOENT') return null; throw error; });
-        if (info && (!info.isDirectory() || info.isSymbolicLink() || info.uid !== process.getuid?.())) throw fail('Browser session cleanup path changed.', 'CLAUDE_BROWSER_CLEANUP_UNCONFIRMED');
+        if (info && (!info.isDirectory() || info.isSymbolicLink() || !ownedBy(info, currentUid()))) throw fail('Browser session cleanup path changed.', 'CLAUDE_BROWSER_CLEANUP_UNCONFIRMED');
         if (info) await rm(session.directory, { recursive: true, force: true });
       }
     });

@@ -1,5 +1,5 @@
 import React, { useEffect, useLayoutEffect, useRef } from "react";
-import { X } from "@phosphor-icons/react";
+import { CheckCircle, Info, Warning, WarningCircle, X } from "@phosphor-icons/react";
 import { useI18n } from "./i18n.jsx";
 
 const statuses = {
@@ -108,4 +108,38 @@ export function Field({
     t
   } = useI18n();
   return <label className={`field ${className}`}><span className="field-label">{t(label)}</span>{children}{hint && <span className="field-hint">{t(hint)}</span>}{error && <span id={errorId} className="field-error">{t(error)}</span>}</label>;
+}
+
+const noticeIcons = {
+  info: Info,
+  success: CheckCircle,
+  warning: Warning,
+  danger: WarningCircle,
+};
+
+/** Unified 4-level semantic notice banner (info / success / warning / danger)
+ * so routine policy explanations, reminders, cautions and errors each carry a
+ * distinct, predictable visual hierarchy across every workspace page. */
+export function Notice({
+  tone = "info",
+  icon,
+  title,
+  children,
+  action,
+  compact = false,
+  className = "",
+  role,
+}) {
+  const { t } = useI18n();
+  const normalized = Object.hasOwn(noticeIcons, tone) ? tone : "info";
+  const Icon = icon || noticeIcons[normalized];
+  const resolvedRole = role ?? (normalized === "danger" ? "alert" : "status");
+  return <div className={`ui-notice is-${normalized}${compact ? " is-compact" : ""}${className ? ` ${className}` : ""}`} role={resolvedRole}>
+    <Icon size={compact ? 16 : 18} className="ui-notice-icon" aria-hidden="true" />
+    <div className="ui-notice-body">
+      {title && <strong className="ui-notice-title">{typeof title === "string" ? t(title) : title}</strong>}
+      <div className="ui-notice-text">{typeof children === "string" ? t(children) : children}</div>
+    </div>
+    {action && <div className="ui-notice-action">{action}</div>}
+  </div>;
 }

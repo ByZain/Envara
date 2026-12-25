@@ -33,6 +33,8 @@ import { MacOSApplicationRouting } from './macos-application-routing.mjs';
 import { MacOSPFApplicationRouting } from './macos-pf-application-routing.mjs';
 import { MacOSSeatbeltApplicationRouting } from './macos-seatbelt-application-routing.mjs';
 import { MacOSTransparentPFRouting } from './macos-transparent-pf-routing.mjs';
+import { WindowsTransparentTunRouting } from './windows-transparent-tun-routing.mjs';
+import { ChinaDirectRulesManager } from './china-direct-rules.mjs';
 import { exportPFNotionTrialDiagnostics } from './macos-pf-notion-trial.mjs';
 import { bundledPFRoutingPaths } from './macos-pf-resources.mjs';
 import { NotionDiagnosticsStore } from './notion-diagnostics-store.mjs';
@@ -42,6 +44,7 @@ import { DesktopEnvironmentTransferLock, discardPendingEnvironmentImport, expire
   releaseDeletedEnvironmentImportProfile, withPendingEnvironmentImport } from './environment-import-lifecycle.mjs';
 import { verifyPFInstallation } from '../native/macos-pf-routing/controller.mjs';
 import { applicationWorkspaceContext } from './workspace-context.mjs';
+import { backgroundWork, holdsLastWindowClose, lastWindowCloseDialog } from './last-window-close.mjs';
 import { ProxyNetworkProbe } from './proxy-network.mjs';
 import { createNetworkRecoveryMonitor } from './network-recovery.mjs';
 import { parseGoogleMapsLocation } from '../shared/network-location.mjs';
@@ -54,7 +57,7 @@ import { createDesktopStartup } from './desktop-startup.mjs';
 import { registerDesktopIPC } from './desktop-ipc.mjs';
 import { shutdownDesktopServices } from './desktop-services.mjs';
 import { finishEnvironmentDeletion } from './environment-deletion-cleanup.mjs';
-import { createAppearanceManager, readInitialAppearance } from './appearance.mjs';
+import { createAppearanceManager, readInitialAppearance, windowsTitleBarOverlay } from './appearance.mjs';
 import { appearanceBackground } from '../shared/appearance.mjs';
 import { getTerminalTheme } from '../shared/terminal-theme.mjs';
 
@@ -87,6 +90,7 @@ let sidecar;
 let terminal;
 let terminalBrowserBroker;
 let terminalController;
+let chinaDirectRules;
 let proxyCore;
 let networkRecovery;
 let applications;
@@ -231,6 +235,7 @@ const applicationUpdates = createDesktopApplicationUpdateController({
 const shutdownOwnedServices = async ({ strict = false } = {}) => {
   networkRecovery?.cancelStartupEgress();
   proxyCore?.setRecoveryPaused(true);
+  chinaDirectRules?.close();
   await applicationUpdates.close();
   await workspaceTools.close();
   return shutdownDesktopServices({ applications, diagnostics: notionDiagnostics,
@@ -239,6 +244,8 @@ const shutdownOwnedServices = async ({ strict = false } = {}) => {
 
 async function publish() {
   if (desktopStartup.phase !== 'ready' || quitting || !service || !views.size) return;
+  // An engine install restarts the sidecar; it publishes again once it is back.
+  if (sidecar?.restarting) return;
   if (publishing) { needsPublish = true; return; }
   publishing = true;
   const publishEpoch = requestEpoch;
@@ -383,7 +390,7 @@ let linkChannel = null;
 let routerChannel = null;
 let linkRouter = null;
 async function signInDataSnapshot() {
-  if (process.platform !== 'darwin' || !applications || !service) return { items: [], totalBytes: 0 };
+  if (!['darwin', 'win32'].includes(process.platform) || !applications || !service) return { items: [], totalBytes: 0 };
   const [attached, workspace, inventory] = await Promise.all([
     applications.snapshot(),
     service.snapshot(),
@@ -503,7 +510,7 @@ async function handleCall(method, args = {}, caller = window) {
     });
   }
   if (method === 'showApplicationWindow') {
-    if (process.platform !== 'darwin' || !applications || typeof args.id !== 'string') throw Object.assign(new Error('软件没有在境舱中运行。'), { code: 'APPLICATION_WINDOW_UNAVAILABLE' });
+    if (!['darwin', 'win32'].includes(process.platform) || !applications || typeof args.id !== 'string') throw Object.assign(new Error('软件没有在境舱中运行。'), { code: 'APPLICATION_WINDOW_UNAVAILABLE' });
     const item = (await applications.snapshot()).applications.find(entry => entry.id === args.id);
     if (!item?.path) throw Object.assign(new Error('未找到此附加软件。'), { code: 'APPLICATION_NOT_FOUND' });
     const registrationId = pfApplicationRegistrationId(item.path);
@@ -524,7 +531,7 @@ async function handleCall(method, args = {}, caller = window) {
   if (applicationMethods.has(method)) {
     if (!applications) throw new Error('附加软件需要完整桌面应用。');
     if (['saveApplication', 'deleteApplication', 'setupApplicationRouting'].includes(method)) assertNotionTrialContextIdle();
-    if (method === 'saveApplication' && process.platform === 'darwin') {
+    if (method === 'saveApplication' && ['darwin', 'win32'].includes(process.platform)) {
       const compatibility = await inspectApplicationCompatibility(args.application?.path);
       if (!compatibility.supported) throw Object.assign(new Error('暂不支持此软件的网络隔离。'), { code: 'APPLICATION_ADAPTER_UNSUPPORTED' });
     }
@@ -545,7 +552,7 @@ async function handleCall(method, args = {}, caller = window) {
     if (pickedApplicationPaths.size >= 64) pickedApplicationPaths.delete(pickedApplicationPaths.values().next().value);
     pickedApplicationPaths.add(selected.path);
     return { path: selected.path, name: selected.name,
-      ...(process.platform === 'darwin' ? { compatibility: await inspectApplicationCompatibility(selected, { verifySignature: false }) } : {}) };
+      ...(['darwin', 'win32'].includes(process.platform) ? { compatibility: await inspectApplicationCompatibility(selected, { verifySignature: false }) } : {}) };
   }
   if (method === 'checkEnvironmentNetwork') {
     if (!service.resolveWorkspaceContext) throw new Error('当前后端不支持统一网络环境。');
@@ -561,7 +568,7 @@ async function handleCall(method, args = {}, caller = window) {
     return terminalController.serialize(() => openTerminalWindow(args));
   }
   if (method === 'openDocumentation') {
-    const urls = { 'map-attribution': 'https://www.openstreetmap.org/copyright', project: 'https://github.com/ink-scholar/Envara', 'runtime-license': 'https://github.com/CloakHQ/CloakBrowser/blob/main/BINARY-LICENSE.md', automation: 'https://github.com/nczz/BrowseForge/blob/fa9e0bb670e749706a9c8f2d4095333347d6c521/docs/developer-integration.md', upstream: 'https://github.com/nczz/BrowseForge' };
+    const urls = { 'map-attribution': 'https://www.openstreetmap.org/copyright', project: 'https://github.com/ByZain/Envara', 'runtime-license': 'https://github.com/CloakHQ/CloakBrowser/blob/main/BINARY-LICENSE.md', automation: 'https://github.com/nczz/BrowseForge/blob/fa9e0bb670e749706a9c8f2d4095333347d6c521/docs/developer-integration.md', upstream: 'https://github.com/nczz/BrowseForge' };
     if (!Object.hasOwn(urls, args.target)) throw new Error('无效文档链接');
     await shell.openExternal(urls[args.target]);
     return { ok: true };
@@ -679,6 +686,11 @@ function registerView(view, kind, profileId = null) {
   const contents = view.webContents;
   views.set(contents, { window: view, kind, profileId });
   contents.on('dom-ready', () => appearance.updateWindow(view));
+  view.on('close', event => {
+    if (!holdsLastWindowClose({ remainingViews: views.size, quitting, confirmed: lastWindowCloseConfirmed })) return;
+    event.preventDefault();
+    void confirmLastWindowClose(view);
+  });
   view.on('closed', () => {
     views.delete(contents);
     for (const [key, item] of terminalWindows) if (item === view) terminalWindows.delete(key);
@@ -707,7 +719,10 @@ async function loadView(view, query = {}) {
 
 function viewOptions() {
   const theme = appearance.snapshot();
-  return { backgroundColor: appearanceBackground(theme.effective), titleBarStyle: 'hiddenInset', trafficLightPosition: { x: 18, y: 17 }, icon: path.join(root, 'build/icon.png'), webPreferences: { preload: path.join(root, 'electron/preload.cjs'), additionalArguments: [`--envara-appearance=${theme.preference}`, `--envara-theme=${theme.effective}`], contextIsolation: true, nodeIntegration: false, sandbox: true, webSecurity: true, devTools: !app.isPackaged } };
+  const win32Chrome = process.platform === 'win32'
+    ? { titleBarStyle: 'hidden', titleBarOverlay: windowsTitleBarOverlay(theme.effective), autoHideMenuBar: true }
+    : { titleBarStyle: 'hiddenInset', trafficLightPosition: { x: 18, y: 17 } };
+  return { backgroundColor: appearanceBackground(theme.effective), ...win32Chrome, icon: path.join(root, 'build/icon.png'), webPreferences: { preload: path.join(root, 'electron/preload.cjs'), additionalArguments: [`--envara-appearance=${theme.preference}`, `--envara-theme=${theme.effective}`], contextIsolation: true, nodeIntegration: false, sandbox: true, webSecurity: true, devTools: !app.isPackaged } };
 }
 
 async function openTerminalWindow(args) {
@@ -760,14 +775,34 @@ const workspaceWindow = createWorkspaceWindowController({ current: () => window,
   canOpen: () => ownsLock && !quitting });
 const showWorkspaceWindow = () => { void workspaceWindow.open().catch(error => console.error('Unable to open workspace:', error.message)); };
 app.on('second-instance', showWorkspaceWindow);
+async function currentBackgroundWork() {
+  const trial = applications?.routing?.controlledNotionTrialSnapshot?.();
+  if (notionTrialReserved || trial?.active === true || trial?.cleanupUncertain === true) return { terminals: 0, applications: 1, any: true };
+  return backgroundWork({ terminals: await terminal?.snapshot(), applications: await applications?.snapshot() });
+}
 async function quitWhenIdle() {
   if (quitting || views.size) return;
-  const trial = applications?.routing?.controlledNotionTrialSnapshot?.();
-  if (notionTrialReserved || trial?.active === true || trial?.cleanupUncertain === true) return;
-  const snapshot = await terminal?.snapshot();
-  if (snapshot?.profiles?.some(profile => profile.sessions?.some(session => ['starting', 'running', 'closing'].includes(session.status)))) return;
-  if ((await applications?.snapshot())?.applications?.some(item => ['starting', 'running', 'stopping'].includes(item.status))) return;
+  if ((await currentBackgroundWork()).any) return;
   if (!views.size) app.quit();
+}
+// Windows and Linux have no Dock to reach a windowless Envara, so the last
+// close asks before ending running terminals and attached applications.
+let lastWindowCloseConfirmed = false;
+let lastWindowCloseChecking = false;
+async function confirmLastWindowClose(view) {
+  if (lastWindowCloseChecking) return;
+  lastWindowCloseChecking = true;
+  try {
+    let work;
+    try { work = await currentBackgroundWork(); }
+    catch (error) { console.error('Unable to check running work before closing:', error.message); work = { any: false }; }
+    if (view.isDestroyed() || quitting) return;
+    if (!work.any) { lastWindowCloseConfirmed = true; view.close(); return; }
+    const { response } = await dialog.showMessageBox(view, lastWindowCloseDialog('zh-CN', work));
+    if (response !== 0 || view.isDestroyed()) return;
+    lastWindowCloseConfirmed = true;
+    app.quit();
+  } finally { lastWindowCloseChecking = false; }
 }
 app.on('window-all-closed', () => { void quitWhenIdle().catch(() => {}); });
 app.on('activate', showWorkspaceWindow);
@@ -850,18 +885,36 @@ async function initializeDesktopServices({ checkOpen }) {
     linkChannel = new TerminalLinkChannel({ root: dataDir, onLink: request => reportLink(request, '终端'),
       log: message => console.info(`Envara link channel: ${message}`) });
     await initializeStep('terminal-link-listen', () => linkChannel.listen().catch(error => { console.error(`Envara link channel unavailable: ${error.message}`); linkChannel = null; }));
-    routerChannel = new LinkSocketServer({ root: dataDir, socketPath: LINK_ROUTER_SOCKET_PATH, sender: 'owner',
-      onLink: request => linkRouter.openFromProcess(request),
-      log: message => console.info(`Envara link router: ${message}`) });
-    await initializeStep('system-link-listen', () => routerChannel.listen().catch(error => { console.error(`Envara link router unavailable: ${error.message}`); routerChannel = null; }));
+    // The system link router is the macOS default-browser helper; other
+    // platforms have none, so its socket is not created there.
+    if (process.platform === 'darwin') {
+      routerChannel = new LinkSocketServer({ root: dataDir, socketPath: LINK_ROUTER_SOCKET_PATH, sender: 'owner',
+        onLink: request => linkRouter.openFromProcess(request),
+        log: message => console.info(`Envara link router: ${message}`) });
+      await initializeStep('system-link-listen', () => routerChannel.listen().catch(error => { console.error(`Envara link router unavailable: ${error.message}`); routerChannel = null; }));
+    }
     terminalBrowserBroker = new TerminalBrowserBroker({ service, dataDir, protectBrowserOperation,
       nodeExecutable: path.join(app.isPackaged ? process.resourcesPath : path.join(root, 'build'), 'backend', 'playwright-driver', process.platform === 'win32' ? 'node.exe' : 'node'),
       onError: event => { for (const { window: view, kind } of views.values()) if (!view.isDestroyed() && kind === 'workspace') view.webContents.send('envara:link-event', { ...event, type: 'error' }); } });
     const claudeKeychain = new ClaudeKeychainManager({ resourcesDir: path.join(app.isPackaged ? process.resourcesPath : path.join(root, 'build'), 'claude-keychain') });
+    chinaDirectRules = new ChinaDirectRulesManager({
+      dataDir,
+      fetch: (url, options) => net.fetch(url, { ...options, credentials: 'omit', cache: 'no-store' }),
+      onChange: () => {
+        terminal?.refreshDirectGrants?.();
+        void applications?.routing?.syncDirectRules?.()?.catch(() => {});
+        void publish();
+      },
+    });
+    await initializeStep('china-direct-rules', () => chinaDirectRules.ready);
+    chinaDirectRules.startDailyUpdater();
     terminal = new TerminalService({
       dataDir,
+      openLink: request => reportLink(request, '终端'),
       diagnostics: runtimeDiagnostics, getTheme: () => getTerminalTheme(appearance.snapshot().effective),
       linkChannel,
+      chinaDirectRules,
+      onDirectHostsChanged: () => { void applications?.routing?.syncDirectRules?.()?.catch(() => {}); },
       sshManager: new TerminalSshManager({ dataDir, hostHome: app.getPath('home'), passwordStorage: safeStorage,
         resolveRoute: settings => terminal.resolveSshRoute(settings),
         nodeExecutable: path.join(app.isPackaged ? process.resourcesPath : path.join(root, 'build'), 'backend', 'playwright-driver', process.platform === 'win32' ? 'node.exe' : 'node') }),
@@ -885,7 +938,7 @@ async function initializeDesktopServices({ checkOpen }) {
       activeManagedRegistrations: () => applications?.routing?.activeManagedRegistrations?.() ?? new Map(),
       openDefault: async url => { await openOutsideEnvironment(url); },
       notify: event => { for (const { window: view, kind } of views.values()) if (!view.isDestroyed() && kind === 'workspace') view.webContents.send('envara:link-event', event); } });
-    terminalController = new TerminalController({ terminal, service, pickDirectory: async ({ currentPath }, context) => {
+    terminalController = new TerminalController({ terminal, service, chinaDirectRules, pickDirectory: async ({ currentPath }, context) => {
       if (isWorkspaceSmoke) {
         const ownedCwd = process.env.ENVARA_WORKSPACE_SMOKE_CWD;
         if (!ownedCwd || !path.isAbsolute(ownedCwd)) throw new Error('Workspace smoke directory must be absolute');
@@ -918,7 +971,7 @@ async function initializeDesktopServices({ checkOpen }) {
       const installedPF = await initializeStep('pf-installation-verify', verifyPFInstallation);
       if (installedPF.verified === true && installedPF.manifestVerified === true) pfHelperPath = installedPFHelper;
     }
-    attachedAppDataRoot = process.platform === 'darwin' && ['transparent-pf', 'seatbelt'].includes(macBackend)
+    attachedAppDataRoot = (process.platform === 'darwin' && ['transparent-pf', 'seatbelt'].includes(macBackend)) || process.platform === 'win32'
       ? path.join(dataDir, 'attached-app-data')
       : null;
     const onApplicationHousekeeping = async ({ applicationId }) => {
@@ -932,6 +985,11 @@ async function initializeDesktopServices({ checkOpen }) {
         throw Object.assign(new Error('附加软件的导入资料尚未恢复，请停止软件后重试。'), { code });
       }
     };
+    const getDirectRulesConfig = () => ({
+      chinaEnabled: chinaDirectRules?.enabled === true,
+      chinaRulesPath: chinaDirectRules?.filePath ?? '',
+      customHosts: terminal?.globalDirectHosts?.() ?? [],
+    });
     const applicationRouting = process.platform === 'darwin'
       ? macBackend === 'app-proxy'
         ? new MacOSApplicationRouting({
@@ -962,10 +1020,20 @@ async function initializeDesktopServices({ checkOpen }) {
               daemonScript: path.join(routingRoot, 'macos-transparent-pf/root-daemon.mjs'),
               nodePath: path.join(app.isPackaged ? process.resourcesPath : path.join(root, 'build'), 'backend', 'playwright-driver', 'node'),
               prepareKeychain: ({ home }) => claudeKeychain.prepare({ home, hostHome: app.getPath('home') }),
+              getDirectRulesConfig,
               onNotionTrialEvent: event => { console.info('Envara attached application', JSON.stringify(event)); void publish(); },
               onNotionTrialDiagnostics: report => notionDiagnostics.save(report),
               onApplicationHousekeeping,
             })
+      : process.platform === 'win32'
+        ? new WindowsTransparentTunRouting({
+          dataRoot: attachedAppDataRoot,
+          tunRouterPath: path.join(routingRoot, 'win32', process.arch, 'EnvaraWinTunRouter.exe'),
+          getDirectRulesConfig,
+          onNotionTrialEvent: event => { console.info('Envara attached application', JSON.stringify(event)); void publish(); },
+          onNotionTrialDiagnostics: report => notionDiagnostics.save(report),
+          onApplicationHousekeeping,
+        })
       : new NativeApplicationRouting({ helperPath });
     applications = new ApplicationService({ dataDir, routing: applicationRouting,
       resolveContext: id => applicationWorkspaceContext(id, { service, terminal }),
@@ -996,12 +1064,16 @@ if (ownsLock) void startupStep('electron-ready', () => app.whenReady()).then(() 
     lifecycle: () => ({ quitting, requestEpoch, applicationUpdateActive: applicationUpdates.active }), services: () => ({ applications, terminal }),
     transferLock: environmentTransferLock, handleCall, fullWorkspaceSnapshot, diagnostics: runtimeDiagnostics,
     onReady: () => startupDiagnostics?.mark('ipc-ready') });
-  Menu.setApplicationMenu(Menu.buildFromTemplate([
-    { label: 'Envara', submenu: [{ label: '关于境舱', role: 'about' }, { type: 'separator' }, { label: '退出境舱', role: 'quit' }] },
-    { label: '编辑', submenu: [{ role: 'undo' }, { role: 'redo' }, { type: 'separator' }, { role: 'cut' }, { role: 'copy' }, { role: 'paste' }, { role: 'selectAll' }] },
-    { label: '窗口', submenu: [{ role: 'minimize' }, { role: 'zoom' }, { role: 'front' }] },
-  ]));
-  if (process.platform === 'darwin') app.dock?.setIcon(nativeImage.createFromPath(path.join(root, 'build/icon.png')));
+  if (process.platform === 'darwin') {
+    Menu.setApplicationMenu(Menu.buildFromTemplate([
+      { label: 'Envara', submenu: [{ label: '关于境舱', role: 'about' }, { type: 'separator' }, { label: '退出境舱', role: 'quit' }] },
+      { label: '编辑', submenu: [{ role: 'undo' }, { role: 'redo' }, { type: 'separator' }, { role: 'cut' }, { role: 'copy' }, { role: 'paste' }, { role: 'selectAll' }] },
+      { label: '窗口', submenu: [{ role: 'minimize' }, { role: 'zoom' }, { role: 'front' }] },
+    ]));
+    app.dock?.setIcon(nativeImage.createFromPath(path.join(root, 'build/icon.png')));
+  } else {
+    Menu.setApplicationMenu(null);
+  }
   workspaceWindow.markReady();
   const opened = workspaceWindow.open();
   void opened.catch(reportStartupFailure);

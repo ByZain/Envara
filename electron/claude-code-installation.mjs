@@ -6,12 +6,13 @@ import { fileURLToPath } from 'node:url';
 
 const invalid = () => Object.assign(new Error('境舱的 Claude 安装无效，请检查其本地安装后重试；未改用本机版本。'), { code: 'CLAUDE_CODE_INSTALLATION_INVALID' });
 const unsupported = () => Object.assign(new Error('此安装方式无法初始化境舱，请先在本机安装 Claude Code 官方原生版本。'), { code: 'CLAUDE_CODE_NATIVE_INSTALL_REQUIRED' });
-const versionName = value => /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(value);
+const isWin = () => process.platform === 'win32';
+const versionName = value => /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?(?:\.exe)?$/i.test(value);
 const locks = new Map();
 
 function layout(home) {
   if (typeof home !== 'string' || !path.isAbsolute(home) || path.resolve(home) !== home || /[\0\r\n]/.test(home) || home.includes(path.delimiter)) throw invalid();
-  return { home, entryPath: path.join(home, '.local/bin/claude'), versionsDirectory: path.join(home, '.local/share/claude/versions') };
+  return { home, entryPath: path.join(home, '.local/bin', isWin() ? 'claude.exe' : 'claude'), versionsDirectory: path.join(home, '.local/share/claude/versions') };
 }
 
 async function directory(filename, create = false) {
@@ -20,8 +21,8 @@ async function directory(filename, create = false) {
     catch (error) { if (error.code !== 'EEXIST') throw error; }
   }
   const info = await lstat(filename);
-  if (!info.isDirectory() || info.isSymbolicLink() || info.mode & 0o022
-    || (process.getuid && info.uid !== process.getuid()) || await realpath(filename) !== filename) throw invalid();
+  if (!info.isDirectory() || info.isSymbolicLink() || (!isWin() && (info.mode & 0o022))
+    || (!isWin() && process.getuid && info.uid !== process.getuid()) || await realpath(filename) !== filename) throw invalid();
 }
 
 async function directories(installation, create = false) {
@@ -35,8 +36,10 @@ async function directories(installation, create = false) {
 // npm/JS/shell launcher would retain host dependencies, not an isolated install.
 async function nativeFile(filename, independent = false) {
   const before = await lstat(filename);
-  if (!before.isFile() || before.isSymbolicLink() || before.mode & 0o022 || (independent && (before.nlink !== 1 || (process.getuid && before.uid !== process.getuid())))) throw invalid();
-  await access(filename, constants.R_OK | constants.X_OK);
+  const maxLinks = isWin() ? 2 : 1;
+  if (!before.isFile() || before.isSymbolicLink() || (!isWin() && (before.mode & 0o022))
+    || (independent && (before.nlink > maxLinks || (!isWin() && process.getuid && before.uid !== process.getuid())))) throw invalid();
+  await access(filename, isWin() ? constants.R_OK : constants.R_OK | constants.X_OK);
   const handle = await open(filename, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
   try {
     const info = await handle.stat();
@@ -46,8 +49,10 @@ async function nativeFile(filename, independent = false) {
     const signature = magic.toString('hex');
     const recognized = process.platform === 'darwin'
       ? ['feedface', 'feedfacf', 'cefaedfe', 'cffaedfe', 'cafebabe', 'bebafeca', 'cafebabf', 'bfbafeca'].includes(signature)
-      : process.platform === 'linux' && signature === '7f454c46';
-    if (bytesRead !== 4 || !recognized) throw unsupported();
+      : process.platform === 'win32'
+        ? magic[0] === 0x4d && magic[1] === 0x5a
+        : process.platform === 'linux' && signature === '7f454c46';
+    if (bytesRead < 2 || !recognized) throw unsupported();
     return info;
   } finally { await handle.close(); }
 }
@@ -91,11 +96,11 @@ async function clearDownloadPartials(installation) {
   const parent = path.dirname(installation.versionsDirectory);
   await directory(parent);
   for (const name of await readdir(parent)) {
-    if (!/^\.envara-darwin-(arm64|x64)-[a-f0-9]{64}\.part$/.test(name)) continue;
+    if (!/^\.envara-(darwin|win32)-(arm64|x64)-[a-f0-9]{64}\.part$/.test(name)) continue;
     const filename = path.join(parent, name);
     const info = await lstat(filename);
-    if (info.isFile() && info.nlink === 1 && (info.mode & 0o777) === 0o600
-      && (!process.getuid || info.uid === process.getuid())) await rm(filename);
+    if (info.isFile() && info.nlink === 1 && (isWin() || (info.mode & 0o777) === 0o600)
+      && (isWin() || !process.getuid || info.uid === process.getuid())) await rm(filename);
   }
 }
 
@@ -105,6 +110,11 @@ export async function resolveClaudeInstallation({ home } = {}) {
     const installation = layout(home);
     await directories(installation);
     const entry = await lstat(installation.entryPath);
+    if (isWin()) {
+      if (!entry.isFile() || entry.isSymbolicLink()) throw invalid();
+      await nativeFile(installation.entryPath, true);
+      return installation.entryPath;
+    }
     if (!entry.isSymbolicLink()) throw invalid();
     const executable = await realpath(installation.entryPath);
     if (path.dirname(executable) !== installation.versionsDirectory || !versionName(path.basename(executable))) throw invalid();
@@ -128,7 +138,7 @@ export async function claudeInstallationStatus({ home } = {}) {
       }
       return { installed: false };
     }
-    if (!entry.isSymbolicLink()) throw invalid();
+    if (isWin() ? (!entry.isFile() || entry.isSymbolicLink()) : !entry.isSymbolicLink()) throw invalid();
     await resolveClaudeInstallation(installation);
     return { installed: true };
   } catch (error) {
@@ -147,6 +157,10 @@ async function ensureInstallation({ home, findHostExecutable, findSiblingExecuta
   catch (error) { if (error.code !== 'ENOENT') throw invalid(); }
   if (entry) {
     await directories(installation);
+    if (isWin()) {
+      await resolveClaudeInstallation(installation);
+      return installation;
+    }
     if (!entry.isSymbolicLink()) throw invalid();
     try { await recoverPublication(installation, await realpath(installation.entryPath)); }
     catch { throw invalid(); }
@@ -209,7 +223,8 @@ async function ensureInstallation({ home, findHostExecutable, findSiblingExecuta
     checkCancelled();
     await chmod(staged, 0o700);
     await nativeFile(staged, true);
-    const destination = path.join(installation.versionsDirectory, name);
+    const versionFile = isWin() && !name.toLowerCase().endsWith('.exe') ? `${name}.exe` : name;
+    const destination = path.join(installation.versionsDirectory, versionFile);
     try { onProgress?.({ phase: 'installing', version: name }); } catch { /* Progress is informational. */ }
     checkCancelled();
     try {
@@ -224,12 +239,21 @@ async function ensureInstallation({ home, findHostExecutable, findSiblingExecuta
       if (await fileDigest(destination) !== (expectedChecksum ?? await fileDigest(staged))) throw invalid();
     }
     await rm(staged, { force: true });
-    await recoverPublication(installation, destination);
+    if (!isWin()) await recoverPublication(installation, destination);
     const copied = await nativeFile(destination, true);
     if (sourceInfo && copied.dev === sourceInfo.dev && copied.ino === sourceInfo.ino) throw invalid();
     checkCancelled();
-    try { await symlink(path.relative(path.dirname(installation.entryPath), destination), installation.entryPath); }
-    catch (error) { if (error.code !== 'EEXIST') throw error; }
+    if (isWin()) {
+      try { await link(destination, installation.entryPath); }
+      catch (error) {
+        if (error.code !== 'EEXIST') {
+          await copyFile(destination, installation.entryPath, constants.COPYFILE_EXCL);
+        }
+      }
+    } else {
+      try { await symlink(path.relative(path.dirname(installation.entryPath), destination), installation.entryPath); }
+      catch (error) { if (error.code !== 'EEXIST') throw error; }
+    }
     await resolveClaudeInstallation(installation);
     await clearDownloadPartials(installation).catch(() => { /* A stale cache cannot invalidate an installed version. */ });
     return installation;

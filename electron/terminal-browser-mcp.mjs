@@ -32,8 +32,9 @@ export const TERMINAL_TOOLS = Object.freeze([...BROWSER_TOOLS, {
 const fail = (message, code = 'BROWSER_CHANNEL_UNAVAILABLE') => Object.assign(new Error(message), { code });
 /** One authenticated local request. Never uses host HTTP_PROXY or a TCP fallback. */
 export function requestBrowserBroker(payload, { socketPath = process.env.ENVARA_BROWSER_SOCKET, token = process.env.ENVARA_BROWSER_TOKEN, timeoutMs = 210000 } = {}) {
-  if (typeof socketPath !== 'string' || !socketPath.startsWith('/') || socketPath.includes('\0') ||
-      typeof token !== 'string' || !/^[a-f0-9]{64}$/.test(token)) return Promise.reject(fail('Envara browser session is unavailable. Start a new Claude Code session.'));
+  const validSocket = typeof socketPath === 'string' && !socketPath.includes('\0')
+    && (socketPath.startsWith('/') || socketPath.startsWith('\\\\.\\pipe\\'));
+  if (!validSocket || typeof token !== 'string' || !/^[a-f0-9]{64}$/.test(token)) return Promise.reject(fail('Envara browser session is unavailable. Start a new Claude Code session.'));
   const body = JSON.stringify(payload);
   return new Promise((resolve, reject) => {
     // A fresh agent avoids Node's opt-in global environment-proxy agent. This

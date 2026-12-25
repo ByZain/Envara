@@ -49,11 +49,18 @@ func (h *handler) openSessionLink(w http.ResponseWriter, r *http.Request) {
 	}
 	// No registry/global lock spans navigation; Stop remains available. The page
 	// belongs to the captured context, not a later lookup of a reusable ID.
-	if _, err = page.Goto(req.URL, playwright.PageGotoOptions{WaitUntil: playwright.WaitUntilStateDomcontentloaded, Timeout: playwright.Float(15000)}); err != nil {
-		_ = page.Close()
-		writeError(w, 502, "LINK_BROWSER_UNAVAILABLE", "link did not finish loading in the selected browser")
-		return
+	if _, err = page.Goto(req.URL, playwright.PageGotoOptions{WaitUntil: playwright.WaitUntilStateCommit, Timeout: playwright.Float(20000)}); err != nil {
+		if !sessionLinkPageIsUsable(page.URL()) {
+			_ = page.Close()
+			writeError(w, 502, "LINK_BROWSER_UNAVAILABLE", "link did not finish loading in the selected browser")
+			return
+		}
 	}
 	_ = page.BringToFront()
 	writeJSON(w, 200, map[string]any{"data": map[string]any{"opened": "tab"}})
+}
+
+func sessionLinkPageIsUsable(currentURL string) bool {
+	trimmed := strings.TrimSpace(currentURL)
+	return trimmed != "" && !strings.EqualFold(trimmed, "about:blank")
 }

@@ -3,8 +3,10 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import os from 'node:os';
 import { chmod, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
-import { LocalApplicationCatalog, localApplicationRoots } from '../electron/local-application-catalog.mjs';
+import { LocalApplicationCatalog, localApplicationRoots, parseAppxManifestApplications, peSubsystem } from '../electron/local-application-catalog.mjs';
+import { inspectApplicationCompatibility } from '../electron/application-compatibility.mjs';
 import { inspectLocalApplication } from '../electron/application-service.mjs';
+const macOSFeature = process.platform !== 'darwin' && 'macOS-only feature';
 
 async function fixture(t) {
   const temporary = await realpath(await mkdtemp(path.join(os.tmpdir(), 'envara-catalog-')));
@@ -102,17 +104,35 @@ test('missing roots are normal, unsafe root aliases and inaccessible scan result
   assert.equal((await unsafe.list()).scanComplete, false); assert.equal((await unsafe.list()).applications.length, 0);
 });
 
+// Inert PE image header (never run) with the given optional-header subsystem.
+function peHeader(subsystem) {
+  const header = Buffer.alloc(512); header.write('MZ', 0, 'latin1'); header.writeUInt32LE(0x80, 0x3c);
+  header.write('PE\0\0', 0x80, 'latin1'); header.writeUInt16LE(0x20b, 0x80 + 24); header.writeUInt16LE(subsystem, 0x80 + 24 + 68);
+  return header;
+}
+
+test('PE subsystem distinguishes desktop programs from console tools and rejects other files', () => {
+  assert.equal(peSubsystem(peHeader(2)), 2); assert.equal(peSubsystem(peHeader(3)), 3);
+  assert.equal(peSubsystem(Buffer.from('owned inert fixture')), null);
+  const truncated = peHeader(2).subarray(0, 0x90); assert.equal(peSubsystem(truncated), null);
+  const wrong = peHeader(2); wrong.write('XX', 0x80, 'latin1'); assert.equal(peSubsystem(wrong), null);
+});
+
 test('Windows source discovery inspects bounded exe installation roots without accepting shortcuts or symlinks', async t => {
   const f = await fixture(t), install = path.join(f.system, 'Vendor/Product'); await mkdir(install, { recursive: true });
-  const exe = path.join(install, 'Workspace.exe'); await writeFile(exe, 'owned inert fixture; never run');
+  const exe = path.join(install, 'Workspace.exe'); await writeFile(exe, peHeader(2));
   await writeFile(path.join(install, 'shortcut.lnk'), 'not followed'); await writeFile(path.join(install, 'config.json'), '{}');
+  // A console tool and an uninstaller are not desktop applications to attach.
+  await writeFile(path.join(install, 'workspace-cli.exe'), peHeader(3));
+  await writeFile(path.join(install, 'Uninstall Workspace.exe'), peHeader(2));
+  await writeFile(path.join(install, 'workspace-text.exe'), 'not an executable image');
   await symlink(exe, path.join(f.system, 'Alias.exe'));
   const result = await new LocalApplicationCatalog({ platform: 'win32', roots: [f.system] }).list({ query: 'workspace' });
   assert.equal(result.applications.length, 1); assert.equal(result.applications[0].path, exe);
   assert.match(result.applications[0].identity, /^path:[a-f0-9]{64}$/); assert.equal(result.scanComplete, true);
 });
 
-test('unsupported platforms and invalid renderer queries cannot expand filesystem scope', async t => {
+test('unsupported platforms and invalid renderer queries cannot expand filesystem scope', { skip: macOSFeature }, async t => {
   assert.deepEqual(await new LocalApplicationCatalog({ platform: 'unsupported', roots: [] }).list(),
     { applications: [], platform: 'unsupported', available: false, scanComplete: true, truncated: false });
   const f = await fixture(t), catalog = f.catalog();
@@ -121,6 +141,57 @@ test('unsupported platforms and invalid renderer queries cannot expand filesyste
   }
   assert.deepEqual(localApplicationRoots({ platform: 'darwin', home: '/Users/fixture' }), ['/Applications', '/Users/fixture/Applications']);
   assert.deepEqual(localApplicationRoots({ platform: 'linux' }), []);
+});
+
+test('Windows MSIX catalog discovers Claude Desktop from AppxManifest and skips AppListEntry=none helpers', async t => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'envara-msix-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const pkgDir = path.join(root, 'Claude_20.0_x64__pzs8sxrjxfjjc');
+  await mkdir(path.join(pkgDir, 'app', 'resources'), { recursive: true });
+  const mainExe = path.join(pkgDir, 'app', 'Claude.exe');
+  const helperExe = path.join(pkgDir, 'app', 'resources', 'claude-ssh-askpass.exe');
+  await writeFile(mainExe, peHeader(2));
+  await writeFile(helperExe, peHeader(2));
+  await writeFile(path.join(pkgDir, 'app', 'icudtl.dat'), 'icu');
+  await writeFile(path.join(pkgDir, 'app', 'resources', 'app.asar'), 'asar');
+  await writeFile(path.join(pkgDir, 'AppxManifest.xml'), `<?xml version="1.0" encoding="utf-8"?>
+<Package>
+  <Properties><DisplayName>Claude</DisplayName></Properties>
+  <Applications>
+    <Application Id="Claude" Executable="app\\Claude.exe">
+      <uap:VisualElements DisplayName="Claude" />
+    </Application>
+    <Application Id="SshAskpass" Executable="app\\resources\\claude-ssh-askpass.exe">
+      <uap:VisualElements DisplayName="Claude" AppListEntry="none" />
+    </Application>
+  </Applications>
+</Package>`);
+
+  const parsed = parseAppxManifestApplications(await readFile(path.join(pkgDir, 'AppxManifest.xml'), 'utf8'));
+  assert.deepEqual(parsed, [{ executable: 'app\\Claude.exe', displayName: 'Claude' }]);
+
+  const catalog = new LocalApplicationCatalog({
+    platform: 'win32',
+    roots: [],
+    windowsAppxPackages: async () => [{ name: 'Claude', installLocation: pkgDir }],
+  });
+  const res = await catalog.list({ query: 'claude' });
+  assert.equal(res.applications.length, 1);
+  assert.equal(res.applications[0].name, 'Claude');
+  assert.equal(res.applications[0].compatibility.supported, true);
+  assert.equal(path.basename(res.applications[0].executablePath).toLowerCase(), 'claude.exe');
+});
+
+test('Windows compatibility recognizes VS Code staged _ subfolder layout', async t => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'envara-vscode-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(path.join(root, '_', 'resources', 'app'), { recursive: true });
+  const codeExe = path.join(root, 'Code.exe');
+  await writeFile(codeExe, peHeader(2));
+  await writeFile(path.join(root, '_', 'icudtl.dat'), 'icu');
+  await writeFile(path.join(root, '_', 'resources', 'app', 'package.json'), '{}');
+  const compat = await inspectApplicationCompatibility(codeExe, { platform: 'win32', verifySignature: false });
+  assert.equal(compat.supported, true);
 });
 
 test('browser preview returns an unavailable inventory rather than inventing installed apps', async t => {

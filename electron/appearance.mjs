@@ -8,6 +8,12 @@ export function readInitialAppearance(file) {
   catch (error) { return error.code === 'ENOENT' ? 'system' : 'dark'; }
 }
 
+export function windowsTitleBarOverlay(effective) {
+  return effective === 'light'
+    ? { color: '#00000000', symbolColor: '#1f2532', height: 40 }
+    : { color: '#00000000', symbolColor: '#d9dde6', height: 40 };
+}
+
 export function createAppearanceManager({ nativeTheme, views, preference }) {
   let saved = isAppearancePreference(preference) ? preference : 'dark';
   const snapshot = () => ({ preference: saved, effective: effectiveAppearance(saved, nativeTheme.shouldUseDarkColors) });
@@ -15,6 +21,9 @@ export function createAppearanceManager({ nativeTheme, views, preference }) {
     if (view.isDestroyed()) return;
     const value = snapshot();
     view.setBackgroundColor(appearanceBackground(value.effective));
+    if (process.platform === 'win32' && typeof view.setTitleBarOverlay === 'function') {
+      try { view.setTitleBarOverlay(windowsTitleBarOverlay(value.effective)); } catch {}
+    }
     view.webContents.send('envara:appearance', value);
   };
   const publish = () => { for (const { window } of views.values()) updateWindow(window); };

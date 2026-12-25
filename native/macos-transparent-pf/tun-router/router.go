@@ -71,19 +71,26 @@ type gidSplitHandler struct {
 	routeMu sync.RWMutex
 	routes  map[uint32]gidPolicy
 
+	directRules *directRuleMatcher
+
 	flowMu sync.Mutex
 	flows  map[flowKey]flowDecision
 }
 
 func newGIDSplitHandler(finder control.InterfaceFinder, monitor tun.DefaultInterfaceMonitor) *gidSplitHandler {
 	return &gidSplitHandler{
-		selfPID:  uint32(os.Getpid()),
-		resolver: newDarwinGIDResolver(),
-		finder:   finder,
-		monitor:  monitor,
-		routes:   make(map[uint32]gidPolicy),
-		flows:    make(map[flowKey]flowDecision),
+		selfPID:     uint32(os.Getpid()),
+		resolver:    newDarwinGIDResolver(),
+		finder:      finder,
+		monitor:     monitor,
+		routes:      make(map[uint32]gidPolicy),
+		directRules: newDirectRuleMatcher(),
+		flows:       make(map[flowKey]flowDecision),
 	}
+}
+
+func (h *gidSplitHandler) setDirectRules(cfg directRulesConfig) error {
+	return h.directRules.update(cfg)
 }
 
 func (h *gidSplitHandler) addGID(gid uint32, route socksRoute) error {
@@ -243,6 +250,27 @@ func (h *gidSplitHandler) NewConnectionEx(ctx context.Context, conn net.Conn, so
 	err = h.handleDirectTCP(ctx, conn, destination)
 }
 
+// managedTCPDirectDecision reports whether a managed TCP connection should be
+// dialed directly through the physical interface instead of the SOCKS5 proxy.
+//
+// When a domain name was sniffed, it takes precedence over the destination IP:
+// a poisoned DNS answer can map a foreign domain (e.g. claude.ai) to a China
+// IP, so China IP ranges must not force such a connection direct. Only host
+// rules (China or custom domains) and explicit custom IP/CIDR whitelist entries
+// may route a named host direct. China IP ranges apply only when no domain name
+// is known.
+func managedTCPDirectDecision(matcher *directRuleMatcher, dstIP netip.Addr, host string) bool {
+	if matcher == nil {
+		return false
+	}
+	if host != "" {
+		if _, err := netip.ParseAddr(host); err != nil {
+			return matcher.matchHost(host) || matcher.matchCustomIP(dstIP)
+		}
+	}
+	return matcher.matchIP(dstIP) || (host != "" && matcher.matchHost(host))
+}
+
 func (h *gidSplitHandler) handleManagedTCP(ctx context.Context, conn net.Conn, destination M.Socksaddr, route socksRoute) error {
 	dstAP := normalizeAddrPort(destination.AddrPort())
 	if dstAP.Addr().Is6() {
@@ -251,7 +279,9 @@ func (h *gidSplitHandler) handleManagedTCP(ctx context.Context, conn net.Conn, d
 	destination = M.SocksaddrFromNetIP(dstAP)
 
 	// Peek initial payload (up to 4 KiB, short deadline) for TLS SNI / HTTP Host
-	// so DNS resolution happens remotely on the proxy exit node.
+	// before choosing the route. DNS answers can be poisoned (e.g. GFW/ISP
+	// returning a China IP for a foreign domain), so the sniffed hostname must
+	// be evaluated before the destination IP.
 	var peeked []byte
 	buf := make([]byte, 4096)
 	_ = conn.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
@@ -266,8 +296,13 @@ func (h *gidSplitHandler) handleManagedTCP(ctx context.Context, conn net.Conn, d
 		}
 	}
 
+	host := sniffHost(peeked)
+	if managedTCPDirectDecision(h.directRules, dstAP.Addr(), host) {
+		return h.handleDirectTCPWithPeeked(ctx, conn, destination, peeked)
+	}
+
 	target := destination
-	if host := sniffHost(peeked); host != "" {
+	if host != "" {
 		target = M.ParseSocksaddrHostPort(host, destination.Port)
 	}
 
@@ -290,6 +325,10 @@ func (h *gidSplitHandler) handleManagedTCP(ctx context.Context, conn net.Conn, d
 }
 
 func (h *gidSplitHandler) handleDirectTCP(ctx context.Context, conn net.Conn, destination M.Socksaddr) error {
+	return h.handleDirectTCPWithPeeked(ctx, conn, destination, nil)
+}
+
+func (h *gidSplitHandler) handleDirectTCPWithPeeked(ctx context.Context, conn net.Conn, destination M.Socksaddr, peeked []byte) error {
 	dstAP := normalizeAddrPort(destination.AddrPort())
 	network := "tcp4"
 	if dstAP.Addr().Is6() {
@@ -305,6 +344,11 @@ func (h *gidSplitHandler) handleDirectTCP(ctx context.Context, conn net.Conn, de
 		return err
 	}
 	defer upstream.Close()
+	if len(peeked) > 0 {
+		if _, err := upstream.Write(peeked); err != nil {
+			return err
+		}
+	}
 	return spliceTCP(conn, upstream)
 }
 

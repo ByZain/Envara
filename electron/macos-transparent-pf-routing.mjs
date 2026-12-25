@@ -58,6 +58,7 @@ export function buildTransparentAppLaunchArguments({ executablePath, bundleIdent
     '-p',
     buildTransparentPrivacySeatbeltProfile(),
     executablePath,
+    '--no-proxy-server',
     '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
     `--user-data-dir=${userDataDir}`,
     '--lang=en-US',
@@ -309,6 +310,7 @@ export class MacOSTransparentPFRouting {
     checkTunConflict = null,
     aliasRoot = null,
     daemonClient = null,
+    getDirectRulesConfig = null,
   } = {}) {
     if (typeof dataRoot !== 'string' || !path.isAbsolute(dataRoot)) throw fail('APPLICATION_ROUTING_UNAVAILABLE');
     this.dataRoot = dataRoot;
@@ -317,6 +319,7 @@ export class MacOSTransparentPFRouting {
     this.daemonScript = daemonScript;
     this.nodePath = nodePath;
     this.tunRouterPath = tunRouterPath ?? (helperPath ? path.join(path.dirname(helperPath), 'EnvaraTunRouter') : null);
+    this.getDirectRulesConfig = typeof getDirectRulesConfig === 'function' ? getDirectRulesConfig : null;
     this.mihomoPath = mihomoPath;
     this.prepareKeychain = prepareKeychain;
     this.inspectApplication = inspectApplication;
@@ -638,6 +641,7 @@ export class MacOSTransparentPFRouting {
         state.phase = 'authorizing';
         this.emitEvent(state, 'authorizing');
         await this.daemon.ensureConnected();
+        await this.syncDirectRules();
 
         state.phase = 'preparing';
         this.emitEvent(state, 'preparing');
@@ -670,6 +674,7 @@ export class MacOSTransparentPFRouting {
           args: launchArgs,
           env: childEnv,
           tunRouterPath: this.tunRouterPath,
+          ...(this.getDirectRulesConfig ? { directRules: this.getDirectRulesConfig() } : {}),
           route: {
             host: route.host,
             port: route.port,
@@ -778,6 +783,15 @@ export class MacOSTransparentPFRouting {
 
   beginShutdown() {
     this.closing = true;
+  }
+
+  async syncDirectRules() {
+    if (!this.daemon.isAlive() || !this.getDirectRulesConfig) return;
+    try {
+      const directRules = this.getDirectRulesConfig();
+      if (!directRules || typeof directRules !== 'object') return;
+      await this.daemon.request({ op: 'set-direct-rules', directRules }, 10000);
+    } catch { /* Non-fatal: active daemon will retain prior direct rules until next sync. */ }
   }
 
   async shutdown() {

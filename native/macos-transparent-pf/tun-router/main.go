@@ -21,10 +21,11 @@ import (
 )
 
 type requestMsg struct {
-	ID    any        `json:"id"`
-	Op    string     `json:"op"`
-	GID   uint32     `json:"gid"`
-	Route socksRoute `json:"route"`
+	ID          any                `json:"id"`
+	Op          string             `json:"op"`
+	GID         uint32             `json:"gid"`
+	Route       socksRoute         `json:"route"`
+	DirectRules *directRulesConfig `json:"directRules,omitempty"`
 }
 
 var stdoutMu sync.Mutex
@@ -325,6 +326,16 @@ func main() {
 		case "remove-gid":
 			handler.removeGID(req.GID)
 			emitJSON(map[string]any{"type": "reply", "id": req.ID, "ok": true, "result": map[string]any{"gid": req.GID}})
+		case "set-direct-rules":
+			var cfg directRulesConfig
+			if req.DirectRules != nil {
+				cfg = *req.DirectRules
+			}
+			if err := handler.setDirectRules(cfg); err != nil {
+				emitJSON(map[string]any{"type": "reply", "id": req.ID, "ok": false, "message": err.Error()})
+			} else {
+				emitJSON(map[string]any{"type": "reply", "id": req.ID, "ok": true, "result": map[string]any{"ok": true}})
+			}
 		case "status":
 			curIf := ""
 			if iface := ifMonitor.DefaultInterface(); iface != nil {

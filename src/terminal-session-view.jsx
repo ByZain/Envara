@@ -38,17 +38,66 @@ export function TerminalSession({ session, active, visible, autoFocus, focusRequ
     let disposed = false, inputTimer = null, fitTimer = null, input = '', sending = false, inputFlight = null, inputFailure = null, attachments = null;
     let lastSize = `${session.columns || 100}:${session.rows || 12}`;
     let resizeQueue = Promise.resolve();
+    const openUri = uri => {
+      if (typeof uri !== 'string' || !/^https?:\/\//i.test(uri)) return;
+      api.call('openTerminalLink', { sessionId: session.sessionId, url: uri })
+        .catch(error => { if (!disposed) onError(error.message || '链接未能打开，请复制链接。'); });
+    };
     const terminal = new Terminal({
       cols: bounds(session.columns || 100, 20, 400), rows: bounds(session.rows || 12, 5, 150),
-      cursorBlink: true, fontSize: 13, lineHeight: 1.1, scrollback: 3000, screenReaderMode: screenReaderRef.current,
+      cursorBlink: true, fontSize: 13, lineHeight: 1.15, scrollback: 3000, screenReaderMode: screenReaderRef.current,
       fontFamily: terminalFontFamily,
       disableStdin: session.status !== 'running' || !visibleRef.current,
       theme: getTerminalTheme(themeRef.current),
-      linkHandler: { activate: event => event.preventDefault(), allowNonHttpProtocols: false },
+      // A click on an OSC-8 link (e.g. Claude's sign-in link) opens it in the
+      // environment's chosen browser.
+      linkHandler: { allowNonHttpProtocols: false, activate: (event, uri) => {
+        event.preventDefault();
+        openUri(uri);
+      } },
     });
     const fit = new FitAddon();
     terminal.loadAddon(fit);
     terminal.open(containerRef.current);
+    // Also detect plain-text http(s) URLs (including soft-wrapped multi-line
+    // OAuth URLs) so clicking any printed login link wakes Envara's browser.
+    const urlPattern = /https?:\/\/[^\s"'<>`]+/g;
+    const linkProvider = terminal.registerLinkProvider({
+      provideLinks(bufferLineNumber, callback) {
+        const buffer = terminal.buffer.active;
+        let startLine = bufferLineNumber - 1;
+        while (startLine > 0 && buffer.getLine(startLine)?.isWrapped) startLine--;
+        let endLine = startLine;
+        while (endLine + 1 < buffer.length && buffer.getLine(endLine + 1)?.isWrapped) endLine++;
+        const cols = terminal.cols || 100;
+        let combined = '';
+        for (let row = startLine; row <= endLine; row++) {
+          const line = buffer.getLine(row);
+          if (!line) break;
+          combined += line.translateToString(row === endLine);
+        }
+        const links = [];
+        urlPattern.lastIndex = 0;
+        let match;
+        while ((match = urlPattern.exec(combined)) !== null) {
+          const text = match[0].replace(/[),.;:!?]+$/, '');
+          if (!text) continue;
+          const startIndex = match.index;
+          const endIndex = startIndex + text.length - 1;
+          const startY = startLine + Math.floor(startIndex / cols) + 1;
+          const startX = (startIndex % cols) + 1;
+          const endY = startLine + Math.floor(endIndex / cols) + 1;
+          const endX = (endIndex % cols) + 1;
+          if (bufferLineNumber < startY || bufferLineNumber > endY) continue;
+          links.push({
+            text,
+            range: { start: { x: startX, y: startY }, end: { x: endX, y: endY } },
+            activate: event => { event?.preventDefault?.(); openUri(text); },
+          });
+        }
+        callback(links.length ? links : undefined);
+      },
+    });
     const detachKeyboard = attachTerminalKeyboard(terminal);
     const detachComposition = attachTerminalComposition(terminal);
     const protocol = attachTerminalProtocol(terminal);
@@ -130,7 +179,7 @@ export function TerminalSession({ session, active, visible, autoFocus, focusRequ
       clearTimeout(inputTimer); clearTimeout(fitTimer);
       input = ''; output.length = 0;
       window.removeEventListener('focus', focusWindow);
-      observer.disconnect(); attachments.dispose(); inputSubscription.dispose(); unregister(); detachKeyboard(); detachComposition(); protocol.dispose();
+      observer.disconnect(); linkProvider.dispose(); attachments.dispose(); inputSubscription.dispose(); unregister(); detachKeyboard(); detachComposition(); protocol.dispose();
       controlRef.current = null; gpu.dispose(); terminal.dispose();
     };
   }, [session.sessionId, register, onError]);

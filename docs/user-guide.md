@@ -2,7 +2,7 @@
 
 给一个项目或账号建立境舱，让浏览器、终端和支持的桌面应用共享确认过的网络，各自保留需要继续使用的数据。
 
-[返回首页](../README.md) · [下载](https://github.com/ink-scholar/Envara/releases/latest) · [功能与平台边界](capability-matrix.md) · [支持项目](SUPPORT.md)
+[返回首页](../README.md) · [下载](https://github.com/ByZain/Envara/releases/latest) · [功能与平台边界](capability-matrix.md)
 
 **快速开始：** 安装 Envara → 添加并检测网络出口 → 创建环境 → 安装浏览器内核并启动 → 按需打开终端、Claude Code 或附加软件。
 

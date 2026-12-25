@@ -204,6 +204,85 @@ async function signatureAccepted(bundle, bundleIdentifier, fingerprint, verifier
   return accepted;
 }
 
+async function fileExistsSafe(root, filename, { wantDir = false } = {}) {
+  try {
+    const canonical = await realpath(filename);
+    if (!contained(root, canonical)) return false;
+    const info = await lstat(canonical);
+    return wantDir ? info.isDirectory() && !info.isSymbolicLink() : info.isFile() && !info.isSymbolicLink();
+  } catch { return false; }
+}
+
+async function isWindowsGuiExecutable(filename) {
+  let handle;
+  try {
+    handle = await open(filename, constants.O_RDONLY);
+    const info = await handle.stat();
+    if (!info.isFile() || info.size < 0x80) return false;
+    const header = Buffer.alloc(4096);
+    const { bytesRead } = await handle.read(header, 0, header.length, 0);
+    if (bytesRead < 0x40 || header.readUInt16LE(0) !== 0x5a4d) return false;
+    const pe = header.readUInt32LE(0x3c);
+    if (pe + 24 + 70 > bytesRead || header.readUInt32LE(pe) !== 0x00004550) return false;
+    const optional = pe + 24;
+    const magic = header.readUInt16LE(optional);
+    if (magic !== 0x10b && magic !== 0x20b) return false;
+    return header.readUInt16LE(optional + 68) === 2;
+  } catch { return false; }
+  finally { await handle?.close().catch(() => {}); }
+}
+
+async function hasWindowsChromiumOrElectronRuntime(appDir) {
+  const hasAny = async names => {
+    for (const rel of names) {
+      if (await fileExistsSafe(appDir, path.join(appDir, rel))) return true;
+    }
+    return false;
+  };
+  const hasElectronResource = await hasAny(['resources/app.asar', 'resources/default_app.asar', 'resources/electron.asar', 'resources/app/package.json'])
+    || await fileExistsSafe(appDir, path.join(appDir, 'resources/app.asar'), { wantDir: true });
+  const hasChromiumArtifact = await hasAny(['chrome_100_percent.pak', 'resources.pak', 'icudtl.dat', 'v8_context_snapshot.bin', 'ffmpeg.dll', 'chrome.dll']);
+  if (hasElectronResource && hasChromiumArtifact) return true;
+  if (await hasAny(['chrome.dll']) || (await hasAny(['chrome_100_percent.pak']) && await hasAny(['icudtl.dat']))) return true;
+  // Support versioned Chrome/Edge/Squirrel-Electron directories (e.g. Claude Desktop
+  // outer stub next to Update.exe and app-x.y.z/resources/app.asar, or Chrome <ver>/chrome.dll).
+  try {
+    const entries = await frameworkEntries(appDir, appDir);
+    for (const name of entries) {
+      if (!/^(?:_|app-\d|\d+\.\d+)/i.test(name)) continue;
+      const subDir = path.join(appDir, name);
+      if (!await fileExistsSafe(appDir, subDir, { wantDir: true })) continue;
+      if (await fileExistsSafe(subDir, path.join(subDir, 'chrome.dll'))) return true;
+      const subElectron = await fileExistsSafe(subDir, path.join(subDir, 'resources/app.asar'))
+        || await fileExistsSafe(subDir, path.join(subDir, 'resources/app.asar'), { wantDir: true })
+        || await fileExistsSafe(subDir, path.join(subDir, 'resources/app/package.json'));
+      const subChromium = await fileExistsSafe(subDir, path.join(subDir, 'icudtl.dat'))
+        || await fileExistsSafe(subDir, path.join(subDir, 'chrome_100_percent.pak'))
+        || await fileExistsSafe(subDir, path.join(subDir, 'ffmpeg.dll'));
+      if (subElectron && subChromium) return true;
+    }
+  } catch {}
+  return false;
+}
+
+async function inspectWindowsApplicationCompatibility(descriptor) {
+  let executable;
+  try {
+    executable = await realpath(descriptor.path);
+    const info = await lstat(executable);
+    if (!info.isFile() || info.isSymbolicLink() || !/\.exe$/i.test(executable)) throw new Error();
+  } catch { throw invalid(); }
+  try {
+    if (descriptor.executablePath != null && (!validPath(descriptor.executablePath) || await realpath(descriptor.executablePath) !== executable)) {
+      return unsupported();
+    }
+    if (!await isWindowsGuiExecutable(executable)) return unsupported();
+    const appDir = path.dirname(executable);
+    if (!await hasWindowsChromiumOrElectronRuntime(appDir)) return unsupported();
+    return compatible();
+  } catch { return unsupported(); }
+}
+
 /** Adapter eligibility only. Native launch independently rechecks signatures,
  * exports, sealed files, routing and data scope; even a candidate stays pending.
  * Catalog callers must set verifySignature:false to avoid whole-catalog codesign.
@@ -211,6 +290,7 @@ async function signatureAccepted(bundle, bundleIdentifier, fingerprint, verifier
 export async function inspectApplicationCompatibility(target, { platform = process.platform, verifySignature = true, signatureVerifier = signedByDeveloper } = {}) {
   const descriptor = typeof target === 'string' ? { path: target } : target;
   if (!descriptor || typeof descriptor !== 'object' || Array.isArray(descriptor) || !validPath(descriptor.path) || typeof verifySignature !== 'boolean' || typeof signatureVerifier !== 'function') throw invalid();
+  if (platform === 'win32') return inspectWindowsApplicationCompatibility(descriptor);
   if (platform !== 'darwin') return unsupported();
   let bundle;
   try {

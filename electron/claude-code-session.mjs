@@ -3,11 +3,79 @@ import { constants } from 'node:fs';
 import { access, chmod, lstat, mkdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { resolveClaudeInstallation } from './claude-code-installation.mjs';
 import { CLAUDE_ACCOUNT_ENV, CLAUDE_CONTEXT_ENV, readClaudeSettings, validateClaudeEnvironment, validateClaudeSettings } from './claude-code-settings.mjs';
+import { currentUid, ownedBy, writableByOthers } from './file-trust.mjs';
 
 const fail = (message, code = 'CLAUDE_CODE_INVALID_CONFIGURATION') => Object.assign(new Error(message), { code });
 const absolute = value => typeof value === 'string' && path.isAbsolute(value) && !/[\0\r\n]/.test(value);
 const policyConflict = () => fail('此境舱的 Claude 设置会覆盖会话网络或目录；请移除冲突后重试。', 'CLAUDE_CODE_SESSION_POLICY_CONFLICT');
 const shellQuote = value => `'${value.replaceAll("'", "'\\''")}'`;
+
+function claudeWindowsLauncher({ node, resolver, settingsCheck, credentialCheck, config, home, basePath }, args) {
+  const reserved = ['--mcp-config', '--strict-mcp-config', '--no-strict-mcp-config', '--settings', '--setting-sources',
+    '--chrome', '--no-chrome', '--bare', '--safe-mode', '--restricted'];
+  return `// Envara Windows Claude Code session launcher (self-contained, credential-free).
+import { execFileSync, spawnSync } from 'node:child_process';
+
+const NODE = ${JSON.stringify(node)};
+const RESOLVER = ${JSON.stringify(resolver)};
+const SETTINGS_CHECK = ${JSON.stringify(settingsCheck)};
+const CREDENTIAL_CHECK = ${JSON.stringify(credentialCheck)};
+const CONFIG_DIR = ${JSON.stringify(config)};
+const HOME_DIR = ${JSON.stringify(home)};
+const BASE_PATH = ${JSON.stringify(basePath)};
+const PINNED_ARGS = ${JSON.stringify(args)};
+const RESERVED = new Set(${JSON.stringify(reserved)});
+
+const userArgs = process.argv.slice(2);
+for (const arg of userArgs) {
+  if (arg === '--') break;
+  const flag = arg.includes('=') ? arg.slice(0, arg.indexOf('=')) : arg;
+  if (RESERVED.has(flag)) {
+    process.stderr.write('envara: 此会话的浏览器和隔离配置已固定，不能用这些参数覆盖。可用 claude mcp add 添加自定义 MCP；模型、权限和会话恢复参数可以正常使用。\\n');
+    process.exit(64);
+  }
+}
+
+const cleanEnv = { ...process.env, NODE_OPTIONS: '', BUN_OPTIONS: '' };
+const check = spawnSync(NODE, [SETTINGS_CHECK, '--check', CONFIG_DIR, '--home', HOME_DIR, '--base-path', BASE_PATH], {
+  env: cleanEnv, stdio: 'inherit', windowsHide: true,
+});
+if (check.status !== 0) process.exit(78);
+
+let claudePath = '';
+try {
+  claudePath = execFileSync(NODE, [RESOLVER, '--resolve', HOME_DIR], {
+    env: cleanEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'], windowsHide: true,
+  }).trim();
+} catch {
+  process.exit(126);
+}
+if (!claudePath) process.exit(126);
+
+const cred = spawnSync(NODE, [CREDENTIAL_CHECK], { env: cleanEnv, stdio: 'inherit', windowsHide: true });
+if (cred.status !== 0) process.exit(78);
+
+const run = spawnSync(claudePath, [...PINNED_ARGS, ...userArgs], { env: process.env, stdio: 'inherit' });
+if (run.error) {
+  process.stderr.write(\`envara: 无法启动 Claude Code：\${run.error.message}\\n\`);
+  process.exit(126);
+}
+process.exit(run.status ?? 1);
+`;
+}
+
+function claudeWindowsCmdShim({ node, launcher }) {
+  const quote = value => `"${String(value).replace(/"/g, '""')}"`;
+  return [
+    '@echo off',
+    'setlocal',
+    'set "NODE_OPTIONS="',
+    'set "BUN_OPTIONS="',
+    `${quote(node)} ${quote(launcher)} %*`,
+    'exit /b %ERRORLEVEL%',
+    '',
+  ].join('\r\n');
+}
 
 function claudeShim({ node, resolver, settingsCheck, credentialCheck, config, home, runtime, basePath }, args) {
   // These options belong to the terminal's binding. Scalar option order and
@@ -39,7 +107,7 @@ exec "\${envara_claude}" ${args.map(shellQuote).join(' ')} "$@"
 async function checkedDirectory(root, { owned = false } = {}) {
   if (!absolute(root) || path.resolve(root) !== root) throw fail('Claude Code 会话目录无效。');
   const info = await lstat(root);
-  if (!info.isDirectory() || info.isSymbolicLink() || owned && (info.mode & 0o022 || process.getuid && info.uid !== process.getuid())
+  if (!info.isDirectory() || info.isSymbolicLink() || owned && (writableByOthers(info) || !ownedBy(info, currentUid()))
     || await realpath(root) !== root) throw fail('Claude Code 会话目录包含不安全的链接。', 'CLAUDE_CODE_UNSAFE_PATH');
 }
 
@@ -105,7 +173,8 @@ export async function prepareClaudeSession({ sessionId, directories, installatio
     || mcpServer.args.some(value => typeof value !== 'string' || value.length > 8192 || /[\0\r\n]/.test(value))) {
     throw fail('Claude Code 浏览器连接配置无效。');
   }
-  if (typeof directories?.home !== 'string' || installation?.home !== directories.home || installation?.entryPath !== path.join(directories.home, '.local/bin/claude')
+  const expectedEntry = path.join(directories.home, '.local/bin', process.platform === 'win32' ? 'claude.exe' : 'claude');
+  if (typeof directories?.home !== 'string' || installation?.home !== directories.home || installation?.entryPath !== expectedEntry
     || installation?.versionsDirectory !== path.join(directories.home, '.local/share/claude/versions')) throw fail('Claude Code 安装目录无效。', 'CLAUDE_CODE_INSTALLATION_INVALID');
   const selected = await resolveClaudeInstallation(installation);
   // mcpServer.command is the app's physical bundled Node, not Electron/app.asar.
@@ -164,6 +233,12 @@ export async function prepareClaudeSession({ sessionId, directories, installatio
     await writeFile(settingsCheck, await readFile(new URL('./claude-code-settings.mjs', import.meta.url)), { mode: 0o600, flag: 'wx' });
     await writeFile(credentialCheck, await readFile(new URL('./claude-credential-preflight.mjs', import.meta.url)), { mode: 0o600, flag: 'wx' });
     await writeFile(wrapperPath, claudeShim({ node, resolver, settingsCheck, credentialCheck, config: directories.claude, home: directories.home, runtime, basePath: environment.PATH ?? '' }, args), { mode: 0o700, flag: 'wx' });
+    if (process.platform === 'win32') {
+      const launcherPath = path.join(runtime, 'claude-launcher.mjs');
+      const cmdWrapperPath = path.join(binDirectory, 'claude.cmd');
+      await writeFile(launcherPath, claudeWindowsLauncher({ node, resolver, settingsCheck, credentialCheck, config: directories.claude, home: directories.home, basePath: environment.PATH ?? '' }, args), { mode: 0o600, flag: 'wx' });
+      await writeFile(cmdWrapperPath, claudeWindowsCmdShim({ node, launcher: launcherPath }), { mode: 0o700, flag: 'wx' });
+    }
     return { executable: selected, installation, args, environment: policy.environment, binDirectory, wrapperPath, cleanup };
   } catch (error) {
     try { await cleanup(); }

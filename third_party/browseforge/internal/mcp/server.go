@@ -868,16 +868,35 @@ func (s *Server) toolNewTab(args map[string]any) (any, *mcpError) {
 	if err := s.mgr.SetSessionPage(sess.ID, page); err != nil {
 		return nil, newError(-32000, err.Error())
 	}
+	_ = page.BringToFront()
 	url, _ := args["url"].(string)
 	if url != "" {
 		if _, err := page.Goto(url, playwright.PageGotoOptions{
-			WaitUntil: playwright.WaitUntilStateLoad,
+			WaitUntil: playwright.WaitUntilStateCommit,
 			Timeout:   playwright.Float(30000),
 		}); err != nil {
-			return nil, newError(-32000, "navigate to new tab: "+err.Error())
+			if !navigationRedirectedToUsablePage(err, page.URL()) {
+				return nil, newError(-32000, "navigate to new tab: "+err.Error())
+			}
 		}
 	}
 	return textResult(fmt.Sprintf("New tab opened (total: %d)", len(sess.Context.Pages()))), nil
+}
+
+func navigationRedirectedToUsablePage(err error, currentURL string) bool {
+	if err == nil {
+		return true
+	}
+	message := strings.ToLower(err.Error())
+	if !strings.Contains(message, "err_aborted") && !strings.Contains(message, "navigation interrupted") && !strings.Contains(message, "frame was detached") {
+		return false
+	}
+	return pageURLIsUsable(currentURL)
+}
+
+func pageURLIsUsable(currentURL string) bool {
+	trimmed := strings.TrimSpace(currentURL)
+	return trimmed != "" && !strings.EqualFold(trimmed, "about:blank")
 }
 
 func (s *Server) toolListTabs(args map[string]any) (any, *mcpError) {

@@ -5,8 +5,8 @@ import { createRequire } from 'node:module';
 import { createHash, randomUUID } from 'node:crypto';
 import { access, chmod, lstat, mkdir, readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { constants } from 'node:fs';
-import { captureTerminalProcess, closeTerminalProcess } from './terminal-process.mjs';
-import { TerminalNetworkFence } from './terminal-network-fence.mjs';
+import { captureTerminalProcess, closeTerminalProcess, quietConsoleListAgent } from './terminal-process.mjs';
+import { TerminalNetworkFence, WindowsTerminalNetworkFence } from './terminal-network-fence.mjs';
 import { findClaudeExecutable, prepareClaudeSession } from './claude-code-session.mjs';
 import { ClaudeKeychainManager, sanitizeClaudeKeychainDiagnostic } from './claude-keychain.mjs';
 import { ensureClaudeInstallation, claudeInstallationStatus as inspectClaudeInstallation, resolveClaudeInstallation } from './claude-code-installation.mjs';
@@ -18,6 +18,7 @@ import { TerminalProtocol } from './terminal-protocol.mjs';
 import { getTerminalTheme } from '../shared/terminal-theme.mjs';
 import { terminalChildEnvironment, terminalShell } from './terminal-launch-config.mjs';
 import { MAX_TERMINAL_DIRECT_HOSTS, matchesTerminalDirectHost, normalizeTerminalDirectHost, normalizeTerminalDirectHosts } from '../shared/terminal-direct-hosts.mjs';
+import { currentUid, ownedBy, writableByOthers } from './file-trust.mjs';
 
 const require = createRequire(import.meta.url);
 const MAX_SESSIONS = 8;
@@ -106,9 +107,11 @@ function safeTimezone(value) {
 function defaultPtyFactory(shell, args, options) {
   // Windows workers need a physical package; Unix node-pty maps its helper to
   // app.asar.unpacked itself, so its require must retain the virtual ASAR path.
-  const module = process.platform === 'win32' && process.versions.electron && import.meta.url.includes('/app.asar/')
-    ? require(path.join(process.resourcesPath, 'app.asar.unpacked/node_modules/node-pty')) : require('node-pty');
-  return module.spawn(shell, args, options);
+  const packaged = process.platform === 'win32' && process.versions.electron && import.meta.url.includes('/app.asar/');
+  const modulePath = packaged ? path.join(process.resourcesPath, 'app.asar.unpacked/node_modules/node-pty') : 'node-pty';
+  const pty = require(modulePath).spawn(shell, args, options);
+  if (process.platform === 'win32') quietConsoleListAgent(pty, path.join(path.dirname(require.resolve(modulePath)), 'conpty_console_list_agent.js'));
+  return pty;
 }
 async function privateDirectory(parent, name, { owned = false } = {}) {
   const parentInfo = await lstat(parent);
@@ -144,8 +147,8 @@ async function checkedAccountPath(root, components = []) {
     let info;
     try { info = await lstat(target); }
     catch (error) { if (error.code === 'ENOENT') return null; throw error; }
-    if (!info.isDirectory() || info.isSymbolicLink() || info.mode & 0o022
-      || process.getuid && info.uid !== process.getuid() || await realpath(target) !== target)
+    if (!info.isDirectory() || info.isSymbolicLink() || writableByOthers(info)
+      || !ownedBy(info, currentUid()) || await realpath(target) !== target)
       throw codeError('Claude 登录档案删除目录不安全，未执行删除。', 'CLAUDE_ACCOUNT_UNSAFE_PATH');
   }
   return target;
@@ -175,17 +178,22 @@ const publicSshSessionConnections = connections => connections.map(({ id, alias,
 
 export class TerminalService {
   constructor({ dataDir, onEvent = () => {}, resolveContext, ptyFactory = defaultPtyFactory, processControl = { capture: captureTerminalProcess, close: closeTerminalProcess }, additionalExecutablePaths = [],
-    networkFence = process.platform === 'darwin' ? new TerminalNetworkFence() : null,
+    networkFence = process.platform === 'darwin' ? new TerminalNetworkFence() : process.platform === 'win32' ? new WindowsTerminalNetworkFence() : null,
     /* Links a fenced terminal asks to open come back through this channel and
      * are opened by the app, never by the host's default browser. */
     linkChannel = null, browserBroker = null, sshManager = null, resolveSshContext = resolveContext, claudeExecutableResolver = findClaudeExecutable, claudeInstaller = ensureClaudeInstallation, claudeKeychain = new ClaudeKeychainManager(), availableLocales = null,
-    runningSshRoute = null, getTheme = () => getTerminalTheme('dark'), diagnostics = null }) {
+    runningSshRoute = null, getTheme = () => getTerminalTheme('dark'), diagnostics = null, openLink = null,
+    chinaDirectRules = null, onDirectHostsChanged = null }) {
     if (!path.isAbsolute(dataDir ?? '') || typeof resolveContext !== 'function') throw codeError('终端数据目录或环境解析器无效。');
     this.dataDir = path.resolve(dataDir);
     this.onEvent = onEvent;
     if (typeof getTheme !== 'function') throw codeError('终端外观配置无效。');
     this.getTheme = getTheme;
+    if (openLink != null && typeof openLink !== 'function') throw codeError('终端链接通道无效。');
+    this.openLink = openLink;
     this.diagnostics = diagnostics;
+    this.chinaDirectRules = chinaDirectRules;
+    this.onDirectHostsChanged = typeof onDirectHostsChanged === 'function' ? onDirectHostsChanged : null;
     this.resolveContext = resolveContext;
     if (typeof resolveSshContext !== 'function') throw codeError('SSH 网络解析器无效。', 'SSH_ROUTE_INVALID');
     this.resolveSshContext = resolveSshContext;
@@ -389,7 +397,7 @@ export class TerminalService {
       const routeIdentity = createHash('sha256').update(JSON.stringify({ route, proxyId, epoch,
         core: coreIdentity })).digest('hex');
       return { route, proxyId, proxyUrl: proxyURL(proxy), routeIdentity, isActive, dispose,
-        directHosts: this.globalDirectHosts(), directHostMatch: host => matchesTerminalDirectHost(host, this.directHosts),
+        directHosts: this.globalDirectHosts(), directHostMatch: host => matchesTerminalDirectHost(host, this.directHosts) || this.chinaDirectRules?.matchesHost(host) === true,
         recover: signal => this.resolveSshRoute({ ownerProfileId, route, sessionId, signal, recovery: { epoch, proxyId, coreIdentity } }) };
     } catch (error) { await dispose(); throw error; }
   }
@@ -750,13 +758,18 @@ export class TerminalService {
       try { await this.saveSettings(); }
       catch (error) { this.directHosts = previous; throw error; }
       for (const session of this.sessions.values()) this.applyHostGrants(session);
+      try { this.onDirectHostsChanged?.(this.globalDirectHosts()); } catch {}
       return { directHosts: this.globalDirectHosts() };
     });
+  }
+  refreshDirectGrants() {
+    for (const session of this.sessions.values()) this.applyHostGrants(session);
   }
   applyHostGrants(session) {
     if (!session.bridge || session.finished) return;
     session.bridge.setGrantedHosts?.([...new Set(session.sshGrantedHosts ?? [])]);
     session.bridge.setDirectRules?.(this.globalDirectHosts());
+    session.bridge.setExtraDirectMatcher?.(key => this.chinaDirectRules?.matchesHost(key) === true);
   }
   /* Which environment a live process belongs to, from its process ancestry. */
   sessionForProcess(chain = []) {
@@ -1174,12 +1187,14 @@ export class TerminalService {
           throw codeError('设备标识读取限制未确认，未启动 Claude 终端。', 'TERMINAL_DEVICE_IDENTIFIERS_UNAVAILABLE');
         session.deviceIdentifierRestrictions = kind === 'claude-code' && shell.deviceIdentifierRestrictions === true;
         session.networkFence = true;
-        session.network = { ...session.network, fenced: true, description: '围栏阻止直接公网连接。本地开发服务仍可访问，其联网不受此围栏控制。' };
+        session.network = { ...session.network, fenced: true, description: process.platform === 'win32'
+          ? '已绑定境舱本地代理桥接（中国大陆与白名单直连，其余流量经环境代理节点）。'
+          : '围栏阻止直接公网连接。本地开发服务仍可访问，其联网不受此围栏控制。' };
         const known = this.contexts.get(id);
         if (known) this.contexts.set(id, { ...known, network: session.network });
       }
       this.assertStarting(session);
-      const spawned = this.ptyFactory(shell.executable, shell.args, { name: 'xterm-256color', cols: session.columns, rows: session.rows, cwd, env: shell.environment, encoding: 'utf8', handleFlowControl: false });
+      const spawned = this.ptyFactory(shell.executable, shell.args, { name: 'xterm-256color', cols: session.columns, rows: session.rows, cwd, env: shell.environment, ...(process.platform === 'win32' ? {} : { encoding: 'utf8' }), handleFlowControl: false });
       const pty = typeof spawned?.then === 'function' ? await spawned : spawned;
       // The native factory is synchronous. An injected asynchronous factory can
       // still return a resource after close; reclaim it instead of reusing the
@@ -1360,6 +1375,16 @@ export class TerminalService {
     if (typeof data !== 'string' || Buffer.byteLength(data) > MAX_WRITE_BYTES) throw codeError('终端输入过大，请分段发送。', 'TERMINAL_INPUT_LIMIT');
     const operation = () => { session.pty.write(data); return { accepted: true }; };
     return this.diagnostics?.step ? this.diagnostics.step('terminal.write', operation, { bytes: Buffer.byteLength(data) }) : operation();
+  }
+  async openSessionLink({ sessionId, url }) {
+    const session = this.session(sessionId);
+    if (session.status !== 'running' || session.finished) throw codeError('只能打开运行中终端里的链接。', 'TERMINAL_NOT_RUNNING');
+    let target;
+    try { target = typeof url === 'string' && url.length <= 8192 ? new URL(url) : null; } catch { target = null; }
+    if (!target || !['http:', 'https:'].includes(target.protocol) || target.username || target.password) throw codeError('只能打开网页链接。', 'LINK_INVALID');
+    if (session.kind === 'claude-code') return this.boundBrowserLink(sessionId, target.href);
+    if (!this.openLink) throw codeError('终端链接暂时无法打开，请复制链接。', 'TERMINAL_LINK_UNAVAILABLE');
+    return this.openLink({ profileId: session.profileId, url: target.href });
   }
   async resize({ sessionId, columns, rows }) {
     const session = this.session(sessionId);

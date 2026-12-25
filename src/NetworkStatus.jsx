@@ -57,9 +57,10 @@ export function NetworkRecoveryNotice({ recovery, pending = false, onRetry }) {
     : phase === 'waiting' ? '上次重检未完成，现有环境配置保持不变。' : '结果仅适用于本轮检查的网络出口。';
   const seconds = Number.isFinite(retryAt) ? Math.max(0, Math.ceil((retryAt - now) / 1000)) : null;
   const Icon = checking ? ArrowsClockwise : phase === 'waiting' ? Clock : CheckCircle;
-  return <section className={`network-recovery-notice ${phase}`} aria-label={t('网络恢复')}>
-    <Icon size={18} className={checking ? 'spin' : ''} aria-hidden="true" />
-    <div className="network-recovery-copy"><div role="status" aria-live="polite"><strong>{t(title)}</strong><p>{t(detail)}</p></div>
+  const tone = checking ? 'info' : phase === 'waiting' ? 'warning' : 'success';
+  return <section className={`ui-notice is-${tone} network-recovery-notice ${phase}`} aria-label={t('网络恢复')}>
+    <Icon size={18} className={`ui-notice-icon${checking ? ' spin' : ''}`} aria-hidden="true" />
+    <div className="ui-notice-body network-recovery-copy"><div role="status" aria-live="polite"><strong className="ui-notice-title">{t(title)}</strong><p className="ui-notice-text">{t(detail)}</p></div>
       {phase === 'waiting' && seconds !== null && <span className="network-retry-time" aria-live="off">{seconds > 0 ? t('{seconds} 秒后重试', { seconds }) : t('即将重试')}</span>}
     </div>
     {phase === 'waiting' && onRetry && <button type="button" className="button" disabled={pending} onClick={onRetry}>{t(pending ? '正在重试…' : '立即重试')}</button>}

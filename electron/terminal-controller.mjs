@@ -1,14 +1,18 @@
 import { randomUUID } from 'node:crypto';
+import dns from 'node:dns/promises';
+import net from 'node:net';
 import { normalizeSshRoute, sameSshRoute, sshRouteFailure } from './terminal-ssh-route.mjs';
 import { TerminalAttachments } from './terminal-attachments.mjs';
+import { matchesTerminalDirectHost } from '../shared/terminal-direct-hosts.mjs';
+import { ipv4ToUint32, probeDirectEgressIp } from './china-direct-rules.mjs';
 const fail = (message, code = 'TERMINAL_ACTION_FAILED') => Object.assign(new Error(message), { code });
 const identifier = (value) => {
   if (typeof value !== 'string' || !/^[A-Za-z0-9_-]{1,96}$/.test(value)) throw fail('无效的环境标识。', 'VALIDATION_ERROR');
   return value;
 };
 
-export const TERMINAL_METHODS = new Set(['terminalSnapshot', 'renameSavedTerminal', 'removeSavedTerminal', 'reopenSavedTerminal', 'chooseWorkspaceDirectory', 'pickTerminalDirectory', 'openTerminal', 'duplicateTerminal', 'writeTerminal', 'resizeTerminal', 'closeTerminal', 'setTerminalLinkBrowser', 'directHostsSnapshot', 'setDirectHosts', 'listClaudeAccounts', 'createClaudeAccount', 'renameClaudeAccount', 'deleteClaudeAccount', 'claudeInstallationStatus', 'listTerminalSshConnections', 'prepareTerminalSshIdentity', 'prepareTerminalSshPassword', 'setTerminalSshPassword', 'forgetTerminalSshPassword', 'saveTerminalSshConnection', 'removeTerminalSshConnection']);
-for (const method of ['setSavedTerminalPinned', 'moveSavedTerminal', 'stageTerminalAttachments', 'commitTerminalAttachments', 'cancelTerminalAttachments']) TERMINAL_METHODS.add(method);
+export const TERMINAL_METHODS = new Set(['terminalSnapshot', 'renameSavedTerminal', 'removeSavedTerminal', 'reopenSavedTerminal', 'chooseWorkspaceDirectory', 'pickTerminalDirectory', 'openTerminal', 'duplicateTerminal', 'writeTerminal', 'resizeTerminal', 'closeTerminal', 'setTerminalLinkBrowser', 'directHostsSnapshot', 'setDirectHosts', 'setChinaDirectRules', 'refreshChinaDirectRules', 'testDirectRule', 'listClaudeAccounts', 'createClaudeAccount', 'renameClaudeAccount', 'deleteClaudeAccount', 'claudeInstallationStatus', 'listTerminalSshConnections', 'prepareTerminalSshIdentity', 'prepareTerminalSshPassword', 'setTerminalSshPassword', 'forgetTerminalSshPassword', 'saveTerminalSshConnection', 'removeTerminalSshConnection']);
+for (const method of ['setSavedTerminalPinned', 'moveSavedTerminal', 'stageTerminalAttachments', 'commitTerminalAttachments', 'cancelTerminalAttachments', 'openTerminalLink']) TERMINAL_METHODS.add(method);
 const PROFILE_CONFIGURATION = new Set(['updateProfile', 'deleteProfile']);
 const PROXY_CONFIGURATION = new Set(['saveProxy', 'deleteProxy']);
 const GROUP_CONFIGURATION = new Set(['saveGroup', 'deleteGroup', 'clearGroupProxy']);
@@ -43,11 +47,12 @@ const sshPassword = value => {
 
 /** Serializes directory selection / launch against edits affecting a live PTY. */
 export class TerminalController {
-  constructor({ terminal, service, pickDirectory, pickSSHIdentity, attachments = new TerminalAttachments({ terminal }) }) {
+  constructor({ terminal, service, pickDirectory, pickSSHIdentity, chinaDirectRules = null, attachments = new TerminalAttachments({ terminal }) }) {
     this.terminal = terminal;
     this.service = service;
     this.pickDirectory = pickDirectory;
     this.pickSSHIdentity = pickSSHIdentity;
+    this.chinaDirectRules = chinaDirectRules;
     this.attachments = attachments;
     /* Folders picked in the native dialog for one new terminal. The renderer
      * holds only a token, so a directory always comes from the user's pick. */
@@ -250,13 +255,39 @@ export class TerminalController {
       if (args.id != null) await this.profile(args.id);
       return this.terminal.snapshot(args);
     }
-    if (method === 'directHostsSnapshot') return { directHosts: this.terminal.globalDirectHosts() };
-    if (method === 'setDirectHosts') return this.terminal.setGlobalDirectHosts({ hosts: args.hosts });
+    if (method === 'directHostsSnapshot') {
+      return { directHosts: this.terminal.globalDirectHosts(), chinaDirect: this.chinaDirectRules?.snapshot() ?? null };
+    }
+    if (method === 'setDirectHosts') {
+      const saved = await this.terminal.setGlobalDirectHosts({ hosts: args.hosts });
+      return { ...saved, chinaDirect: this.chinaDirectRules?.snapshot() ?? null };
+    }
+    if (method === 'setChinaDirectRules') {
+      if (!this.chinaDirectRules) throw fail('中国大陆分流规则服务不可用。', 'CHINA_DIRECT_UNAVAILABLE');
+      const keys = Object.keys(args);
+      if (keys.some(key => !['enabled', 'autoUpdateDaily'].includes(key))) throw fail('分流规则参数无效。', 'VALIDATION_ERROR');
+      if (args.enabled !== undefined && typeof args.enabled !== 'boolean') throw fail('分流规则参数无效。', 'VALIDATION_ERROR');
+      if (args.autoUpdateDaily !== undefined && typeof args.autoUpdateDaily !== 'boolean') throw fail('分流规则参数无效。', 'VALIDATION_ERROR');
+      const chinaDirect = await this.chinaDirectRules.setOptions({ enabled: args.enabled, autoUpdateDaily: args.autoUpdateDaily });
+      return { directHosts: this.terminal.globalDirectHosts(), chinaDirect };
+    }
+    if (method === 'refreshChinaDirectRules') {
+      if (!this.chinaDirectRules) throw fail('中国大陆分流规则服务不可用。', 'CHINA_DIRECT_UNAVAILABLE');
+      const chinaDirect = await this.chinaDirectRules.refresh({ force: true });
+      return { directHosts: this.terminal.globalDirectHosts(), chinaDirect };
+    }
+    if (method === 'testDirectRule') {
+      return this.testDirectRule(args);
+    }
     if (method === 'listTerminalSshConnections') {
       await this.profile(args.id);
       return this.sshList(args.id);
     }
     if (method === 'writeTerminal') return this.terminal.write(args);
+    if (method === 'openTerminalLink') {
+      if (Object.keys(args).some(key => !['sessionId', 'url'].includes(key))) throw fail('终端参数格式无效。', 'VALIDATION_ERROR');
+      return this.terminal.openSessionLink({ sessionId: args.sessionId, url: args.url });
+    }
     if (['stageTerminalAttachments', 'commitTerminalAttachments', 'cancelTerminalAttachments'].includes(method)) {
       const keys = method === 'stageTerminalAttachments' ? ['sessionId', 'transferId', 'files'] : method === 'commitTerminalAttachments' ? ['sessionId', 'transferId', 'bracketedPaste'] : ['sessionId', 'transferId'];
       if (Object.keys(args).some(key => !keys.includes(key)) || method === 'commitTerminalAttachments' && typeof args.bracketedPaste !== 'boolean') throw fail('终端参数格式无效。', 'VALIDATION_ERROR');
@@ -332,6 +363,164 @@ export class TerminalController {
     identifier(args.id);
     await this.profile(args.id);
     return this.terminal.setLinkBrowser({ id: args.id, browserProfileId: args.browserProfileId ?? null });
+  }
+
+  async testDirectRule(args = {}) {
+    const raw = typeof args.target === 'string' ? args.target.trim() : '';
+    if (!raw || raw.length > 512) throw fail('请输入要验证的域名或 IP 地址。', 'VALIDATION_ERROR');
+    let host = raw;
+    if (/^https?:\/\//i.test(host)) {
+      try { host = new URL(host).hostname; }
+      catch { throw fail('无法解析输入的 URL，请输入有效的域名或 IP。', 'VALIDATION_ERROR'); }
+    } else {
+      host = host.split('/')[0];
+      if (host.startsWith('[') && host.includes(']')) host = host.slice(1, host.indexOf(']'));
+      else if (host.includes(':') && net.isIP(host) === 0) host = host.split(':')[0];
+    }
+    host = host.trim().toLowerCase().replace(/^\.+|\.+$/g, '');
+    if (!host || host.length > 253 || /[\s/\\\x00-\x1f\x7f]/.test(host)) {
+      throw fail('请输入有效的域名或 IP 地址。', 'VALIDATION_ERROR');
+    }
+    const ipVersion = net.isIP(host);
+    if (ipVersion === 0 && !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/.test(host)) {
+      throw fail('请输入有效的域名或 IP 地址。', 'VALIDATION_ERROR');
+    }
+
+    const isLoopback = host === 'localhost' || host.endsWith('.localhost') || host === '::1'
+      || (ipVersion === 4 && (host.startsWith('127.') || host === '0.0.0.0'));
+    const isPrivateIPv4 = ipVersion === 4 && (() => {
+      const v = ipv4ToUint32(host);
+      if (v === null) return false;
+      const b0 = (v >>> 24) & 255, b1 = (v >>> 16) & 255;
+      return b0 === 10 || (b0 === 172 && b1 >= 16 && b1 <= 31) || (b0 === 192 && b1 === 168)
+        || (b0 === 169 && b1 === 254) || (b0 === 100 && b1 >= 64 && b1 <= 127);
+    })();
+
+    const directHosts = this.terminal.globalDirectHosts();
+    let action = 'proxy';
+    let reason = 'default-proxy';
+    let matchedRule = null;
+
+    if (isLoopback) {
+      action = 'direct';
+      reason = 'loopback';
+      matchedRule = '本机回环地址';
+    } else {
+      const customMatch = directHosts.find(rule => matchesTerminalDirectHost(host, [rule])) ?? null;
+      if (customMatch) {
+        action = 'direct';
+        reason = 'custom-whitelist';
+        matchedRule = customMatch;
+      } else {
+        const chinaMatch = this.chinaDirectRules?.explainMatch?.(host) ?? { matched: false };
+        if (chinaMatch.matched) {
+          action = 'direct';
+          reason = chinaMatch.kind === 'ipv4-cidr' ? 'china-ipv4' : 'china-domain';
+          matchedRule = chinaMatch.rule;
+        }
+      }
+    }
+
+    // For domains that did not match domain rules directly, also check DNS IPv4
+    // to inform the user if Windows Wintun IP-layer routing would match China IPv4.
+    let resolvedIp = null;
+    let resolvedIpMatchesChina = false;
+    let resolvedIpCustomRule = null;
+    if (ipVersion === 0 && !isLoopback) {
+      try {
+        const lookup = await Promise.race([
+          dns.lookup(host, { family: 4 }),
+          new Promise((_, reject) => setTimeout(() => reject(new Error('DNS_TIMEOUT')), 1800)),
+        ]);
+        if (lookup?.address && net.isIP(lookup.address) === 4) {
+          resolvedIp = lookup.address;
+          resolvedIpCustomRule = directHosts.find(rule => matchesTerminalDirectHost(resolvedIp, [rule])) ?? null;
+          resolvedIpMatchesChina = this.chinaDirectRules?.matchesHost?.(resolvedIp) === true;
+        }
+      } catch { /* DNS lookup is supplementary only. */ }
+    }
+
+    const snapshot = await this.service.snapshot();
+    const profiles = Array.isArray(snapshot?.profiles) ? snapshot.profiles : [];
+    const proxies = Array.isArray(snapshot?.proxies) ? snapshot.proxies : [];
+    const requestedProfileId = typeof args.profileId === 'string' && args.profileId ? args.profileId : null;
+    const selectedProfile = (requestedProfileId ? profiles.find(p => p.id === requestedProfileId) : null)
+      ?? profiles.find(p => p.proxyId) ?? profiles[0] ?? null;
+    const selectedProxy = selectedProfile?.proxyId ? proxies.find(p => p.id === selectedProfile.proxyId) ?? null : null;
+
+    let egress = null;
+    if (isLoopback) {
+      egress = { kind: 'loopback', ip: host === '::1' ? '::1' : '127.0.0.1', location: '本机回环（不经过公网）', measured: true };
+    } else if (action === 'direct') {
+      if (isPrivateIPv4) {
+        egress = { kind: 'lan', ip: '本机内网网卡直连', location: '私有局域网 / 内网段（不经过公网出口）', measured: true };
+      } else {
+        const directInfo = await probeDirectEgressIp({ force: args.force === true });
+        egress = directInfo
+          ? {
+            kind: 'direct',
+            ip: directInfo.ip,
+            location: [directInfo.country, directInfo.region, directInfo.city, directInfo.isp].filter(Boolean).join(' · '),
+            source: directInfo.source,
+            measured: true,
+          }
+          : { kind: 'direct', ip: null, location: '无法获取本机公网直连 IP（请检查本机网络）', measured: false };
+      }
+    } else if (selectedProfile && selectedProxy) {
+      const measuredNet = selectedProfile.network?.ok && selectedProfile.network.ip
+        ? selectedProfile.network
+        : selectedProxy.lastNetwork?.ok && selectedProxy.lastNetwork.ip
+          ? selectedProxy.lastNetwork
+          : null;
+      egress = measuredNet
+        ? {
+          kind: 'proxy',
+          ip: measuredNet.ip,
+          location: [measuredNet.country, measuredNet.city].filter(Boolean).join(' · '),
+          timezone: measuredNet.timezone || null,
+          profileName: selectedProfile.name,
+          proxyName: selectedProxy.name,
+          measured: true,
+        }
+        : {
+          kind: 'proxy',
+          ip: null,
+          location: '该代理节点尚未检测出口 IP，请先在「网络出口」点击检测',
+          profileName: selectedProfile.name,
+          proxyName: selectedProxy.name,
+          measured: false,
+        };
+    } else {
+      // Selected environment has no proxy configured (uses host network directly)
+      const directInfo = await probeDirectEgressIp({ force: args.force === true });
+      action = 'direct';
+      reason = 'profile-no-proxy';
+      matchedRule = selectedProfile ? `环境「${selectedProfile.name}」未绑定代理节点` : '尚未配置代理环境';
+      egress = directInfo
+        ? {
+          kind: 'direct',
+          ip: directInfo.ip,
+          location: [directInfo.country, directInfo.region, directInfo.city, directInfo.isp].filter(Boolean).join(' · '),
+          source: directInfo.source,
+          measured: true,
+        }
+        : { kind: 'direct', ip: null, location: '未配置代理环境，将通过本机网络直连', measured: false };
+    }
+
+    return {
+      host,
+      ipVersion,
+      action,
+      reason,
+      matchedRule,
+      resolvedIp,
+      resolvedIpMatchesChina,
+      resolvedIpCustomRule,
+      egress,
+      profileId: selectedProfile?.id ?? null,
+      profileName: selectedProfile?.name ?? null,
+      proxyName: selectedProxy?.name ?? null,
+    };
   }
   async protectMutation(method, args, operation) {
     const changesProfiles = method === 'bulkProfiles' && ['move', 'delete'].includes(args.action);

@@ -37,7 +37,45 @@ function run(argv) {
   return String(code);
 }`;
 
-export async function showManagedApplicationWindow({ registrationId, pid: knownPid = null, uid = process.getuid?.(), run = execFile } = {}) {
+const WIN32_FOCUS = `
+param([int]$TargetPid)
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public static class EnvaraWinFocus {
+  [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr hWnd, int nCmdShow);
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+}
+"@
+$proc = Get-Process -Id $TargetPid -ErrorAction SilentlyContinue
+if (-not $proc) { Write-Output "MISSING"; exit 1 }
+$hwnd = $proc.MainWindowHandle
+if ($hwnd -eq [IntPtr]::Zero) {
+  $children = Get-CimInstance Win32_Process -Filter "ParentProcessId = $TargetPid" -ErrorAction SilentlyContinue
+  foreach ($c in $children) {
+    $cp = Get-Process -Id $c.ProcessId -ErrorAction SilentlyContinue
+    if ($cp -and $cp.MainWindowHandle -ne [IntPtr]::Zero) { $hwnd = $cp.MainWindowHandle; break }
+  }
+}
+if ($hwnd -eq [IntPtr]::Zero) { Write-Output "NO_WINDOW"; exit 1 }
+if ([EnvaraWinFocus]::IsIconic($hwnd)) { [void][EnvaraWinFocus]::ShowWindowAsync($hwnd, 9) }
+else { [void][EnvaraWinFocus]::ShowWindowAsync($hwnd, 5) }
+[void][EnvaraWinFocus]::SetForegroundWindow($hwnd)
+Write-Output "OK"
+`;
+
+export async function showManagedApplicationWindow({ registrationId, pid: knownPid = null, uid = process.getuid?.(), run = execFile, platform = process.platform } = {}) {
+  if (platform === 'win32') {
+    const pid = Number.isInteger(knownPid) && knownPid >= 2 ? knownPid : null;
+    if (!pid) throw failed('APPLICATION_WINDOW_UNAVAILABLE', '软件没有在境舱中运行。');
+    const out = await new Promise((resolve, reject) =>
+      run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', WIN32_FOCUS, String(pid)],
+        { timeout: 10000, windowsHide: true },
+        (error, stdout) => error && !String(stdout ?? '').includes('OK') ? reject(error) : resolve(String(stdout ?? '').trim()))).catch(() => '');
+    if (!out.includes('OK')) throw failed('APPLICATION_WINDOW_UNAVAILABLE', '未能唤醒软件窗口，请点击任务栏中的对应图标。');
+    return { shown: true };
+  }
   const command = (file, args) => new Promise((resolve, reject) => run(file, args, { timeout: 65000, env: { PATH: '/usr/bin:/bin' } },
     (error, stdout) => error && !stdout ? reject(error) : resolve(String(stdout ?? '').trim())));
   const pid = Number.isInteger(knownPid) && knownPid >= 2

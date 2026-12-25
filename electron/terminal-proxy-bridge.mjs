@@ -170,6 +170,7 @@ async function startProxyBridge(upstreamProxy, options, allowHostGrants) {
   const directStreams = new Map();
   let sshRules = compileRules([]);
   let directRules = compileRules([]);
+  let extraDirectMatcher = null;
   let activeRequests = 0;
   let closing = false;
   let closePromise;
@@ -225,8 +226,9 @@ async function startProxyBridge(upstreamProxy, options, allowHostGrants) {
   }
 
   function allowed(authentication, key) {
-    if (authentication === 'session') return matches(sshRules, key) || matches(directRules, key);
-    return authentication === 'ssh' && matches(directRules, key);
+    const extra = typeof extraDirectMatcher === 'function' && extraDirectMatcher(key) === true;
+    if (authentication === 'session') return matches(sshRules, key) || matches(directRules, key) || extra;
+    return authentication === 'ssh' && (matches(directRules, key) || extra);
   }
 
   function revokeUnauthorizedStreams() {
@@ -249,6 +251,12 @@ async function startProxyBridge(upstreamProxy, options, allowHostGrants) {
   function setDirectRules(hosts) {
     if (closing) return;
     directRules = compileRules(hosts);
+    revokeUnauthorizedStreams();
+  }
+
+  function setExtraDirectMatcher(matcher) {
+    if (closing) return;
+    extraDirectMatcher = typeof matcher === 'function' ? matcher : null;
     revokeUnauthorizedStreams();
   }
 
@@ -488,7 +496,7 @@ async function startProxyBridge(upstreamProxy, options, allowHostGrants) {
   return Object.freeze({
     url: sessionCredentials.url(port),
     host: '127.0.0.1', port,
-    ...(allowHostGrants ? { setGrantedHosts, setDirectRules } : {}),
+    ...(allowHostGrants ? { setGrantedHosts, setDirectRules, setExtraDirectMatcher } : {}),
     ...(sshCredentials ? { sshUrl: sshCredentials.url(port) } : {}),
     ...(upstreamOnlyCredentials ? { upstreamOnlyUrl: upstreamOnlyCredentials.url(port) } : {}),
     close() {

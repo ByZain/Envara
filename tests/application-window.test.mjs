@@ -34,15 +34,25 @@ test('the window is reopened by process id only, and a missing instance or macOS
     if (file === '/bin/ps') return done(null, listing(base));
     return done(null, reply);
   };
-  assert.deepEqual(await showManagedApplicationWindow({ registrationId: registration, uid: 501, run: run('0') }), { shown: true });
+  assert.deepEqual(await showManagedApplicationWindow({ registrationId: registration, uid: 501, run: run('0'), platform: 'darwin' }), { shown: true });
   const reopen = calls.find(call => call[0] === '/usr/bin/osascript');
   assert.equal(reopen.at(-1), '200', 'the pid travels as an argument, never inside the script');
   assert.ok(!calls.some(call => call[0] === '/usr/bin/open'));
-  await assert.rejects(showManagedApplicationWindow({ registrationId: registration, uid: 501, run: run('-1743') }), { code: 'APPLICATION_WINDOW_NOT_PERMITTED' });
-  await assert.rejects(showManagedApplicationWindow({ registrationId: registration, uid: 501, run: run('-600') }), { code: 'APPLICATION_WINDOW_UNAVAILABLE' });
+  await assert.rejects(showManagedApplicationWindow({ registrationId: registration, uid: 501, run: run('-1743'), platform: 'darwin' }), { code: 'APPLICATION_WINDOW_NOT_PERMITTED' });
+  await assert.rejects(showManagedApplicationWindow({ registrationId: registration, uid: 501, run: run('-600'), platform: 'darwin' }), { code: 'APPLICATION_WINDOW_UNAVAILABLE' });
   calls.length = 0;
-  await assert.rejects(showManagedApplicationWindow({ registrationId: registration, uid: 501, run: run('0', [[100, 1, 0, keeper]]) }), { code: 'APPLICATION_WINDOW_UNAVAILABLE' });
+  await assert.rejects(showManagedApplicationWindow({ registrationId: registration, uid: 501, run: run('0', [[100, 1, 0, keeper]]), platform: 'darwin' }), { code: 'APPLICATION_WINDOW_UNAVAILABLE' });
   assert.deepEqual(calls.map(call => call[0]), ['/bin/ps'], 'nothing is sent without a running managed instance');
+});
+
+test('on Windows, showManagedApplicationWindow focuses by pid via PowerShell without launching', async () => {
+  const calls = [];
+  const run = reply => (file, args, _options, done) => { calls.push([file, ...args]); done(null, reply); };
+  assert.deepEqual(await showManagedApplicationWindow({ pid: 3456, platform: 'win32', run: run('OK') }), { shown: true });
+  assert.equal(calls[0][0], 'powershell.exe');
+  assert.equal(calls[0].at(-1), '3456');
+  await assert.rejects(showManagedApplicationWindow({ pid: null, platform: 'win32', run: run('OK') }), { code: 'APPLICATION_WINDOW_UNAVAILABLE' });
+  await assert.rejects(showManagedApplicationWindow({ pid: 3456, platform: 'win32', run: run('MISSING') }), { code: 'APPLICATION_WINDOW_UNAVAILABLE' });
 });
 
 test('sign-in data is cleared for one application or a whole environment, only inside user-owned UserData', async t => {
@@ -52,7 +62,7 @@ test('sign-in data is cleared for one application or a whole environment, only i
     await mkdir(path.join(environment, id, 'UserData', 'Local Storage'), { recursive: true });
     await writeFile(path.join(environment, id, 'UserData', 'Cookies'), 'session');
   }
-  const uid = process.getuid();
+  const uid = process.getuid?.() ?? 0;
   assert.deepEqual(await eraseAttachedApplicationData('prof_fixture_owner', { registrationId: registration, root, uid, platform: 'darwin' }), [registration]);
   assert.deepEqual(await readdir(path.join(environment, registration, 'UserData')), []);
   assert.deepEqual((await readdir(path.join(environment, other, 'UserData'))).sort(), ['Cookies', 'Local Storage'], 'another application keeps its data');
