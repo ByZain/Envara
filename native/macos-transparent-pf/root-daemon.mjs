@@ -188,6 +188,7 @@ export class TransparentTunRootDaemon {
     this.usedGids = new Set();
     this.startingCount = 0;
     this.shuttingDown = false;
+    this.directRules = null;
     this.router = new TunRouterClient({
       spawn,
       onUnexpectedExit: () => {
@@ -247,12 +248,23 @@ export class TransparentTunRootDaemon {
     throw new Error('NO_FREE_GID');
   }
 
+  async handleSetDirectRules(directRules) {
+    this.directRules = directRules && typeof directRules === 'object' ? directRules : null;
+    if (this.router.isAlive() && this.directRules) {
+      await this.router.request({ op: 'set-direct-rules', directRules: this.directRules }, 10000);
+    }
+    return { ok: true };
+  }
+
   async handleStart(req) {
-    const { runId, uid, cwd, executable, args = [], env = {}, route } = req;
+    const { runId, uid, cwd, executable, args = [], env = {}, route, directRules } = req;
     const tunRouterPath = typeof req.tunRouterPath === 'string' && req.tunRouterPath ? req.tunRouterPath : this.defaultTunRouter;
     if (!runId || this.runs.has(runId)) throw Object.assign(new Error('INVALID_OR_DUPLICATE_RUN'), { code: 'PF_NOTION_TRIAL_BUSY' });
     if (!Number.isInteger(uid) || uid < 1 || !cwd || !executable || !tunRouterPath || !route?.host || !route?.port || !route?.username || !route?.password) {
       throw Object.assign(new Error('INVALID_START_PARAMS'), { code: 'PF_NOTION_TRIAL_REQUEST_INVALID' });
+    }
+    if (directRules && typeof directRules === 'object') {
+      this.directRules = directRules;
     }
 
     const gid = await this.allocateGid();
@@ -263,6 +275,10 @@ export class TransparentTunRootDaemon {
     try {
       const info = await this.router.ensureStarted(tunRouterPath);
       run.utun = info.utun;
+
+      if (this.directRules) {
+        await this.router.request({ op: 'set-direct-rules', directRules: this.directRules }, 10000);
+      }
 
       await this.router.request({
         op: 'add-gid',
@@ -395,6 +411,7 @@ export class TransparentTunRootDaemon {
           let result;
           if (req.op === 'ping') result = { ok: true, uid: process.getuid?.() ?? -1 };
           else if (req.op === 'start') result = await this.handleStart(req);
+          else if (req.op === 'set-direct-rules') result = await this.handleSetDirectRules(req.directRules);
           else if (req.op === 'stop') result = await this.cleanupRun(req.runId, 'stopped', null, { notify: false });
           else if (req.op === 'shutdown') { await this.shutdown(); result = { ok: true }; }
           else throw Object.assign(new Error('UNKNOWN_OP'), { code: 'APPLICATION_ROUTING_PROTOCOL_ERROR' });

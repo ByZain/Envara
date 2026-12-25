@@ -42,7 +42,7 @@ export function applicationRoutingReady(value) {
     APPLICATION_ROUTING_CHECKS.every(key => value.verification.checks?.[key] === true);
 }
 export function publicApplicationRoutingStatus(value, platform = process.platform) {
-  const componentNames = { 'mitmproxy-redirector': 'Mitmproxy Redirector', 'envara-windivert': 'Envara · WinDivert', 'envara-app-proxy': 'Envara · App Proxy', 'envara-pf-routing': 'Envara · PF' };
+  const componentNames = { 'mitmproxy-redirector': 'Mitmproxy Redirector', 'envara-windivert': 'Envara · WinDivert', 'envara-app-proxy': 'Envara · App Proxy', 'envara-pf-routing': 'Envara · PF', 'envara-transparent-tun': 'Envara · Transparent TUN' };
   const publicComponent = component => component && Object.hasOwn(componentNames, component.name) ? {
     name: componentNames[component.name],
     version: typeof component.version === 'string' && /^[A-Za-z0-9._+-]{1,64}$/.test(component.version) ? component.version : null,

@@ -166,14 +166,14 @@ button:is(.terminal-icon-button, .terminal-text-button, .terminal-empty-start, .
 
 /* A single toolbar leaves the workspace to the terminal. Menus overlay it. */
 .terminal-dock.is-workspace { grid-row: 1 / -1; border-top: 0; }
-.terminal-toolbar { display: flex; align-items: center; flex: none; gap: 8px; min-width: 0; min-height: 44px; padding: 5px 9px; border-bottom: 1px solid var(--border); background: var(--bg-surface); }
+.terminal-toolbar { display: flex; align-items: center; flex: none; gap: 8px; min-width: 0; min-height: 44px; padding: 6px 12px; border-bottom: 1px solid var(--border); background: var(--bg-surface); }
 .terminal-environment-picker { display: flex; align-items: center; flex: 0 1 180px; min-width: 100px; max-width: 210px; gap: 5px; padding-right: 9px; border-right: 1px solid var(--border); color: var(--text-muted); }
 .terminal-environment-picker > svg { flex: none; }
 .terminal-environment-picker > select { width: 100%; min-width: 0; height: 30px; padding: 3px 18px 3px 4px; border: 0; border-radius: var(--radius-control, 8px); background-color: transparent; color: var(--text-secondary); font: inherit; font-size: var(--font-size-xs, 12px); text-overflow: ellipsis; }
 .terminal-environment-picker > select:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
 .terminal-toolbar .terminal-session-tabs { flex: 1 1 0; align-self: stretch; min-width: 50px; gap: 3px; scrollbar-width: thin; }
-.terminal-toolbar .terminal-session-tab { min-height: 30px; max-width: 230px; border-radius: var(--radius-control, 8px); padding: 6px 10px; }
-.terminal-toolbar .terminal-session-tab.is-active { background: var(--selected-bg); color: var(--text); }
+.terminal-toolbar .terminal-session-tab { min-height: 30px; max-width: 230px; border-radius: var(--radius-control, 8px); padding: 5px 10px; font-weight: var(--weight-medium, 500); transition: background .12s ease, color .12s ease; }
+.terminal-toolbar .terminal-session-tab.is-active { background: var(--nav-active-bg, var(--selected-bg)); color: var(--nav-active-text, var(--text)); box-shadow: var(--nav-active-shadow, var(--shadow-soft)); }
 .terminal-toolbar-actions { display: flex; align-items: center; flex: none; gap: 3px; }
 .terminal-toolbar .terminal-duplicate-session { white-space: nowrap; }
 .terminal-toolbar-hint { position: fixed; z-index: 1000; display: grid; gap: 4px; width: max-content; max-width: min(290px, calc(100vw - 16px)); padding: 9px 12px; border: 1px solid var(--border-strong); border-radius: var(--radius-control, 8px); background: var(--bg-card); box-shadow: var(--shadow-floating); color: var(--text-secondary); font: var(--font-size-xs, 12px)/1.55 var(--font-ui); overflow-wrap: anywhere; user-select: text; }
@@ -211,7 +211,7 @@ button:is(.terminal-icon-button, .terminal-text-button, .terminal-empty-start, .
 .terminal-context-actions { display: flex; flex-wrap: wrap; gap: 7px; padding-top: 12px; margin-top: 12px; border-top: 1px solid var(--border); }
 .terminal-context-actions:empty { display: none; }
 .terminal-context-panel .terminal-session-settings { padding: 10px 0 0; margin-top: 12px; }
-.terminal-footer { min-height: 24px; padding: 3px 12px; gap: 10px; }
+.terminal-footer { min-height: 28px; padding: 4px 14px; gap: 10px; background: var(--bg-surface); }
 .terminal-network-description { display: flex; align-items: center; gap: 5px; }
 .terminal-network-description > svg { flex: none; }
 .terminal-network-description > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }

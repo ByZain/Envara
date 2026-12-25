@@ -744,11 +744,11 @@ function WorkspaceApp() {
     } catch (error) { return { ok: false, message: error.message || t("操作未完成，请重试。") }; }
     finally { pendingRef.current.delete(key); setPending(value => { const next = { ...value }; delete next[key]; return next; }); }
   };
-  return <div className={`app-shell ${sidebarCollapsed ? "sidebar-collapsed" : ""} ${api.isDesktop ? "is-desktop" : ""} ${withDetail ? "with-detail" : ""} ${terminalVisible ? "terminal-visible" : ""} ${terminalVisible && effectiveTerminalExpanded ? "terminal-expanded" : ""} ${terminalWorkspace ? "terminal-workspace" : ""}`} style={{
+  return <div data-platform={system.platform || ""} className={`app-shell ${sidebarCollapsed ? "sidebar-collapsed" : ""} ${api.isDesktop ? "is-desktop" : ""} ${withDetail ? "with-detail" : ""} ${terminalVisible ? "terminal-visible" : ""} ${terminalVisible && effectiveTerminalExpanded ? "terminal-expanded" : ""} ${terminalWorkspace ? "terminal-workspace" : ""}`} style={{
     "--terminal-height": `${Math.min(terminalHeight, terminalMaxHeight)}px`
   }}>
     {api.isDesktop && <div className="desktop-titlebar" aria-hidden="true" />}
-    <WorkspaceSidebar collapsed={sidebarCollapsed} onToggle={() => setSidebarCollapsed(value => !value)} page={page} onNavigate={navigate} count={profiles.length} totalBytes={totalBytes} language={language} t={t} />
+    <WorkspaceSidebar collapsed={sidebarCollapsed} onToggle={() => setSidebarCollapsed(value => !value)} page={page} onNavigate={navigate} count={profiles.length} totalBytes={totalBytes} language={language} platform={system.platform} t={t} />
     <main className={`main-panel${page === "ssh" ? " ssh-main-panel" : ""}`}>
       {!terminalWorkspace && <header className="page-header"><div className="page-heading"><div className="heading-line"><h1 tabIndex={-1}>{t(page === "settings" ? "设置" : navItems.find(item => item.id === page)?.label)}</h1>{!api.isDesktop && <span className="preview-badge">{t("界面预览")}</span>}</div></div>
         {page === "profiles" && <div className="header-actions"><Button icon={UploadSimple} onClick={() => importProfiles()} disabled={pending["importProfiles:"]}>{t("导入")}</Button><Button icon={Plus} className="primary" onClick={() => setModal({
@@ -794,7 +794,7 @@ function WorkspaceApp() {
       })} onInstall={installRuntime} busyProfile={busyProfile} editingDisabled={id => activeInEnvironment(profiles.find(profile => profile.id === id))} pending={pending} t={t} />
         {api.isDesktop && selected && <details className="workspace-tool-disclosure"><summary>{t("网站 Cookie")} · {selected.name}</summary><BrowserSiteData key={selected.id} profileId={selected.id} call={api.call} /></details>}
       </>}
-      {page === "direct" && <DirectHostsWorkspace onError={showDirectHostsError} onSaved={() => setTerminalRefresh(value => value + 1)} />}
+      {page === "direct" && <DirectHostsWorkspace profiles={profiles} proxies={proxies} onError={showDirectHostsError} onSaved={() => setTerminalRefresh(value => value + 1)} />}
       {page === "ssh" && <SshWorkspace profiles={profiles} selectedId={selectedId} onSelect={setSelectedId} terminalProfiles={terminalProfiles} onOpenTerminal={openTerminalWorkspace} />}
       {page === "applications" && <ApplicationsWorkspace profiles={profiles} proxies={proxies} applications={applications} routing={snapshot.applicationRouting} systemPlatform={system.platform} selectedId={selectedId} onSelect={setSelectedId} onPick={pickApplication} onStart={application => perform("startApplication", {
         id: application.id

@@ -4,9 +4,11 @@ package main
 
 import (
 	"crypto/tls"
+	"encoding/json"
 	"net"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -147,6 +149,147 @@ func TestManagedRouteValidationAndMatching(t *testing.T) {
 	h.removeGID(7100)
 	if _, ok := h.matchManagedPolicy([]uint32{7100}); ok {
 		t.Fatal("expected gid 7100 to be removed")
+	}
+}
+
+func TestDirectRuleMatcher(t *testing.T) {
+	dir := t.TempDir()
+	rulesPath := filepath.Join(dir, "china-direct-rules.json")
+	doc := map[string]any{
+		"schema":    "envara.china-direct-rules",
+		"version":   1,
+		"enabled":   true,
+		"ipv4Cidrs": []string{"114.114.114.0/24", "1.0.1.0/24", "1.0.2.0/23"},
+		"domains":   []string{"cn", "qq.com", "baidu.com"},
+	}
+	raw, _ := json.Marshal(doc)
+	if err := os.WriteFile(rulesPath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	m := newDirectRuleMatcher()
+	if err := m.update(directRulesConfig{
+		ChinaEnabled:   true,
+		ChinaRulesPath: rulesPath,
+		CustomHosts:    []string{"git.internal.corp", "10.20.0.0/16"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !m.matchIP(netip.MustParseAddr("114.114.114.114")) || !m.matchIP(netip.MustParseAddr("1.0.3.200")) {
+		t.Fatal("expected China IPv4 to match direct")
+	}
+	if !m.matchIP(netip.MustParseAddr("10.20.1.5")) {
+		t.Fatal("expected custom CIDR to match direct")
+	}
+	if m.matchIP(netip.MustParseAddr("1.1.1.1")) {
+		t.Fatal("expected 1.1.1.1 to route via proxy")
+	}
+	if !m.matchHost("www.baidu.com") || !m.matchHost("sub.qq.com") || !m.matchHost("git.internal.corp") {
+		t.Fatal("expected China and custom whitelist domains to match direct")
+	}
+	if m.matchHost("claude.ai") || m.matchHost("api.anthropic.com") {
+		t.Fatal("expected Anthropic domains to route via proxy")
+	}
+}
+
+func TestMatchCustomIPSeparatesCustomFromChinaRanges(t *testing.T) {
+	dir := t.TempDir()
+	rulesPath := filepath.Join(dir, "china-direct-rules.json")
+	doc := map[string]any{
+		"schema":    "envara.china-direct-rules",
+		"version":   1,
+		"enabled":   true,
+		"ipv4Cidrs": []string{"114.114.114.0/24", "1.0.1.0/24"},
+		"domains":   []string{"cn", "baidu.com"},
+	}
+	raw, _ := json.Marshal(doc)
+	if err := os.WriteFile(rulesPath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	m := newDirectRuleMatcher()
+	if err := m.update(directRulesConfig{
+		ChinaEnabled:   true,
+		ChinaRulesPath: rulesPath,
+		CustomHosts:    []string{"10.20.0.0/16", "192.168.50.10"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if !m.matchCustomIP(netip.MustParseAddr("10.20.1.5")) {
+		t.Fatal("expected custom CIDR 10.20.1.5 to match custom whitelist")
+	}
+	if !m.matchCustomIP(netip.MustParseAddr("192.168.50.10")) {
+		t.Fatal("expected custom IP 192.168.50.10 to match custom whitelist")
+	}
+	if m.matchCustomIP(netip.MustParseAddr("114.114.114.114")) {
+		t.Fatal("expected China-only CIDR 114.114.114.114 to NOT match custom whitelist")
+	}
+	if m.matchCustomIP(netip.MustParseAddr("1.0.1.5")) {
+		t.Fatal("expected China-only CIDR 1.0.1.5 to NOT match custom whitelist")
+	}
+	if m.matchCustomIP(netip.MustParseAddr("1.1.1.1")) {
+		t.Fatal("expected unrelated IP 1.1.1.1 to NOT match custom whitelist")
+	}
+}
+
+func TestManagedTCPDirectDecisionSniffedHostPrecedence(t *testing.T) {
+	dir := t.TempDir()
+	rulesPath := filepath.Join(dir, "china-direct-rules.json")
+	doc := map[string]any{
+		"schema":    "envara.china-direct-rules",
+		"version":   1,
+		"enabled":   true,
+		"ipv4Cidrs": []string{"114.114.114.0/24", "1.0.1.0/24"},
+		"domains":   []string{"cn", "baidu.com"},
+	}
+	raw, _ := json.Marshal(doc)
+	if err := os.WriteFile(rulesPath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	m := newDirectRuleMatcher()
+	if err := m.update(directRulesConfig{
+		ChinaEnabled:   true,
+		ChinaRulesPath: rulesPath,
+		CustomHosts:    []string{"git.internal.corp", "10.20.0.0/16"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	chinaIP := netip.MustParseAddr("114.114.114.114")
+	customIP := netip.MustParseAddr("10.20.1.5")
+	foreignIP := netip.MustParseAddr("1.1.1.1")
+
+	claudeHost := sniffHost([]byte("GET / HTTP/1.1\r\nHost: claude.ai:443\r\n\r\n"))
+	if claudeHost != "claude.ai" {
+		t.Fatalf("expected sniffed HTTP Host claude.ai, got %q", claudeHost)
+	}
+	if managedTCPDirectDecision(m, chinaIP, claudeHost) {
+		t.Fatal("expected claude.ai resolved to a China IP to route via proxy")
+	}
+	if managedTCPDirectDecision(m, foreignIP, claudeHost) {
+		t.Fatal("expected claude.ai resolved to a foreign IP to route via proxy")
+	}
+
+	baiduHost := sniffHost([]byte("GET / HTTP/1.1\r\nHost: baidu.com\r\n\r\n"))
+	if !managedTCPDirectDecision(m, foreignIP, baiduHost) {
+		t.Fatal("expected China domain baidu.com to route direct")
+	}
+	if !managedTCPDirectDecision(m, chinaIP, "git.internal.corp") {
+		t.Fatal("expected custom-whitelisted domain to route direct")
+	}
+	if !managedTCPDirectDecision(m, customIP, claudeHost) {
+		t.Fatal("expected connection to a custom-whitelisted IP to route direct")
+	}
+	if !managedTCPDirectDecision(m, chinaIP, "") {
+		t.Fatal("expected China IP without a sniffed host to route direct")
+	}
+	if managedTCPDirectDecision(m, foreignIP, "") {
+		t.Fatal("expected foreign IP without a sniffed host to route via proxy")
+	}
+	if !managedTCPDirectDecision(m, chinaIP, "114.114.114.114") {
+		t.Fatal("expected China IP literal host to route direct")
 	}
 }
 

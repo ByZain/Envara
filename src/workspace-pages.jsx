@@ -252,7 +252,7 @@ export function ApplicationsWorkspace({
     {tab !== "signInData" && startable && rows.length > 0 && <details className="application-notes">
       <summary><Info size={14} /><span>{t("运行方式与应用数据")}</span></summary>
       <ul>{["附加的应用会一直运行，直到你停止它、它自行退出，或你退出境舱。指纹浏览器和终端不计入其中。",
-        "关闭窗口不会退出软件，点「打开窗口」或程序坞图标即可重新打开。",
+        "关闭窗口不会退出软件，点「打开窗口」或任务栏/程序坞图标即可重新打开。",
         "再次启动会沿用此境舱的应用数据；停止和移除软件都不会删除。",
         "附加软件运行期间请勿同时开启其他接管公网路由的全局 TUN VPN；若检测到路由被抢占，境舱会自动中止软件以防真实 IP 泄漏（仅接管内网的公司 VPN 可正常共存）。",
         "独立数据目录不等于系统沙箱；软件的硬件信息、系统定位与钥匙串不会被替换。"].map(text => <li key={text}><span>{t(text)}</span></li>)}</ul>

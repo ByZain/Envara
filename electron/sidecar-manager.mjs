@@ -8,6 +8,7 @@ import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { BrowseForgeClient } from './browseforge-client.mjs';
 import { BrowserRuntime, parseProcessMetrics } from './runtime.mjs';
+import { enginePlatformHold } from './engine-platform-hold.mjs';
 
 const execute = promisify(execFile);
 const IDS = ['camoufox', 'cloakbrowser', 'browseforge-chromium'];
@@ -24,9 +25,46 @@ export function macSystemProxyEnvironment(output) {
   const https = socks ?? endpoint('HTTPS', 'http');
   return { ...(http ? { HTTP_PROXY: http } : {}), ...(https ? { HTTPS_PROXY: https } : {}) };
 }
+/** Parse `reg query` output of HKCU Internet Settings into the same engine
+ * download environment the macOS path derives from scutil. PAC/WPAD scripts
+ * are not evaluated; only an enabled static proxy is used. */
+// The sidecar reports downloads on stderr as carriage-return updates such as
+// "\r  12 / 300 MB (4%)". Keep the latest percentage for the UI, and keep those
+// updates out of failure text, where they used to repeat dozens of times.
+const DOWNLOAD_PROGRESS = /\r?[ \t]*\d+ \/ \d+ MB \((\d{1,3})%\)/g;
+
+/** Latest download percentage in a stderr chunk, or `previous` when none. */
+export function engineInstallProgress(chunk, previous = null) {
+  let percent = null;
+  for (const match of String(chunk).matchAll(DOWNLOAD_PROGRESS)) percent = Math.min(100, Number(match[1]));
+  return percent ?? previous;
+}
+
+/** Diagnostic text without download progress updates, bounded for display. */
+export function engineInstallDiagnostic(text, limit = 500) {
+  return String(text).replace(DOWNLOAD_PROGRESS, '').replace(/\r/g, '\n').replace(/\n{2,}/g, '\n').trim().slice(-limit);
+}
+
+export function windowsSystemProxyEnvironment(output) {
+  const values = Object.fromEntries([...output.matchAll(/^\s+(ProxyEnable|ProxyServer)\s+REG_\w+\s+(.+?)\s*$/gim)].map(match => [match[1].toLowerCase(), match[2].trim()]));
+  if (!/^(0x0*1|1)$/i.test(values.proxyenable ?? '') || !values.proxyserver) return {};
+  const endpoint = (value, protocol) => {
+    const match = /^(?:[a-z][a-z0-9+.-]*:\/\/)?(\[[0-9a-f:.]+\]|[^\s/@?#:\[\]]+):(\d{1,5})\/?$/i.exec(value?.trim() ?? '');
+    const port = Number(match?.[2]);
+    if (!match || !Number.isInteger(port) || port < 1 || port > 65535) return null;
+    return `${protocol}://${match[1]}:${port}`;
+  };
+  const server = values.proxyserver;
+  if (!server.includes('=')) { const all = endpoint(server, 'http'); return all ? { HTTP_PROXY: all, HTTPS_PROXY: all } : {}; }
+  const parts = Object.fromEntries(server.split(';').map(part => part.split('=')).filter(pair => pair.length === 2).map(([key, value]) => [key.trim().toLowerCase(), value]));
+  const socks = parts.socks ? endpoint(parts.socks, 'socks5') : null;
+  const http = socks ?? endpoint(parts.http, 'http');
+  const https = socks ?? endpoint(parts.https, 'http');
+  return { ...(http ? { HTTP_PROXY: http } : {}), ...(https ? { HTTPS_PROXY: https } : {}) };
+}
 export function sidecarConfig(baseDir, port, states, platform = process.platform) {
   const runtimes = Object.fromEntries(IDS.map(id => [id, {
-    enabled: !!states[id]?.installed, skip_auto_update: true,
+    enabled: !!states[id]?.installed && !enginePlatformHold(id, platform), skip_auto_update: true,
     binary_path: states[id]?.binaryPath ?? '',
     family: id === 'camoufox' ? 'firefox' : 'chromium',
     display_name: { camoufox: 'Camoufox', cloakbrowser: 'CloakBrowser', 'browseforge-chromium': 'BrowseForge Chromium' }[id],
@@ -36,16 +74,17 @@ export function sidecarConfig(baseDir, port, states, platform = process.platform
     host: '127.0.0.1', port: String(port), allow_empty_runtime: true,
     profiles_dir: path.join(baseDir, 'profiles'), data_dir: path.join(baseDir, 'data'),
     fingerprint_dir: path.join(baseDir, 'data'), log_file: path.join(baseDir, 'logs/server.log'),
-    default_runtime_id: IDS.find(id => states[id]?.installed) ?? 'cloakbrowser', runtimes,
+    default_runtime_id: IDS.find(id => states[id]?.installed && !enginePlatformHold(id, platform)) ?? 'cloakbrowser', runtimes,
   };
 }
-export function mergeEngineStates(report, existing = {}) {
+export function mergeEngineStates(report, existing = {}, platform = process.platform) {
   return Object.fromEntries(IDS.map(id => {
     const item = report?.browsers?.find(value => value.name === id);
     const old = existing[id] ?? {};
-    return [id, { ...old, supported: !!item?.platform_supported, installed: !!item?.ready,
+    const hold = enginePlatformHold(id, platform);
+    return [id, { ...old, supported: !hold && !!item?.platform_supported, installed: !!item?.ready,
       binaryPath: item?.ready ? item.path : null, version: item?.ready ? item.installed : null,
-      error: old.error ?? item?.unsupported_reason ?? null }];
+      error: hold ?? old.error ?? item?.unsupported_reason ?? null }];
   }));
 }
 async function availablePort(preferred = 0) {
@@ -130,7 +169,7 @@ export class SidecarManager {
       });
       child.stderr.on('data', chunk => {
         diagnostic = (diagnostic + chunk).slice(-6000);
-        if (progress) progress(String(chunk).replaceAll(this.token ?? '', '[redacted]').slice(-400));
+        if (progress) progress(String(chunk).replaceAll(this.token ?? '', '[redacted]'));
       });
       const timer = setTimeout(() => terminate(fail('本地浏览器服务操作超时。', 'BACKEND_COMMAND_TIMEOUT')), timeout);
       timer.unref();
@@ -143,7 +182,7 @@ export class SidecarManager {
           const result = JSON.parse(output);
           if (code === 0 || (args.includes('status') && Array.isArray(result.browsers))) finish(null, result);
           else finish(fail(result.error ?? `内核安装失败 (${code})`, 'ENGINE_INSTALL_FAILED'));
-        } catch { finish(fail(`本地内核服务失败 (${code})：${diagnostic.replaceAll(this.token ?? '', '[redacted]').slice(-500)}`, 'BACKEND_COMMAND_FAILED')); }
+        } catch { finish(fail(`本地内核服务失败 (${code})：${engineInstallDiagnostic(diagnostic.replaceAll(this.token ?? '', '[redacted]'))}`, 'BACKEND_COMMAND_FAILED')); }
       });
     });
   }
@@ -167,6 +206,10 @@ export class SidecarManager {
       await access(this.binary, process.platform === 'win32' ? constants.F_OK : constants.X_OK);
       for (const resource of ['package/cli.js', 'package/lib/coreBundle.js', process.platform === 'win32' ? 'node.exe' : 'node']) await access(path.join(this.driver, resource));
       if (process.platform === 'darwin') { try { this.systemProxy = macSystemProxyEnvironment((await execute('/usr/sbin/scutil', ['--proxy'], { timeout: 3000 })).stdout); } catch {} }
+      if (process.platform === 'win32') {
+        const reg = path.join(process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows', 'System32', 'reg.exe');
+        try { this.systemProxy = windowsSystemProxyEnvironment((await execute(reg, ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'], { timeout: 3000, windowsHide: true })).stdout); } catch {}
+      }
       const tokenPath = path.join(this.baseDir, 'data/.envara-token');
       try { this.token = (await readFile(tokenPath, 'utf8')).trim(); if (!/^[a-f0-9]{64}$/.test(this.token)) throw fail('本地服务凭据格式无效。', 'INVALID_LOCAL_TOKEN'); }
       catch (error) { if (error.code !== 'ENOENT') throw error; this.token = randomBytes(32).toString('hex'); await writeFile(tokenPath, this.token, { mode: 0o600, flag: 'wx' }); }
@@ -210,12 +253,21 @@ export class SidecarManager {
     if (this.installations.size) throw fail('请等待当前内核安装完成。', 'ENGINE_INSTALLING');
     const sessions = (await this.client.request('GET', '/api/sessions')).data ?? [];
     if (sessions.length) throw fail('请先停止所有环境，再安装内核。', 'PROFILE_RUNNING');
-    if (!this.states[id]?.supported) throw fail('当前平台尚不支持此内核。', 'UNSUPPORTED_ENGINE');
-    this.states[id] = { ...this.states[id], installing: true, error: null, progress: '正在下载官方内核…' };
+    if (!this.states[id]?.supported) throw fail(enginePlatformHold(id) ?? '当前平台尚不支持此内核。', 'UNSUPPORTED_ENGINE');
+    this.states[id] = { ...this.states[id], installing: true, error: null, progress: null };
     this.changed();
-    const task = this.command(['browsers', 'install', '--runtimes', id, '--json'], 15 * 60 * 1000, message => { this.states[id].progress = message; this.changed(); });
+    const task = this.command(['browsers', 'install', '--runtimes', id, '--json'], 15 * 60 * 1000, message => {
+      const next = engineInstallProgress(message, this.states[id].progress);
+      if (next !== this.states[id].progress) { this.states[id].progress = next; this.changed(); }
+    });
     this.installations.set(id, task);
-    try { await task; await this.probe(); await this.stop(); await this.start(); }
+    try {
+      await task; await this.probe();
+      // The service is briefly down while it reloads the installed engine; the
+      // workspace refresh skips this window instead of reporting it unreachable.
+      this.restarting = true;
+      try { await this.stop(); await this.start(); } finally { this.restarting = false; }
+    }
     catch (error) { this.states[id].error = error.message; throw error; }
     finally { this.installations.delete(id); this.states[id].installing = false; this.states[id].progress = null; this.changed(); }
     return { installedEngine: id };

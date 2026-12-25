@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -19,16 +20,23 @@ type guardedLinkPage struct {
 	playwright.Page
 	target     string
 	closed     bool
+	currentURL string
+	gotoErr    error
+	gotoOpts   playwright.PageGotoOptions
 	duringGoto func()
 }
 
 func (p *guardedLinkPage) IsClosed() bool { return p.closed }
-func (p *guardedLinkPage) Goto(target string, _ ...playwright.PageGotoOptions) (playwright.Response, error) {
+func (p *guardedLinkPage) URL() string   { return p.currentURL }
+func (p *guardedLinkPage) Goto(target string, options ...playwright.PageGotoOptions) (playwright.Response, error) {
 	if p.duringGoto != nil {
 		p.duringGoto()
 	}
+	if len(options) > 0 {
+		p.gotoOpts = options[0]
+	}
 	p.target = target
-	return nil, nil
+	return nil, p.gotoErr
 }
 func (p *guardedLinkPage) Close(...playwright.PageCloseOptions) error { p.closed = true; return nil }
 func (p *guardedLinkPage) BringToFront() error                        { return nil }
@@ -85,6 +93,34 @@ func TestGuardedLinkRejectsStaleConditionsAndInvalidURLsBeforeCreatingAnyTab(t *
 		if rec.Code < 400 || ctx.calls != 0 {
 			t.Fatalf("invalid/stale link reached context: status=%d", rec.Code)
 		}
+	}
+}
+func TestGuardedLinkCommitsWithoutWaitingForFullLoadAndIgnoresInFlightAbort(t *testing.T) {
+	h, _, ctx := guardedLinkFixture()
+	ctx.page.currentURL = "https://claude.ai/oauth/authorize?code=true"
+	ctx.page.gotoErr = errors.New("page.goto: net::ERR_ABORTED at https://claude.ai/oauth/authorize")
+	body, _ := json.Marshal(map[string]string{"url": "https://claude.ai/oauth/authorize", "instance_id": strings.Repeat("a", 32), "route_digest": strings.Repeat("b", 64)})
+	rec := httptest.NewRecorder()
+	h.openSessionLink(rec, linkRequest(string(body)))
+	if rec.Code != 200 || ctx.page.closed {
+		t.Fatalf("in-flight redirect was treated as failure: status=%d closed=%v", rec.Code, ctx.page.closed)
+	}
+	if ctx.page.gotoOpts.WaitUntil == nil || *ctx.page.gotoOpts.WaitUntil != *playwright.WaitUntilStateCommit {
+		t.Fatal("guarded link did not navigate with commit wait")
+	}
+	if ctx.page.gotoOpts.Timeout == nil || *ctx.page.gotoOpts.Timeout != 20000 {
+		t.Fatal("guarded link navigation timeout mismatch")
+	}
+}
+func TestGuardedLinkClosesPageWhenNavigationNeverLeavesBlank(t *testing.T) {
+	h, _, ctx := guardedLinkFixture()
+	ctx.page.currentURL = "about:blank"
+	ctx.page.gotoErr = errors.New("page.goto: net::ERR_ABORTED at https://example.test")
+	body, _ := json.Marshal(map[string]string{"url": "https://example.test", "instance_id": strings.Repeat("a", 32), "route_digest": strings.Repeat("b", 64)})
+	rec := httptest.NewRecorder()
+	h.openSessionLink(rec, linkRequest(string(body)))
+	if rec.Code != 502 || !ctx.page.closed {
+		t.Fatalf("blank page navigation failure was not cleaned up: status=%d closed=%v", rec.Code, ctx.page.closed)
 	}
 }
 func TestSessionRouteIdentityIsNotIncludedInSessionListing(t *testing.T) {

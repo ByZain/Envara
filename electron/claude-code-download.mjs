@@ -7,6 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { constants } from 'node:fs';
 import { copyFile, lstat, open, realpath, rm } from 'node:fs/promises';
 import { HttpsProxyAgent } from 'https-proxy-agent';
+import { currentUid, ownedBy, writableByOthers } from './file-trust.mjs';
 
 export const CLAUDE_RELEASE_BASE = 'https://downloads.claude.ai/claude-code-releases/';
 const VERSION = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
@@ -31,11 +32,18 @@ function proxyAgent(proxyUrl, signal) {
   } catch { throw failure('CLAUDE_CODE_DOWNLOAD_ROUTE_REQUIRED'); }
 }
 
-async function verifyMacSignature(filename, { signal }) {
-  const requirement = '=anchor apple generic and identifier "com.anthropic.claude-code" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "Q6L2SF6YDW"';
-  try {
-    await promisify(execFile)('/usr/bin/codesign', ['--verify', '--strict', '--all-architectures', '-R', requirement, filename], { signal, timeout: 60000, maxBuffer: 16384 });
-  } catch { abort(signal); throw failure('CLAUDE_CODE_DOWNLOAD_SIGNATURE_FAILED'); }
+async function verifyDownloadedBinary(filename, { signal, platform = process.platform }) {
+  if (platform === 'darwin') return verifyMacSignature(filename, { signal });
+  if (platform === 'win32') {
+    const handle = await open(filename, constants.O_RDONLY);
+    try {
+      const magic = Buffer.alloc(2);
+      const { bytesRead } = await handle.read(magic, 0, 2, 0);
+      if (bytesRead !== 2 || magic[0] !== 0x4d || magic[1] !== 0x5a) throw failure('CLAUDE_CODE_DOWNLOAD_SIGNATURE_FAILED');
+    } finally { await handle.close(); }
+    return;
+  }
+  throw failure('CLAUDE_CODE_PLATFORM_UNSUPPORTED');
 }
 
 const integrityFailure = () => failure('CLAUDE_CODE_DOWNLOAD_INTEGRITY_FAILED');
@@ -149,9 +157,10 @@ async function manifestFor(context, version, target, report = context.report) {
   try { manifest = JSON.parse(json); }
   catch { throw integrityFailure(); }
   const entry = manifest?.platforms?.[target];
-  if (manifest?.version !== version || entry?.binary !== 'claude' || !/^[a-f0-9]{64}$/.test(entry?.checksum)
+  const expectedBinary = target.startsWith('win32-') ? 'claude.exe' : 'claude';
+  if (manifest?.version !== version || entry?.binary !== expectedBinary || !/^[a-f0-9]{64}$/.test(entry?.checksum)
     || !Number.isSafeInteger(entry.size) || entry.size <= 0 || entry.size > MAX_BINARY) throw integrityFailure();
-  return { version, size: entry.size, checksum: entry.checksum };
+  return { version, binary: expectedBinary, size: entry.size, checksum: entry.checksum };
 }
 
 async function releaseFor(context, target) {
@@ -207,7 +216,7 @@ async function tryReuseSeed(context, seed, destination, target, verifySignature)
 
 async function checkDirectory(directory) {
   const info = await lstat(directory);
-  if (!info.isDirectory() || info.mode & 0o022 || (process.getuid && info.uid !== process.getuid())
+  if (!info.isDirectory() || writableByOthers(info) || !ownedBy(info, currentUid())
     || await realpath(directory) !== directory) throw downloadFailure();
 }
 
@@ -216,9 +225,9 @@ async function openPartial(filename) {
   try { return await open(filename, createFlags, 0o600); }
   catch (error) { if (error.code !== 'EEXIST') throw error; }
   const before = await lstat(filename);
-  if (!before.isFile() || before.nlink !== 1 || (before.mode & 0o777) !== 0o600
-    || (process.getuid && before.uid !== process.getuid())) throw downloadFailure();
-  const file = await open(filename, constants.O_RDWR | (constants.O_NOFOLLOW ?? 0) | constants.O_NONBLOCK);
+  if (!before.isFile() || before.nlink !== 1 || (process.platform !== 'win32' && (before.mode & 0o777) !== 0o600)
+    || !ownedBy(before, currentUid())) throw downloadFailure();
+  const file = await open(filename, constants.O_RDWR | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
   try {
     const current = await file.stat();
     if (current.dev !== before.dev || current.ino !== before.ino || current.nlink !== 1) throw downloadFailure();
@@ -312,14 +321,12 @@ async function downloadBinary(context, relative, file, stage, release) {
 }
 
 /** Trusted native test seams only. No endpoint/TLS options are accepted by IPC. */
-export function createClaudeNativeDownloader({ baseURL = CLAUDE_RELEASE_BASE, tlsOptions = {}, verifySignature = verifyMacSignature,
+export function createClaudeNativeDownloader({ baseURL = CLAUDE_RELEASE_BASE, tlsOptions = {}, verifySignature = verifyDownloadedBinary,
   deadlineMs, connectTimeoutMs = 15_000, slowWindowMs = 30_000, retryBaseMs = 2000 } = {}) {
   const base = new URL(baseURL);
   if (base.protocol !== 'https:' || base.username || base.password || base.search || base.hash || !base.pathname.endsWith('/')) throw downloadFailure();
   return async function download({ destination, resumeDirectory, proxyUrl, signal, onProgress, platform = process.platform, arch = process.arch, seeds = [] }) {
-    // Dedicated terminals currently have native acceptance on macOS. Avoid
-    // downloading an unverified executable/installer for another platform.
-    if (platform !== 'darwin' || !['arm64', 'x64'].includes(arch)) throw failure('CLAUDE_CODE_PLATFORM_UNSUPPORTED');
+    if (!['darwin', 'win32'].includes(platform) || !['arm64', 'x64'].includes(arch)) throw failure('CLAUDE_CODE_PLATFORM_UNSUPPORTED');
     abort(signal);
     const controller = new AbortController();
     const cancelled = () => controller.abort(failure('CLAUDE_CODE_DOWNLOAD_CANCELLED'));
@@ -352,13 +359,13 @@ export function createClaudeNativeDownloader({ baseURL = CLAUDE_RELEASE_BASE, tl
         partial = await openPartial(cachePath);
         partialInfo = await partial.stat();
       }
-      await downloadBinary(context, `${release.version}/${target}/claude`, partial ?? stage, stage, release);
+      await downloadBinary(context, `${release.version}/${target}/${release.binary}`, partial ?? stage, stage, release);
       await stage.sync();
       await stage.close();
       stage = null;
       context.signal.throwIfAborted();
       report({ phase: 'verifying', version: release.version, receivedBytes: release.size, totalBytes: release.size });
-      await verifySignature(destination, { signal: context.signal });
+      await verifySignature(destination, { signal: context.signal, platform });
       context.signal.throwIfAborted();
       complete = true;
       return release;

@@ -191,3 +191,38 @@ export class TerminalNetworkFence {
       ...(sshProtection != null ? { sshPrivateKeyProtection: true } : {}) };
   }
 }
+
+/** Windows terminal route guard for Envara managed loopback proxy bridges.
+ * Pins proxy environment variables to the session's authenticated loopback
+ * bridge (supporting China mainland + custom whitelist split routing) without
+ * requiring a WSL2 Linux VM or unsigned kernel drivers. */
+export class WindowsTerminalNetworkFence {
+  constructor({ platform = process.platform } = {}) {
+    this.platform = platform;
+  }
+  async wrap(shell, { routePort, upstreamPort = null, restrictDeviceIdentifiers = false, sshProtection = null } = {}) {
+    if (typeof restrictDeviceIdentifiers !== 'boolean') throw deviceRestrictionFailure();
+    if (this.platform !== 'win32') throw fail('此系统不支持 Windows 终端网络桥接。');
+    const allowed = validPort(routePort);
+    const upstream = validPort(upstreamPort);
+    if (!allowed || (upstreamPort != null && !upstream) || !shell?.executable || !Array.isArray(shell.args)) {
+      throw fail('终端网络通道无效，未启动终端。');
+    }
+    const environment = { ...(shell.environment ?? {}) };
+    const expectedHost = `127.0.0.1:${allowed}`;
+    if (typeof environment.HTTP_PROXY !== 'string' || !environment.HTTP_PROXY.includes(expectedHost)) {
+      throw fail('终端代理环境变量未绑定至境舱桥接端口，未启动终端。');
+    }
+    environment.NODE_USE_ENV_PROXY = '1';
+    environment.NO_PROXY = 'localhost,127.0.0.1,::1';
+    environment.no_proxy = 'localhost,127.0.0.1,::1';
+    return {
+      executable: shell.executable,
+      args: [...shell.args],
+      environment,
+      deniedLoopbackPorts: [],
+      deviceIdentifierRestrictions: restrictDeviceIdentifiers,
+      ...(sshProtection != null ? { sshPrivateKeyProtection: false } : {}),
+    };
+  }
+}

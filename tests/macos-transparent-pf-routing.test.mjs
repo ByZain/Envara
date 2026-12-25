@@ -397,3 +397,100 @@ test('competing global TUN VPN is surfaced in status, blocks pre-launch, and SIG
   const safe = safeNotionTrial({ id: 'app_claude', notionTrial: finished });
   assert.equal(safe?.errorCode, 'APPLICATION_TUN_CONFLICT');
 });
+
+test('TransparentTunRootDaemon pushes set-direct-rules before add-gid and supports live updates', async () => {
+  const routerMessages = [];
+  const ops = [];
+
+  const fakeSpawn = (cmd, args) => {
+    const child = new EventEmitter();
+    child.pid = cmd === '/fake/EnvaraTunRouter' ? 60001 : 60002;
+    child.exitCode = null;
+    child.signalCode = null;
+    child.killed = false;
+    child.kill = sig => {
+      child.killed = true;
+      child.signalCode = sig;
+      child.emit('exit', null, sig);
+      child.emit('close', null, sig);
+    };
+
+    if (cmd === '/fake/EnvaraTunRouter') {
+      child.stdin = new PassThrough();
+      child.stdout = new PassThrough();
+      let buf = '';
+      child.stdin.on('data', chunk => {
+        buf += chunk.toString('utf8');
+        let idx;
+        while ((idx = buf.indexOf('\n')) >= 0) {
+          const line = buf.slice(0, idx).trim();
+          buf = buf.slice(idx + 1);
+          if (!line) continue;
+          const msg = JSON.parse(line);
+          routerMessages.push(msg);
+          ops.push(msg.op);
+          child.stdout.write(`${JSON.stringify({ type: 'reply', id: msg.id, ok: true, result: { ok: true } })}\n`);
+          if (msg.op === 'shutdown') {
+            child.exitCode = 0;
+            child.emit('exit', 0, null);
+            child.emit('close', 0, null);
+          }
+        }
+      });
+      queueMicrotask(() => {
+        child.stdout.write(`${JSON.stringify({ type: 'ready', utun: 'utun14', defaultIf: 'en0' })}\n`);
+      });
+    } else {
+      ops.push(`spawn:${args[0]}`);
+    }
+    return child;
+  };
+
+  const fakeRun = async (file, args) => {
+    if (file === '/usr/bin/dscl') return { ok: true, code: 0, stdout: 'staff 20\n', stderr: '' };
+    if (args[0] === '--kill-gid') return { ok: true, code: 0, stdout: JSON.stringify({ count: 0 }), stderr: '' };
+    return { ok: true, code: 0, stdout: '', stderr: '' };
+  };
+
+  const daemon = new TransparentTunRootDaemon('/fake/EnvaraTransparentPF', {
+    spawn: fakeSpawn,
+    run: fakeRun,
+    emit: () => {},
+    defaultTunRouter: '/fake/EnvaraTunRouter',
+  });
+
+  const initialRules = {
+    chinaEnabled: true,
+    cidrs: ['114.114.114.0/24'],
+    domains: ['baidu.com'],
+    customHosts: ['corp.internal'],
+  };
+
+  await daemon.handleStart({
+    runId: 'run-direct-1',
+    uid: 501,
+    cwd: '/tmp',
+    executable: '/usr/bin/sandbox-exec',
+    args: ['-p', '(version 1)(allow default)', '/Applications/Claude.app/Contents/MacOS/Claude'],
+    env: { HOME: '/tmp/home' },
+    tunRouterPath: '/fake/EnvaraTunRouter',
+    route: { host: '127.0.0.1', port: 10808, username: 'u', password: 'p' },
+    directRules: initialRules,
+  });
+
+  assert.deepEqual(ops, ['set-direct-rules', 'add-gid', 'spawn:--spawn-gid']);
+  assert.deepEqual(routerMessages[0].directRules, initialRules);
+
+  const updatedRules = {
+    chinaEnabled: true,
+    cidrs: ['114.114.114.0/24', '223.5.5.0/24'],
+    domains: ['baidu.com', 'qq.com'],
+    customHosts: ['corp.internal', '10.8.0.1'],
+  };
+  await daemon.handleSetDirectRules(updatedRules);
+  assert.equal(routerMessages[routerMessages.length - 1].op, 'set-direct-rules');
+  assert.deepEqual(routerMessages[routerMessages.length - 1].directRules, updatedRules);
+
+  await daemon.cleanupRun('run-direct-1', 'stopped', null, { notify: false });
+});
+

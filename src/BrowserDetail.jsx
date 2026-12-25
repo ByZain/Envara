@@ -4,7 +4,7 @@ import { api } from "./client.js";
 import { savedNetworkPresentation } from "./network-flow-state.mjs";
 import { browserSessionControls } from "./browser-session-state.mjs";
 import { browserExportActive } from "./environment-transfer-ui.mjs";
-import { Status, Button, IconButton } from "./workspace-ui.jsx";
+import { Status, Button, IconButton, Notice } from "./workspace-ui.jsx";
 import { allows, platforms } from "./workspace-profile.mjs";
 import { profileDimensions, networkPlace, bytes, relativeTime } from "./workspace-display.mjs";
 import { useI18n } from "./i18n.jsx";
@@ -41,9 +41,9 @@ export function BrowserDetail({
         name: profile.name
       })} /> : <div className="preview-placeholder"><Browsers size={34} weight="duotone" /><strong>{t(running ? "会话正在运行" : starting ? "正在启动浏览器" : "浏览器待启动")}</strong></div>}</div>
     <div className="session-controls"><Button className="primary session-primary" icon={ActionIcon} disabled={controls.primaryDisabled || !actionHandler} onClick={actionHandler}>{t(controls.detailLabel)}</Button><IconButton icon={Stop} label="停止浏览器" disabled={controls.stopDisabled || !onStop} onClick={onStop} /></div>
-    {profile.lastError && <div className="detail-error"><WarningCircle size={17} /><span>{t(profile.lastError)}</span></div>}
-    {profile.networkRestartRequired && running && <div className="detail-error network-notice"><ArrowsClockwise size={17} /><span>{t("网络出口已变化，重启浏览器后时区、语言和地理位置才会更新。")}</span></div>}
-    {profile.networkLastError && <div className="detail-error network-warning"><GlobeHemisphereWest size={17} /><span>{t(profile.networkLastError)}</span></div>}
+    {profile.lastError && <Notice tone="danger" compact className="detail-notice">{t(profile.lastError)}</Notice>}
+    {profile.networkRestartRequired && running && <Notice tone="warning" compact icon={ArrowsClockwise} className="detail-notice">{t("网络出口已变化，重启浏览器后时区、语言和地理位置才会更新。")}</Notice>}
+    {profile.networkLastError && <Notice tone="warning" compact icon={GlobeHemisphereWest} className="detail-notice">{t(profile.networkLastError)}</Notice>}
     <dl className="detail-properties">
       <div><dt>{t("网络出口")}</dt><dd>{proxy?.name || t("本机网络")}</dd></div>
       <div><dt>{t("指纹平台")}</dt><dd>{allows(runtime, "platform") ? platforms[profile.platform] || t("内核默认") : t("本机平台")}</dd></div>

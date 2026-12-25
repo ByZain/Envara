@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { readdir, lstat, rm } from 'node:fs/promises';
 import { pfAttachEnvironmentId } from '../native/macos-pf-routing/policy.mjs';
+import { currentUid, ownedBy } from './file-trust.mjs';
 
 export const ATTACHED_APPLICATION_DATA_ROOT = '/Library/PrivilegedHelperTools/io.envara.pf-app-data';
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -13,7 +14,7 @@ export const REGENERABLE_CACHE_ENTRIES = Object.freeze(['Cache', 'Code Cache', '
   'GraphiteDawnCache', 'GrShaderCache', 'ShaderCache', 'Crashpad', 'component_crx_cache',
   'extensions_crx_cache', 'Shared Dictionary']);
 
-const owned = (info, uid) => info.isDirectory() && !info.isSymbolicLink() && info.uid === uid;
+const owned = (info, uid) => info.isDirectory() && !info.isSymbolicLink() && ownedBy(info, uid);
 const notCleared = (erased = [], incomplete = []) => Object.assign(new Error('应用数据没有全部清除，请退出这个软件后重试。'),
   { code: 'APPLICATION_DATA_NOT_CLEARED', erased, incomplete });
 // The production layout is root-owned; fixture layouts belong to the user.
@@ -24,7 +25,7 @@ async function safeLayout(root, components, { uid, fs, strict = false }) {
     if (component) target = path.join(target, component);
     try {
       const info = await fs.lstat(target);
-      if (!info.isDirectory() || info.isSymbolicLink() || (info.uid !== 0 && info.uid !== uid)) {
+      if (!info.isDirectory() || info.isSymbolicLink() || (uid != null && info.uid !== 0 && info.uid !== uid)) {
         if (strict) throw notCleared();
         return null;
       }
@@ -73,14 +74,14 @@ async function treeBytes(target, fs, budget = { entries: TREE_ENTRY_BUDGET }, vi
  * the five fixed user-owned directories are touched; the root-owned layout above
  * them stays. A folder that is not empty afterwards is reported, not cleared. */
 export async function eraseAttachedApplicationData(profileId, { registrationId = null, root = ATTACHED_APPLICATION_DATA_ROOT,
-  uid = process.getuid?.(), platform = process.platform, fs = defaultFs } = {}) {
-  if (platform !== 'darwin' || typeof profileId !== 'string' || !profileId) return [];
-  return eraseEnvironmentData(pfAttachEnvironmentId(profileId), { registrationId, root, uid, platform, fs });
+  uid = currentUid(), platform = process.platform, fs = defaultFs } = {}) {
+  if (!['darwin', 'win32'].includes(platform) || typeof profileId !== 'string' || !profileId) return [];
+  return eraseEnvironmentData(pfAttachEnvironmentId(profileId), { registrationId, root, uid: platform === 'win32' ? undefined : uid, platform, fs });
 }
 export async function eraseEnvironmentData(environmentId, { registrationId = null, root = ATTACHED_APPLICATION_DATA_ROOT,
-  uid = process.getuid?.(), platform = process.platform, fs = defaultFs } = {}) {
-  if (platform !== 'darwin' || !UUID.test(environmentId ?? '')) return [];
-  const options = { root, uid, fs }, erased = [], incomplete = [];
+  uid = currentUid(), platform = process.platform, fs = defaultFs } = {}) {
+  if (!['darwin', 'win32'].includes(platform) || !UUID.test(environmentId ?? '')) return [];
+  const options = { root, uid: platform === 'win32' ? undefined : uid, fs }, erased = [], incomplete = [];
   const environment = await safeLayout(root, [environmentId], { ...options, strict: true });
   if (!environment) return erased;
   let registrations;
@@ -112,9 +113,9 @@ export async function eraseEnvironmentData(environmentId, { registrationId = nul
  * environment, at the data root, its default profile and every partition.
  * Returns the bytes freed. Never called while that application runs. */
 export async function pruneAttachedApplicationCache({ environmentId, registrationId, root = ATTACHED_APPLICATION_DATA_ROOT,
-  uid = process.getuid?.(), platform = process.platform, fs = defaultFs } = {}) {
-  if (platform !== 'darwin') return 0;
-  const { leaves, unsafe } = await applicationDataLeaves(environmentId, registrationId, { root, uid, fs });
+  uid = currentUid(), platform = process.platform, fs = defaultFs } = {}) {
+  if (!['darwin', 'win32'].includes(platform)) return 0;
+  const { leaves, unsafe } = await applicationDataLeaves(environmentId, registrationId, { root, uid: platform === 'win32' ? undefined : uid, fs });
   if (unsafe) return 0;
   const leaf = leaves.find(item => item.name === 'UserData')?.path;
   // Never prune Home, Temp or Extensions, nor unknown entries in Cache.
@@ -134,7 +135,7 @@ export async function pruneAttachedApplicationCache({ environmentId, registratio
   for (const container of containers) for (const name of REGENERABLE_CACHE_ENTRIES) {
     const target = path.join(container, name);
     let info; try { info = await fs.lstat(target); } catch { continue; }
-    if (info.isSymbolicLink() || info.uid !== uid) continue;
+    if (info.isSymbolicLink() || (uid != null && info.uid !== uid)) continue;
     const bytes = await treeBytes(target, fs);
     try { await fs.rm(target, { recursive: true, force: true }); freed += bytes; } catch {}
   }
@@ -144,11 +145,11 @@ export async function pruneAttachedApplicationCache({ environmentId, registratio
 /** Every application's existing user-owned data directories, with their total
  * allocated size and the last
  * time anything at its top level changed. Read-only. */
-export async function attachedApplicationDataInventory({ root = ATTACHED_APPLICATION_DATA_ROOT, uid = process.getuid?.(),
+export async function attachedApplicationDataInventory({ root = ATTACHED_APPLICATION_DATA_ROOT, uid = currentUid(),
   platform = process.platform, fs = defaultFs } = {}) {
-  if (platform !== 'darwin') return [];
+  if (!['darwin', 'win32'].includes(platform)) return [];
   const items = [];
-  const options = { root, uid, fs };
+  const options = { root, uid: platform === 'win32' ? undefined : uid, fs };
   if (!await safeLayout(root, [], options)) return items;
   for (const environmentId of (await fs.readdir(root).catch(() => [])).filter(name => UUID.test(name)).sort()) {
     const environment = await safeLayout(root, [environmentId], options);
