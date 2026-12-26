@@ -227,7 +227,9 @@ test('WindowsTransparentTunRouting attaches suspended process to Job before resu
   const root = await mkdtemp(path.join(os.tmpdir(), 'envara-win-tun-route-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const routerBin = path.join(root, 'EnvaraWinTunRouter.exe');
+  const hookDll = path.join(root, 'EnvaraPrivacyHook.dll');
   await writeFile(routerBin, 'stub');
+  await writeFile(hookDll, 'hook');
 
   const appDir = path.join(root, 'Claude');
   await mkdir(path.join(appDir, 'resources'), { recursive: true });
@@ -260,6 +262,8 @@ test('WindowsTransparentTunRouting attaches suspended process to Job before resu
   const routing = new WindowsTransparentTunRouting({
     dataRoot: path.join(root, 'data'),
     tunRouterPath: routerBin,
+    privacyHookDllPath: hookDll,
+    getLinkPipeConfig: () => ({ pipePath: '\\\\.\\pipe\\envara-link-route-test', token: 'c'.repeat(64) }),
     inspectApplication: async p => ({ path: p, executablePath: p, identity: 'path:' + 'a'.repeat(64), name: 'Claude' }),
     verifyUpstream: async () => { steps.push('verify-socks'); },
     checkTunConflict: async () => ({ conflict: false }),
@@ -267,7 +271,9 @@ test('WindowsTransparentTunRouting attaches suspended process to Job before resu
     daemonClient: fakeDaemon,
   });
 
-  routing.spawnSuspendedProcess = () => {
+  let spawnRequest = null;
+  routing.spawnSuspendedProcess = request => {
+    spawnRequest = request;
     steps.push('spawn-suspended');
     return {
       spawned: Promise.resolve({ pid: 4242, creationTime: '133700000000000000' }),
@@ -308,6 +314,7 @@ test('WindowsTransparentTunRouting attaches suspended process to Job before resu
   assert.equal(routing.activeUtun, null);
   assert.deepEqual(steps.slice(0, 5), ['verify-socks', 'daemon-connect', 'spawn-suspended', 'daemon:attach-session', 'resume']);
   assert.ok(steps.includes('daemon:stop-session'));
+  assert.equal(spawnRequest.privacyHookDll, hookDll);
 });
 
 test('WindowsTransparentTunRouting snapshot clears stale active and uncertain cleanup after the daemon exits', async t => {
@@ -315,7 +322,9 @@ test('WindowsTransparentTunRouting snapshot clears stale active and uncertain cl
   const root = await mkdtemp(path.join(os.tmpdir(), 'envara-win-tun-snapshot-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const routerBin = path.join(root, 'EnvaraWinTunRouter.exe');
+  const hookDll = path.join(root, 'EnvaraPrivacyHook.dll');
   await writeFile(routerBin, 'stub');
+  await writeFile(hookDll, 'hook');
 
   const appDir = path.join(root, 'Claude');
   await mkdir(path.join(appDir, 'resources'), { recursive: true });
@@ -339,6 +348,8 @@ test('WindowsTransparentTunRouting snapshot clears stale active and uncertain cl
   const routing = new WindowsTransparentTunRouting({
     dataRoot: path.join(root, 'data'),
     tunRouterPath: routerBin,
+    privacyHookDllPath: hookDll,
+    getLinkPipeConfig: () => ({ pipePath: '\\\\.\\pipe\\envara-link-snapshot-test', token: 'c'.repeat(64) }),
     inspectApplication: async p => ({ path: p, executablePath: p, identity: 'path:' + 'c'.repeat(64), name: 'Claude' }),
     verifyUpstream: async () => {},
     checkTunConflict: async () => ({ conflict: false }),
@@ -475,6 +486,7 @@ test('WindowsTransparentTunRouting activates EnvaraPrivacyHook.dll for attached-
     dataRoot: path.join(root, 'data'),
     tunRouterPath: routerBin,
     privacyHookDllPath: hookDll,
+    getLinkPipeConfig: () => ({ pipePath: '\\\\.\\pipe\\envara-link-hook-test', token: 'c'.repeat(64) }),
     inspectApplication: async p => ({ path: p, executablePath: p, identity: 'path:' + 'a'.repeat(64), name: 'Claude' }),
     verifyUpstream: async () => {},
     checkTunConflict: async () => ({ conflict: false }),
@@ -688,7 +700,9 @@ test('WindowsTransparentTunRouting.beginShutdown wakes running attached app so A
   const root = await mkdtemp(path.join(os.tmpdir(), 'envara-win-begin-shutdown-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const routerBin = path.join(root, 'EnvaraWinTunRouter.exe');
+  const hookDll = path.join(root, 'EnvaraPrivacyHook.dll');
   await writeFile(routerBin, 'stub');
+  await writeFile(hookDll, 'hook');
   const appDir = path.join(root, 'Claude');
   await mkdir(path.join(appDir, 'resources'), { recursive: true });
   const appExe = path.join(appDir, 'claude.exe');
@@ -713,6 +727,8 @@ test('WindowsTransparentTunRouting.beginShutdown wakes running attached app so A
   const routing = new WindowsTransparentTunRouting({
     dataRoot: path.join(root, 'data'),
     tunRouterPath: routerBin,
+    privacyHookDllPath: hookDll,
+    getLinkPipeConfig: () => ({ pipePath: '\\\\.\\pipe\\envara-link-shutdown-test', token: 'c'.repeat(64) }),
     daemonClient: fakeDaemon,
     inspectApplication: async p => ({ path: p, executablePath: p, identity: 'path:' + 'c'.repeat(64), name: 'Claude' }),
     verifyUpstream: async () => {},
@@ -985,4 +1001,246 @@ test('deliverProtocolCallback relays a protocol link into the running app job wi
   await routing.stopControlledNotionTrial({ applicationId: 'app_relay' });
   appExitedResolve?.({ kind: 'ended', cleaned: true, reason: 'stopped' });
   await runPromise;
+});
+
+function fakeProtocolChild(respond) {
+  const requests = [];
+  const stdout = new Readable({ read() {} });
+  let closeHandler = null;
+  let errorHandler = null;
+  const child = {
+    stdin: {
+      on() {},
+      write(line) {
+        const request = JSON.parse(line.trim());
+        requests.push(request);
+        const reply = respond(request);
+        if (reply) stdout.push(`${JSON.stringify(reply)}\n`);
+        return true;
+      },
+      end() {},
+    },
+    stdout,
+    once(event, handler) {
+      if (event === 'close') closeHandler = handler;
+      else if (event === 'error') errorHandler = handler;
+      return child;
+    },
+    emitClose() {
+      stdout.push(null);
+      closeHandler?.();
+    },
+    emitError(error) {
+      errorHandler?.(error);
+    },
+  };
+  return { child, requests };
+}
+
+async function makeWindowsLaunchRouting(t, {
+  getLinkPipeConfig = () => ({ pipePath: '\\\\.\\pipe\\envara-link-launch-test', token: 'f'.repeat(64) }),
+  respond = () => null,
+} = {}) {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'envara-win-launch-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const hookDll = path.join(root, 'EnvaraPrivacyHook.dll');
+  const appExe = path.join(root, 'claude.exe');
+  await writeFile(hookDll, 'hook');
+  await writeFile(appExe, makeMinimalPE(2));
+  const daemonRequests = [];
+  const fakeDaemon = {
+    utun: '',
+    dnsPipe: '\\\\.\\pipe\\envara-wintun-test-dns',
+    token: 'b'.repeat(64),
+    isAlive: () => true,
+    ensureConnected: async () => ({ utun: 'EnvaraAttachTun' }),
+    request: async payload => {
+      daemonRequests.push(payload);
+      if (payload.op === 'attach-session') return { ok: true, utun: 'EnvaraAttachTun' };
+      if (payload.op === 'stop-session') return { ok: true, cleaned: true };
+      return { ok: true };
+    },
+    close: async () => {},
+  };
+  const spawnCalls = [];
+  const routing = new WindowsTransparentTunRouting({
+    dataRoot: path.join(root, 'data'),
+    tunRouterPath: path.join(root, 'EnvaraWinTunRouter.exe'),
+    privacyHookDllPath: hookDll,
+    getLinkPipeConfig,
+    inspectApplication: async p => ({ path: p, executablePath: p, identity: 'path:' + 'a'.repeat(64), name: 'Claude' }),
+    inspectCompatibility: async () => ({ supported: true, adapter: 'chromium-front' }),
+    verifyUpstream: async () => {},
+    checkTunConflict: async () => ({ conflict: false }),
+    exec: (_file, _args, _opts, cb) => cb(null, ''),
+    daemonClient: fakeDaemon,
+    spawn: () => {
+      const index = spawnCalls.length;
+      const fake = fakeProtocolChild(request => respond(request, index));
+      spawnCalls.push(fake);
+      return fake.child;
+    },
+  });
+  routing.controlledNotionTrialAvailability = async () => ({ controlledNotionTrialAvailable: true, errorCode: null });
+  const application = { id: 'app_launch', profileId: 'prof_1', path: appExe, executablePath: appExe, identity: 'path:' + 'a'.repeat(64), name: 'Claude', args: [] };
+  const context = {
+    profileId: 'prof_1',
+    timezone: 'UTC',
+    network: { ok: true, ip: '203.0.113.10' },
+    proxyEndpoint: { protocol: 'socks5', host: '127.0.0.1', port: 10808, username: 'u', password: 'p' },
+  };
+  return { root, hookDll, appExe, routing, daemonRequests, spawnCalls, application, context };
+}
+
+const launchOK = request => request.op === 'resume'
+  ? { type: 'resumed', ok: true, hookInjected: true }
+  : { type: 'spawned', pid: 4242, creationTime: '133700000000000000' };
+
+test('spawnSuspendedProcess fails closed unless the native helper confirms hookInjected', async () => {
+  const makeRouting = respond => {
+    const fake = fakeProtocolChild(respond);
+    const routing = new WindowsTransparentTunRouting({
+      dataRoot: path.join(os.tmpdir(), 'envara-win-spawn-hook-confirmation'),
+      tunRouterPath: 'C:\\Envara\\EnvaraWinTunRouter.exe',
+      spawn: () => fake.child,
+    });
+    return { routing, fake };
+  };
+  const hookArgs = {
+    executablePath: 'C:\\Apps\\Claude\\claude.exe',
+    args: [],
+    cwd: 'C:\\Users\\envara',
+    env: {},
+    privacyHookDll: 'C:\\Envara\\EnvaraPrivacyHook.dll',
+  };
+
+  {
+    const { routing } = makeRouting(request => request.op === 'resume'
+      ? { type: 'resumed', ok: false, code: 'PRIVACY_HOOK_INJECTION_FAILED', hookInjected: false, hookError: 'QueueUserAPC failed' }
+      : { type: 'spawned', pid: 4242, creationTime: '133700000000000000' });
+    const spawner = routing.spawnSuspendedProcess(hookArgs);
+    await assert.rejects(() => spawner.resume(), error =>
+      error.code === 'APPLICATION_PRIVACY_HOOK_UNAVAILABLE' &&
+      /没有启动/.test(error.message) &&
+      error.nativeCode === 'PRIVACY_HOOK_INJECTION_FAILED');
+    spawner.close();
+  }
+
+  {
+    const { routing } = makeRouting(request => request.op === 'resume' ? { type: 'resumed', ok: true } : null);
+    const spawner = routing.spawnSuspendedProcess(hookArgs);
+    await assert.rejects(() => spawner.resume(), error => error.code === 'APPLICATION_PRIVACY_HOOK_UNAVAILABLE');
+    spawner.close();
+  }
+
+  {
+    const { routing } = makeRouting(request => request.op === 'resume' ? { type: 'resumed', ok: true, hookInjected: true } : null);
+    const spawner = routing.spawnSuspendedProcess(hookArgs);
+    await spawner.resume();
+    spawner.close();
+  }
+
+  {
+    const { routing } = makeRouting(request => request.op === 'resume' ? { type: 'resumed', ok: true } : null);
+    const spawner = routing.spawnSuspendedProcess({ ...hookArgs, privacyHookDll: undefined });
+    await spawner.resume();
+    spawner.close();
+  }
+
+  {
+    const { routing, fake } = makeRouting(() => null);
+    const spawner = routing.spawnSuspendedProcess(hookArgs);
+    const spawnedSettled = spawner.spawned.catch(() => {});
+    fake.child.emitClose();
+    await spawnedSettled;
+    await assert.rejects(() => spawner.resume(), error => error.code === 'APPLICATION_PRIVACY_HOOK_UNAVAILABLE');
+  }
+});
+
+test('Windows launch refuses when the privacy hook DLL or link pipe is unavailable', async t => {
+  for (const breakRuntime of [
+    fixture => { fixture.routing.privacyHookDllPath = path.join(fixture.root, 'missing.dll'); },
+    fixture => { fixture.routing.privacyHookDllPath = null; },
+    fixture => { fixture.routing.getLinkPipeConfig = () => null; },
+  ]) {
+    const fixture = await makeWindowsLaunchRouting(t, { respond: launchOK });
+    breakRuntime(fixture);
+    await assert.rejects(
+      () => fixture.routing.controlledNotionTrial({ activationAuthorized: true, application: fixture.application, context: fixture.context }),
+      error => error.code === 'APPLICATION_LINK_PIPE_UNAVAILABLE' && /没有启动/.test(error.message),
+    );
+    const snapshot = fixture.routing.controlledNotionTrialSnapshot({ applicationId: fixture.application.id });
+    assert.equal(snapshot.phase, 'failed');
+    assert.equal(snapshot.errorCode, 'APPLICATION_LINK_PIPE_UNAVAILABLE');
+    assert.equal(snapshot.active, false);
+    assert.equal(snapshot.cleanupComplete, true);
+    assert.equal(snapshot.cleanupUncertain, false);
+    assert.equal(fixture.spawnCalls.length, 0);
+    await fixture.routing.housekeeping?.catch(() => {});
+  }
+});
+
+test('Windows launch refuses and cleans up when hookInjected is not confirmed', async t => {
+  const fixture = await makeWindowsLaunchRouting(t, {
+    respond: request => request.op === 'resume'
+      ? { type: 'resumed', ok: false, code: 'PRIVACY_HOOK_LOAD_TIMEOUT', hookInjected: false, hookError: 'DLL not loaded' }
+      : { type: 'spawned', pid: 4242, creationTime: '133700000000000000' },
+  });
+  await assert.rejects(
+    () => fixture.routing.controlledNotionTrial({ activationAuthorized: true, application: fixture.application, context: fixture.context }),
+    error => error.code === 'APPLICATION_PRIVACY_HOOK_UNAVAILABLE' && /没有启动/.test(error.message),
+  );
+  const snapshot = fixture.routing.controlledNotionTrialSnapshot({ applicationId: fixture.application.id });
+  assert.equal(snapshot.phase, 'failed');
+  assert.equal(snapshot.errorCode, 'APPLICATION_PRIVACY_HOOK_UNAVAILABLE');
+  assert.equal(snapshot.active, false);
+  assert.equal(snapshot.resumed, false);
+  assert.equal(snapshot.cleanupComplete, true);
+  assert.equal(snapshot.cleanupUncertain, false);
+  assert.ok(fixture.daemonRequests.some(request => request.op === 'attach-session'));
+  assert.ok(fixture.daemonRequests.some(request => request.op === 'stop-session'));
+  assert.ok(fixture.spawnCalls[0].requests.some(request => request.op === 'kill'));
+  await fixture.routing.housekeeping?.catch(() => {});
+});
+
+test('deliverProtocolCallback applies the same hook and link-pipe checks to the relay process', async t => {
+  const fixture = await makeWindowsLaunchRouting(t, {
+    respond: (request, spawnIndex) => {
+      if (spawnIndex === 0) return launchOK(request);
+      return request.op === 'resume'
+        ? { type: 'resumed', ok: false, code: 'PRIVACY_HOOK_INJECTION_FAILED', hookInjected: false, hookError: 'QueueUserAPC failed' }
+        : { type: 'spawned', pid: 4501, creationTime: '133700000000000001' };
+    },
+  });
+  const runPromise = fixture.routing.controlledNotionTrial({
+    activationAuthorized: true,
+    application: fixture.application,
+    context: fixture.context,
+  });
+  for (let i = 0; i < 40 && fixture.routing.controlledNotionTrialSnapshot({ applicationId: fixture.application.id }).phase !== 'running'; i++) {
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.equal(fixture.routing.controlledNotionTrialSnapshot({ applicationId: fixture.application.id }).phase, 'running');
+
+  await assert.rejects(
+    () => fixture.routing.deliverProtocolCallback({ url: 'claude://auth/callback?code=abc' }),
+    error => error.code === 'APPLICATION_PRIVACY_HOOK_UNAVAILABLE' && /没有启动/.test(error.message),
+  );
+  assert.equal(fixture.spawnCalls.length, 2);
+  const relay = fixture.spawnCalls[1];
+  assert.ok(relay.requests.some(request => request.op === 'resume'));
+  assert.ok(relay.requests.some(request => request.op === 'kill'));
+  assert.ok(relay.requests[0].privacyHookDll);
+  assert.ok(fixture.daemonRequests.some(request => request.op === 'attach-pid'));
+
+  fixture.routing.getLinkPipeConfig = () => null;
+  await assert.rejects(
+    () => fixture.routing.deliverProtocolCallback({ applicationId: fixture.application.id, url: 'claude://auth/callback?code=def' }),
+    error => error.code === 'APPLICATION_LINK_PIPE_UNAVAILABLE' && /没有启动/.test(error.message),
+  );
+  assert.equal(fixture.spawnCalls.length, 2);
+
+  await fixture.routing.stopControlledNotionTrial({ applicationId: fixture.application.id });
+  await runPromise;
+  await fixture.routing.housekeeping?.catch(() => {});
 });
