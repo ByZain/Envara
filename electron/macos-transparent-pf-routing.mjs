@@ -26,7 +26,7 @@ export const MACOS_TRANSPARENT_PF_BACKEND = 'transparent-pf';
 const SANDBOX_EXEC = '/usr/bin/sandbox-exec';
 const VSCODE_BUNDLE_IDS = new Set(['com.microsoft.VSCode', 'com.microsoft.VSCodeInsiders']);
 const LAST_STATE_BY_APP_LIMIT = 64;
-const FALLBACK_TRANSPARENT_LOCALE = { bcp47: 'en-US', underscore: 'en_US' };
+const FALLBACK_TRANSPARENT_LOCALE = { bcp47: 'en-US', appleLocale: 'en_US', posixLocale: 'en_US.UTF-8' };
 const TRANSPARENT_LOCALE_PATTERN = /^[A-Za-z]{2,3}(?:-[A-Za-z]{4})?(?:-(?:[A-Za-z]{2}|\d{3}))?$/;
 
 const safeId = value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,160}$/.test(value);
@@ -40,14 +40,22 @@ function normalizeTransparentLocale(locale) {
   const candidate = locale.trim().replaceAll('_', '-');
   if (!TRANSPARENT_LOCALE_PATTERN.test(candidate)) return FALLBACK_TRANSPARENT_LOCALE;
   const [language, ...subtags] = candidate.split('-');
-  const canonical = [language.toLowerCase()];
+  const langLower = language.toLowerCase();
+  const canonical = [langLower];
+  let region = null;
   for (const subtag of subtags) {
-    canonical.push(subtag.length === 4
-      ? `${subtag[0].toUpperCase()}${subtag.slice(1).toLowerCase()}`
-      : subtag.toUpperCase());
+    if (subtag.length === 4) {
+      canonical.push(`${subtag[0].toUpperCase()}${subtag.slice(1).toLowerCase()}`);
+    } else {
+      const upper = subtag.toUpperCase();
+      canonical.push(upper);
+      if (/^[A-Z]{2}$/.test(upper)) region = upper;
+    }
   }
   const bcp47 = canonical.join('-');
-  return { bcp47, underscore: bcp47.replaceAll('-', '_') };
+  const appleLocale = bcp47.replaceAll('-', '_');
+  const posixLocale = region ? `${langLower}_${region}.UTF-8` : FALLBACK_TRANSPARENT_LOCALE.posixLocale;
+  return { bcp47, appleLocale, posixLocale };
 }
 
 export function buildTransparentPrivacySeatbeltProfile() {
@@ -86,7 +94,7 @@ export function buildTransparentPrivacySeatbeltProfile() {
 export function buildTransparentAppLaunchArguments({ executablePath, bundleIdentifier, paths, locale = null }) {
   const isVSCode = VSCODE_BUNDLE_IDS.has(bundleIdentifier);
   const userDataDir = isVSCode ? paths.userDataAlias : paths.userData;
-  const { bcp47, underscore } = normalizeTransparentLocale(locale);
+  const { bcp47, appleLocale } = normalizeTransparentLocale(locale);
   const args = [
     '-p',
     buildTransparentPrivacySeatbeltProfile(),
@@ -101,7 +109,7 @@ export function buildTransparentAppLaunchArguments({ executablePath, bundleIdent
     '--disable-quic',
     '--deny-permission-prompts',
     '-AppleLanguages', `(${bcp47})`,
-    '-AppleLocale', underscore,
+    '-AppleLocale', appleLocale,
   ];
   if (isVSCode) {
     args.push(`--extensions-dir=${paths.extensions}`, `--shared-data-dir=${paths.sharedData}`);
@@ -110,8 +118,7 @@ export function buildTransparentAppLaunchArguments({ executablePath, bundleIdent
 }
 
 export function buildTransparentAppEnvironment({ paths, timezone, locale, profileId, applicationId, username }) {
-  const { underscore } = normalizeTransparentLocale(locale);
-  const posixLocale = `${underscore}.UTF-8`;
+  const { posixLocale } = normalizeTransparentLocale(locale);
   return {
     HOME: paths.home,
     USER: username,

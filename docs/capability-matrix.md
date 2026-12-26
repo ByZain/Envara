@@ -1,8 +1,8 @@
-# Envara 1.1.3 能力矩阵
+# Envara 1.3.3 能力矩阵
 
-当前发布目标为 **macOS Apple Silicon（arm64）**。下表区分源码能力、桌面入口和验收边界，不表示所有 provider、网站或原生软件都已逐项通过。
+当前发布目标为 **Windows x64** 与 **macOS Apple Silicon（arm64）**。下表区分源码能力、桌面入口和验收边界，不表示所有 provider、网站或原生软件都已逐项通过。
 
-本文描述 Envara 1.1.3，包括完整终端工作区、独立 SSH 配置页、持久终端入口、Claude MCP 配置发现，以及按连接保存 SSH 路线与首次指纹确认。1.1.3 将终端查询应答保留在会话中，页面隐藏或关闭后仍可处理，多窗口与画面恢复不会重复应答。各版本实测范围记录在[验证说明](verification.md)中，下表不替代对应的验收记录。
+本文描述 Envara 1.3.3，涵盖双平台用户态透明路由（Windows Wintun + Job Object + WFP + `EnvaraPrivacyHook.dll`；macOS 零 PF `EnvaraTunRouter` + Seatbelt）、中国大陆智能分流与规则验证、附加软件严格代理模式、原生终端与 Claude Code 工作区、独立 SSH 配置页，以及面向 24/7 长期挂机的资源收敛与防泄漏机制。各版本实测范围记录在[验证说明](verification.md)中，下表不替代对应的验收记录。
 
 ## 与固定 BrowseForge 基线的关系
 
@@ -24,9 +24,10 @@ Envara 纳入 BrowseForge **v2.1.15 / `fa9e0bb670e749706a9c8f2d4095333347d6c521`
 | 原生终端 | 无应用内 PTY 产品流程 | 目录选择、独立配置/历史、拖高/放大/独立窗、独立进程复制；终端查询由每个会话统一应答，不依赖视图可见性，键盘输入仍只发往当前活动终端。普通与 Claude 终端自动保存具名入口，运行中切回原会话，结束后按原上下文打开空闲 shell，不重放命令；移除入口不结束进程或删除账号资料 |
 | SSH 连接 | 无桌面受控密钥授权流程 | 为每条保存连接显式选择本机或已配置环境路线；经该路线读取首次主机指纹，用户核对确认后将信任保存在应用内，不写宿主 known_hosts。普通终端、Claude 和复制会话沿用保存路线；缺少路线的旧记录继续走本机，服从已有 VPN/TUN。所选环境缺失、路线改变、授权不可用或连接失败时拒绝，不切换路线。未保存目标仍走终端所属环境代理，不借用保存连接的授权或其他环境路线。密码仅在主进程内存保留至退出，私钥通过独立受限 agent 使用；均无定时授权到期。保留别名、会话发现及端口/用户/TTY/日志参数白名单，未集成 scp/sftp、-i、跳板或端口转发。私钥要求 OpenSSH ≥ 8.9、0600 未加密文件及对应公钥；修改连接后需新建会话。详见[连接要求](claude-code-sessions.md#ssh-through-the-environment-route) |
 | Claude Code | 通用浏览器 MCP，无专用安装与登录档案流程 | 官方原样 native CLI、环境内安装、命名档案、手动启动/更新及固定浏览器 broker；支持环境内 user/project/local MCP 配置与插件发现，保留官方项目信任流程，冲突的账号或网络覆盖会被拒绝；可独立创建、改名和确认删除所选档案，运行中拒绝改名/删除，默认档案不可单独删除 |
-| 附加软件 | 无桌面应用强制路由生命周期 | 身份绑定、引擎识别、独立资料、启动/停止与原生适配器；普通 HTTP/HTTPS/SOCKS5 上游接入自有认证 Mihomo 路线，HTTPS 仅支持单节点。上游仍须通过认证与实测；识别引擎或支持代理协议不代表任意应用保护验收 |
+| 附加软件 | 无桌面应用强制路由生命周期 | 身份绑定、引擎识别（含 Windows MSIX / Squirrel）、独立资料、按需 TUN 启停与隐私加固：Windows 采用用户态 Wintun + Job Object + WFP 与 `EnvaraPrivacyHook.dll`（位置/Wi-Fi/时区/语言/标识/真实 IP 分流 DNS）；macOS 采用零 PF 用户态 `utun` + 独立 GID + Seatbelt（阻断硬件/Wi-Fi/蓝牙/CoreLocation）。支持附加软件强制全量代理与竞争性全局 TUN VPN 冲突熔断；识别引擎或支持代理协议不代表任意应用保护验收 |
+| 直连规则 | 无应用级分流规则与验证器 | 全局自定义白名单（精确域名 / IP / CIDR）+ 每日自动更新的中国大陆 IPv4/域名地址库；SNI 优先防 DNS 污染；内置「分流规则验证」核对本机出口与环境出口；支持为附加软件一键开启严格全量代理 |
 | 链接 | 自动化导航接口 | 终端私有 IPC、macOS 系统链接路由；系统默认处理器变更需用户 OS 确认 |
-| 多语言 | Dashboard 的英语/繁体中文 | 简中、繁中、英、日、韩、西、法、德、巴西葡语；界面选择与浏览器 locale 独立 |
+| 界面语言 | Dashboard 的英语/繁体中文 | 界面统一为简体中文（无语言切换器）；界面语言与浏览器/附加软件的 locale 完全独立 |
 | 团队/云同步 | 本地档案/分组与服务令牌；团队用途描述不是账号权限实现 | 当前为本机单用户工作区，没有云同步、成员邀请、RBAC 或多租户授权产品流程 |
 
 对应实现来源：
@@ -43,10 +44,10 @@ Envara 纳入 BrowseForge **v2.1.15 / `fa9e0bb670e749706a9c8f2d4095333347d6c521`
 
 | 范围 | 当前边界 |
 | --- | --- |
+| Windows x64 桌面、终端与附加软件 | 当前发布目标；采用用户态 Wintun + Job Object + WFP 与 `EnvaraPrivacyHook.dll`（无需 WinDivert / 无内核钩子驱动），实机已验证 NSIS 打包安装、独立目录启动与优雅退出、MSIX/Squirrel 应用发现、10/10 隐私 Hook（含子进程继承与 Real-IP Split-DNS 故障闭环）及 Go 路由单测；任意第三方应用、全部网站风控及所有反作弊场景不在承诺范围内 |
 | macOS arm64 浏览器与数据 | 当前发布目标；受控回环验收覆盖持久 Cookie/HttpOnly、localStorage、IndexedDB、独立导出/恢复及原档案保留。会话 Cookie 不保证恢复，真实 Gmail 登录及跨 Mac 登录未验收；相应版本的实测范围见[验证说明](verification.md) |
 | macOS 终端与 Claude | 托管回环路线使用 Seatbelt 围栏；受控夹具验证 PTY、原生语言/时区、浏览器绑定和清理。直接公网与外部 DNS 被拒绝，允许的本地服务及本地 IPC 的后续联网不受此围栏控制。真实认证、token 刷新、模型推理及模型主动调用工具需独立验收 |
-| macOS 附加软件 | PF/进程身份/自有 utun 路线及独立 NE 路线；按实际安装、目标身份和运行条件决定准入。任意软件、DNS代发、外部 helper、整个 guard 故障与无关应用仍需对应验收；版本基线与实测范围见[验证说明](verification.md) |
-| Windows x64 | 有桌面准备、WinDivert capture 与 helper 源码；未完成实机 GUI/PTY/浏览器/驱动与路由验收，不能当作已支持发布平台 |
+| macOS 附加软件 | 默认采用零 PF 用户态 `EnvaraTunRouter`（`utun` + 独立 GID + Seatbelt），彻底消除 XNU `pf_socket_lookup` 死机风险，已通过 `GOOS=darwin GOARCH=arm64` 交叉编译与单测；本次新增 Seatbelt/Chromium 加固尚待实机 macOS 回归验收 |
 | macOS Intel、Linux、Windows ARM64 | provider 或 helper 的构建目标不等于 Envara 原生验收；不在当前发布承诺内 |
 
 GPU、字体、硬件身份、所有 UA/Client Hints 表面和完整网站检测不是一个统一的已通过项目。选择坐标不证明住宅地址；隔离配置或网络不保证避免服务端限制。详见[设备边界](browser-device-profiles.md)、[网络环境](network-context.md)、[附加软件路由](application-routing-options.md)和[Claude 会话](claude-code-sessions.md)。

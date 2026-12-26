@@ -384,7 +384,7 @@ export function DirectHostsWorkspace({ profiles = [], proxies = [], onError, onS
               {testResult.resolvedIpCustomRule
                 ? t("（命中自定义白名单 {rule}）", { rule: testResult.resolvedIpCustomRule })
                 : t("（属于中国大陆 IPv4 网段）")}
-              {t("。终端按域名优先走环境出口；附加软件（macOS / Windows）若以 IP 直连也会按目标 IP 命中本机出口。")}
+              {t("。境舱终端与附加软件均采用域名/SNI 优先策略，不会被本机 DNS 污染误判直连（仅当无域名/SNI 的纯 IP 连接且未开启严格全量代理时，才会按目标 IP 判定）。")}
             </p>
           )}
         </div>
