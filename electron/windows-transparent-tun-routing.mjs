@@ -111,7 +111,7 @@ export function validateProtocolCallbackUrl(rawUrl) {
 }
 
 export function buildWindowsTransparentAppArgs({ executablePath, paths, privacyHookActive = false }) {
-  const baseName = path.basename(executablePath).toLowerCase();
+  const baseName = path.win32.basename(executablePath).toLowerCase();
   const isVSCode = VSCODE_BASENAMES.has(baseName);
   const args = [
     // Ignore Windows System Proxy (WinINet) so traffic never bypasses Wintun
@@ -783,6 +783,13 @@ export class WindowsTransparentTunRouting {
   }
 
   spawnSuspendedProcess({ executablePath, args, cwd, env, privacyHookDll = null }) {
+    const hookRequested = typeof privacyHookDll === 'string' && privacyHookDll.length > 0;
+    const hookUnavailable = (nativeCode = null, hookError = null) => {
+      const error = fail('APPLICATION_PRIVACY_HOOK_UNAVAILABLE', '隐私保护钩子未生效，软件没有启动。请重启 Envara 后重试。');
+      if (typeof nativeCode === 'string' && nativeCode) error.nativeCode = nativeCode;
+      if (typeof hookError === 'string' && hookError) error.hookError = hookError;
+      return error;
+    };
     const helper = this.spawn(this.tunRouterPath, ['--spawn-suspended'], {
       shell: false,
       windowsHide: true,
@@ -796,6 +803,7 @@ export class WindowsTransparentTunRouting {
     const spawned = new Promise((resolve, reject) => { spawnedResolve = resolve; spawnedReject = reject; });
     let resumedResolve, resumedReject;
     let awaitingResume = false;
+    let helperClosed = false;
 
     rl.on('line', line => {
       let msg;
@@ -805,8 +813,14 @@ export class WindowsTransparentTunRouting {
       } else if (msg.type === 'resumed') {
         if (awaitingResume) {
           awaitingResume = false;
-          if (msg.ok) resumedResolve();
-          else resumedReject(fail('APPLICATION_LAUNCH_FAILED', msg.message || '恢复软件进程失败。'));
+          if (hookRequested) {
+            if (msg.ok === true && msg.hookInjected === true) resumedResolve();
+            else resumedReject(hookUnavailable(msg.code, msg.hookError || msg.message || null));
+          } else if (msg.ok) {
+            resumedResolve();
+          } else {
+            resumedReject(fail('APPLICATION_LAUNCH_FAILED', msg.message || '恢复软件进程失败。'));
+          }
         }
       } else if (msg.type === 'exited') {
         exitedResolve({ kind: 'ended', cleaned: false, reason: 'process-exited', exitCode: msg.exitCode ?? 0 });
@@ -817,9 +831,15 @@ export class WindowsTransparentTunRouting {
       }
     });
     const onClose = () => {
+      helperClosed = true;
       rl.close();
       spawnedReject(fail('APPLICATION_LAUNCH_FAILED', '软件启动器意外退出。'));
-      if (awaitingResume) { awaitingResume = false; resumedReject(fail('APPLICATION_LAUNCH_FAILED', '恢复软件进程前启动器已退出。')); }
+      if (awaitingResume) {
+        awaitingResume = false;
+        resumedReject(hookRequested
+          ? hookUnavailable(null, 'spawner-closed-before-hook-confirmation')
+          : fail('APPLICATION_LAUNCH_FAILED', '恢复软件进程前启动器已退出。'));
+      }
       exitedResolve({ kind: 'ended', cleaned: false, reason: 'spawner-closed' });
     };
     helper.once('error', onClose);
@@ -833,6 +853,12 @@ export class WindowsTransparentTunRouting {
       spawned,
       exited,
       resume: () => new Promise((resolve, reject) => {
+        if (helperClosed) {
+          reject(hookRequested
+            ? hookUnavailable(null, 'spawner-closed-before-resume')
+            : fail('APPLICATION_LAUNCH_FAILED', '恢复软件进程前启动器已退出。'));
+          return;
+        }
         awaitingResume = true;
         resumedResolve = resolve;
         resumedReject = reject;
@@ -847,6 +873,29 @@ export class WindowsTransparentTunRouting {
         try { helper.stdin.end(); } catch {}
       },
     };
+  }
+
+  async requireWindowsLinkRuntime() {
+    if (typeof this.privacyHookDllPath !== 'string' || !this.privacyHookDllPath) {
+      throw fail('APPLICATION_LINK_PIPE_UNAVAILABLE', '隐私保护组件缺失，软件没有启动。请重新安装 Envara 后重试。');
+    }
+    try {
+      await access(this.privacyHookDllPath, constants.R_OK);
+    } catch {
+      throw fail('APPLICATION_LINK_PIPE_UNAVAILABLE', '隐私保护组件缺失，软件没有启动。请重新安装 Envara 后重试。');
+    }
+    let linkPipeCfg = null;
+    try {
+      linkPipeCfg = typeof this.getLinkPipeConfig === 'function' ? this.getLinkPipeConfig() : null;
+    } catch {
+      linkPipeCfg = null;
+    }
+    const pipePath = typeof linkPipeCfg?.pipePath === 'string' ? linkPipeCfg.pipePath : '';
+    const token = typeof linkPipeCfg?.token === 'string' ? linkPipeCfg.token : '';
+    if (!pipePath || !token) {
+      throw fail('APPLICATION_LINK_PIPE_UNAVAILABLE', '登录链接保护不可用，软件没有启动。请重启 Envara 后重试。');
+    }
+    return linkPipeCfg;
   }
 
   async controlledNotionTrial({ application, context, activationAuthorized } = {}) {
@@ -933,6 +982,8 @@ export class WindowsTransparentTunRouting {
 
         try { await this.verifyUpstream(route); } catch { throw fail('APPLICATION_PROXY_UNAVAILABLE'); }
 
+        const linkPipeCfg = await this.requireWindowsLinkRuntime();
+
         const paths = await prepareWindowsAttachedAppDataPaths({
           dataRoot: this.dataRoot,
           environmentId,
@@ -948,22 +999,11 @@ export class WindowsTransparentTunRouting {
         state.phase = 'preparing';
         this.emitEvent(state, 'preparing');
 
-        let privacyHookActive = false;
-        if (this.privacyHookDllPath) {
-          try {
-            await access(this.privacyHookDllPath, constants.R_OK);
-            privacyHookActive = true;
-          } catch {
-            privacyHookActive = false;
-          }
-        }
-        const countryCode = privacyHookActive
-          ? (normalizeCountryCode(context.selectedLocation?.countryCode)
-            ?? normalizeCountryCode(context.network?.countryCode)
-            ?? normalizeCountryCode(context.network?.country)
-            ?? inferCountryCodeFromLocale(context.locale))
-          : null;
-        const linkPipeCfg = typeof this.getLinkPipeConfig === 'function' ? this.getLinkPipeConfig() : null;
+        const privacyHookActive = true;
+        const countryCode = normalizeCountryCode(context.selectedLocation?.countryCode)
+          ?? normalizeCountryCode(context.network?.countryCode)
+          ?? normalizeCountryCode(context.network?.country)
+          ?? inferCountryCodeFromLocale(context.locale);
         const launchArgs = buildWindowsTransparentAppArgs({ executablePath: local.executablePath, paths, privacyHookActive });
         const childEnv = buildWindowsTransparentAppEnv({
           paths,
@@ -995,7 +1035,7 @@ export class WindowsTransparentTunRouting {
           args: launchArgs,
           cwd: context.cwd || paths.home,
           env: childEnv,
-          ...(privacyHookActive ? { privacyHookDll: this.privacyHookDllPath } : {}),
+          privacyHookDll: this.privacyHookDllPath,
         });
         const { pid, creationTime } = await spawner.spawned;
         run.rootPid = pid;
@@ -1139,7 +1179,11 @@ export class WindowsTransparentTunRouting {
     if (!run || !run.paths || !this.daemon.isAlive()) {
       throw fail('APPLICATION_NOT_RUNNING', '对应的附加软件当前未在境舱中运行。');
     }
-    const userDataDir = VSCODE_BASENAMES.has(path.basename(run.executablePath).toLowerCase())
+    const linkPipeCfg = await this.requireWindowsLinkRuntime();
+    const relayEnv = run.childEnv && typeof run.childEnv === 'object' ? { ...run.childEnv } : {};
+    relayEnv.ENVARA_LINK_PIPE = linkPipeCfg.pipePath;
+    relayEnv.ENVARA_LINK_TOKEN = linkPipeCfg.token;
+    const userDataDir = VSCODE_BASENAMES.has(path.win32.basename(run.executablePath).toLowerCase())
       ? (run.paths.userDataAlias ?? run.paths.userData)
       : run.paths.userData;
     const relayArgs = [
@@ -1153,8 +1197,8 @@ export class WindowsTransparentTunRouting {
       executablePath: run.executablePath,
       args: relayArgs,
       cwd: run.paths.home,
-      env: run.childEnv,
-      ...(run.privacyHookActive ? { privacyHookDll: this.privacyHookDllPath } : {}),
+      env: relayEnv,
+      privacyHookDll: this.privacyHookDllPath,
     });
     try {
       const { pid, creationTime } = await spawner.spawned;

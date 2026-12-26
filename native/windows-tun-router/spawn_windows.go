@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 	"unicode/utf16"
 	"unsafe"
 
@@ -39,8 +40,9 @@ type spawnSpawnedMessage struct {
 type spawnResumedMessage struct {
 	Type         string `json:"type"`
 	OK           bool   `json:"ok"`
+	Code         string `json:"code,omitempty"`
 	Message      string `json:"message,omitempty"`
-	HookInjected bool   `json:"hookInjected,omitempty"`
+	HookInjected bool   `json:"hookInjected"`
 	HookError    string `json:"hookError,omitempty"`
 }
 
@@ -217,7 +219,201 @@ var (
 	procVirtualFreeEx  = modKernel32.NewProc("VirtualFreeEx")
 	procLoadLibraryW   = modKernel32.NewProc("LoadLibraryW")
 	procQueueUserAPC   = modKernel32.NewProc("QueueUserAPC")
+
+	modPSAPI                 = windows.NewLazySystemDLL("psapi.dll")
+	procEnumProcessModules   = modPSAPI.NewProc("EnumProcessModules")
+	procGetModuleFileNameExW = modPSAPI.NewProc("GetModuleFileNameExW")
 )
+
+const (
+	privacyHookCodeInjectionFailed = "PRIVACY_HOOK_INJECTION_FAILED"
+	privacyHookCodeLoadTimeout     = "PRIVACY_HOOK_LOAD_TIMEOUT"
+	privacyHookCodeLoadFailed      = "PRIVACY_HOOK_LOAD_FAILED"
+
+	privacyHookTerminateWaitMs = 2000
+)
+
+var (
+	privacyHookLoadTimeout      = 5 * time.Second
+	privacyHookFastPollWindow   = 200 * time.Millisecond
+	privacyHookFastPollInterval = 2 * time.Millisecond
+	privacyHookPollInterval     = 25 * time.Millisecond
+
+	errPrivacyHookLoadTimeout   = errors.New("privacy hook DLL was not loaded before timeout")
+	errPrivacyHookProcessExited = errors.New("process exited before privacy hook DLL was loaded")
+)
+
+// terminateOwnedProcess ends a process created by this spawn helper. Callers
+// must only pass the process handle returned by CreateProcess here.
+func terminateOwnedProcess(process windows.Handle) {
+	if process == 0 {
+		return
+	}
+	_ = windows.TerminateProcess(process, 1)
+	_, _ = windows.WaitForSingleObject(process, privacyHookTerminateWaitMs)
+}
+
+func normalizeComparableModulePath(value string) string {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return ""
+	}
+	value = strings.ReplaceAll(value, "/", `\`)
+	lower := strings.ToLower(value)
+	switch {
+	case strings.HasPrefix(lower, `\\?\unc\`):
+		value = `\\` + value[len(`\\?\unc\`):]
+	case strings.HasPrefix(lower, `\\?\`):
+		value = value[len(`\\?\`):]
+	case strings.HasPrefix(value, `\??\`):
+		value = value[len(`\??\`):]
+	}
+	return strings.ToLower(filepath.Clean(value))
+}
+
+func canonicalModulePath(value string) string {
+	normalized := normalizeComparableModulePath(value)
+	if normalized == "" {
+		return ""
+	}
+	trimmed := strings.TrimSpace(value)
+	lower := strings.ToLower(trimmed)
+	switch {
+	case strings.HasPrefix(lower, `\\?\unc\`):
+		trimmed = `\\` + trimmed[len(`\\?\unc\`):]
+	case strings.HasPrefix(lower, `\\?\`):
+		trimmed = trimmed[len(`\\?\`):]
+	case strings.HasPrefix(trimmed, `\??\`):
+		trimmed = trimmed[len(`\??\`):]
+	}
+	ptr, err := windows.UTF16PtrFromString(trimmed)
+	if err != nil {
+		return normalized
+	}
+	buf := make([]uint16, 512)
+	for len(buf) <= 32768 {
+		length, longErr := windows.GetLongPathName(ptr, &buf[0], uint32(len(buf)))
+		if longErr != nil || length == 0 {
+			return normalized
+		}
+		if int(length) < len(buf) {
+			return normalizeComparableModulePath(windows.UTF16ToString(buf[:length]))
+		}
+		buf = make([]uint16, len(buf)*2)
+	}
+	return normalized
+}
+
+func processModulePath(process windows.Handle, module windows.Handle) (string, error) {
+	if err := procGetModuleFileNameExW.Find(); err != nil {
+		return "", fmt.Errorf("resolve GetModuleFileNameExW: %w", err)
+	}
+	size := 512
+	for size <= 32768 {
+		buf := make([]uint16, size)
+		copied, _, callErr := procGetModuleFileNameExW.Call(
+			uintptr(process),
+			uintptr(module),
+			uintptr(unsafe.Pointer(&buf[0])),
+			uintptr(size),
+		)
+		if copied == 0 {
+			return "", fmt.Errorf("GetModuleFileNameExW failed: %w", callErr)
+		}
+		if int(copied) < size-1 {
+			return windows.UTF16ToString(buf[:copied]), nil
+		}
+		size *= 2
+	}
+	return "", errors.New("module path exceeds supported length")
+}
+
+func processModulePaths(process windows.Handle) ([]string, error) {
+	if err := procEnumProcessModules.Find(); err != nil {
+		return nil, fmt.Errorf("resolve EnumProcessModules: %w", err)
+	}
+	var needed uint32
+	count := 256
+	handleSize := unsafe.Sizeof(windows.Handle(0))
+	for attempt := 0; attempt < 8; attempt++ {
+		modules := make([]windows.Handle, count)
+		ok, _, callErr := procEnumProcessModules.Call(
+			uintptr(process),
+			uintptr(unsafe.Pointer(&modules[0])),
+			uintptr(len(modules))*handleSize,
+			uintptr(unsafe.Pointer(&needed)),
+		)
+		if ok == 0 {
+			return nil, fmt.Errorf("EnumProcessModules failed: %w", callErr)
+		}
+		required := int(uint64(needed) / uint64(handleSize))
+		if required > len(modules) {
+			count = required
+			continue
+		}
+		paths := make([]string, 0, required)
+		for i := 0; i < required; i++ {
+			modulePath, err := processModulePath(process, modules[i])
+			if err != nil || modulePath == "" {
+				continue
+			}
+			paths = append(paths, modulePath)
+		}
+		return paths, nil
+	}
+	return nil, errors.New("EnumProcessModules did not stabilize")
+}
+
+func processHasLoadedPrivacyHookDLL(process windows.Handle, dllPath string) (bool, error) {
+	target := normalizeComparableModulePath(dllPath)
+	if target == "" {
+		return false, errors.New("privacy hook dll path is empty")
+	}
+	paths, err := processModulePaths(process)
+	if err != nil {
+		return false, err
+	}
+	for _, modulePath := range paths {
+		if normalizeComparableModulePath(modulePath) == target {
+			return true, nil
+		}
+	}
+	// MSIX / long-path launches can report a different long/short or prefixed
+	// spelling of the same module; compare canonicalized paths as a fallback.
+	canonicalTarget := canonicalModulePath(dllPath)
+	for _, modulePath := range paths {
+		if canonicalModulePath(modulePath) == canonicalTarget {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func waitForPrivacyHookLoaded(process windows.Handle, dllPath string) error {
+	started := time.Now()
+	deadline := started.Add(privacyHookLoadTimeout)
+	for {
+		event, waitErr := windows.WaitForSingleObject(process, 0)
+		if waitErr == nil && event == windows.WAIT_OBJECT_0 {
+			return errPrivacyHookProcessExited
+		}
+		loaded, checkErr := processHasLoadedPrivacyHookDLL(process, dllPath)
+		if checkErr == nil && loaded {
+			return nil
+		}
+		if !time.Now().Before(deadline) {
+			if checkErr != nil {
+				return fmt.Errorf("privacy hook module verification failed: %w", checkErr)
+			}
+			return errPrivacyHookLoadTimeout
+		}
+		interval := privacyHookPollInterval
+		if time.Since(started) < privacyHookFastPollWindow {
+			interval = privacyHookFastPollInterval
+		}
+		time.Sleep(interval)
+	}
+}
 
 // queueDLLInjectionAPC loads dllPath into the target process by writing the
 // UTF-16 path into its address space and queuing LoadLibraryW(remoteAddr) as a
@@ -378,27 +574,62 @@ func runSpawnSuspended() int {
 		switch control.Op {
 		case "resume":
 			if resumed {
-				emitJSON(spawnResumedMessage{Type: "resumed", OK: true})
+				emitJSON(spawnResumedMessage{Type: "resumed", OK: true, HookInjected: req.PrivacyHookDLL != ""})
 				continue
 			}
-			resumedMessage := spawnResumedMessage{Type: "resumed", OK: true}
-			if req.PrivacyHookDLL != "" {
+			hookRequested := req.PrivacyHookDLL != ""
+			if hookRequested {
 				if err := queueDLLInjectionAPC(processInfo.Process, processInfo.Thread, req.PrivacyHookDLL); err != nil {
-					resumedMessage.HookInjected = false
-					resumedMessage.HookError = err.Error()
-				} else {
-					resumedMessage.HookInjected = true
+					// Never resume a suspended child without the privacy hook: terminate
+					// the process we created and fail the resume explicitly.
+					terminateOwnedProcess(processInfo.Process)
+					emitJSON(spawnResumedMessage{
+						Type:         "resumed",
+						OK:           false,
+						Code:         privacyHookCodeInjectionFailed,
+						Message:      "privacy hook injection failed: " + err.Error(),
+						HookInjected: false,
+						HookError:    err.Error(),
+					})
+					return 1
 				}
 			}
 			if _, err := windows.ResumeThread(processInfo.Thread); err != nil {
-				_ = windows.TerminateProcess(processInfo.Process, 1)
-				resumedMessage.OK = false
-				resumedMessage.Message = err.Error()
+				terminateOwnedProcess(processInfo.Process)
+				resumedMessage := spawnResumedMessage{
+					Type:    "resumed",
+					OK:      false,
+					Code:    "RESUME_FAILED",
+					Message: err.Error(),
+				}
+				if hookRequested {
+					resumedMessage.Code = privacyHookCodeInjectionFailed
+					resumedMessage.HookInjected = false
+					resumedMessage.HookError = "ResumeThread failed: " + err.Error()
+				}
 				emitJSON(resumedMessage)
 				return 1
 			}
+			if hookRequested {
+				if err := waitForPrivacyHookLoaded(processInfo.Process, req.PrivacyHookDLL); err != nil {
+					terminateOwnedProcess(processInfo.Process)
+					code := privacyHookCodeLoadFailed
+					if errors.Is(err, errPrivacyHookLoadTimeout) {
+						code = privacyHookCodeLoadTimeout
+					}
+					emitJSON(spawnResumedMessage{
+						Type:         "resumed",
+						OK:           false,
+						Code:         code,
+						Message:      err.Error(),
+						HookInjected: false,
+						HookError:    err.Error(),
+					})
+					return 1
+				}
+			}
 			resumed = true
-			emitJSON(resumedMessage)
+			emitJSON(spawnResumedMessage{Type: "resumed", OK: true, HookInjected: hookRequested})
 			// Keep watching stdin so a late "kill" still terminates the child.
 			go func() {
 				for {
