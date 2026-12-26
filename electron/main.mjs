@@ -35,7 +35,7 @@ import { MacOSSeatbeltApplicationRouting } from './macos-seatbelt-application-ro
 import { MacOSTransparentPFRouting } from './macos-transparent-pf-routing.mjs';
 import { WindowsTransparentTunRouting } from './windows-transparent-tun-routing.mjs';
 import { WindowsAppLinkPipe } from './windows-app-link-pipe.mjs';
-import { ChinaDirectRulesManager } from './china-direct-rules.mjs';
+import { ChinaDirectRulesManager, probeDirectEgressIp } from './china-direct-rules.mjs';
 import { exportPFNotionTrialDiagnostics } from './macos-pf-notion-trial.mjs';
 import { bundledPFRoutingPaths } from './macos-pf-resources.mjs';
 import { NotionDiagnosticsStore } from './notion-diagnostics-store.mjs';
@@ -944,6 +944,7 @@ async function initializeDesktopServices({ checkOpen }) {
     await initializeStep('sidecar-initialize', () => sidecar.initialize());
     service = new BrowseForgeService(dataDir, sidecar.client, { platform: process.platform, appVersion: app.getVersion(), backend: 'BrowseForge (Envara desktop)', upstreamVersion: '2.1.15', localApi: sidecar.baseUrl }, publish, {
       profilesDir: path.join(sidecar.baseDir, 'profiles'), getEngineStates: () => sidecar.getEngineStates(), proxyCore, diagnostics: runtimeDiagnostics,
+      directEgressProbe: probeDirectEgressIp,
       networkRecoverySnapshot: () => networkRecovery?.snapshot(),
       ...(isWorkspaceSmoke ? {
         networkProbe: new ProxyNetworkProbe({ transport: async () => ({ success: true, ip: '8.8.8.8', country: 'Philippines', country_code: 'PH', city: 'Manila', latitude: 14.6, longitude: 121, timezone: { id: 'Asia/Manila' } }) }),

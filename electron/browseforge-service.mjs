@@ -3,8 +3,10 @@ import { access, cp, lstat, mkdir, readFile, readdir, realpath, rm, stat, writeF
 import { constants } from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
+import ipaddr from 'ipaddr.js';
 import { EnvaraStore } from './store.mjs';
-import { ProxyNetworkProbe, proxyFingerprint } from './proxy-network.mjs';
+import { isPublicIP, ProxyNetworkProbe, proxyFingerprint } from './proxy-network.mjs';
+import { probeDirectEgressIp } from './china-direct-rules.mjs';
 import { initialNetworkRecoveryState } from './network-recovery.mjs';
 import { AddressGeocoder, addressQuery } from './address-geocoder.mjs';
 import { normalizePrivacy } from './privacy-policy.mjs';
@@ -102,6 +104,12 @@ const usesManagedProxy = (proxy) => ['http', 'https', 'anytls'].includes(proxy?.
 // Explicit IDs keep saved nodes distinct even when their endpoint fields match.
 const proxyMatchesBinding = (proxy, boundId, inline) => boundId ? boundId === proxy.id : inline && sameProxy(inline, proxy);
 const rawProxyFingerprint = (proxy) => proxy?.protocol === 'anytls' ? createHash('sha256').update(JSON.stringify(proxyConfig(proxy))).digest('hex') : proxyFingerprint(proxy);
+const LINK_EGRESS_CACHE_MS = 60 * 1000;
+const LINK_EGRESS_DIAGNOSTIC_LIMIT = 50;
+function samePublicIP(left, right) {
+  if (!isPublicIP(left) || !isPublicIP(right)) return false;
+  return ipaddr.parse(left).toNormalizedString() === ipaddr.parse(right).toNormalizedString();
+}
 function event(workspace, type, message, profileId) { workspace.events.unshift({ id: randomUUID(), time: now(), type, message, ...(profileId ? { profileId } : {}) }); workspace.events.length = Math.min(200, workspace.events.length); }
 function isClosed(errorValue) { return /(?:target|page|browser|context|connection).*(?:has been closed|is closed)|TargetClosed|session not found/i.test(errorValue?.message ?? ''); }
 const metric = (value) => typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
@@ -146,6 +154,9 @@ export class BrowseForgeService {
     this.savedProxyChecks = new Map();
     this.managedProxyRevisions = new Map();
     this.locationPreviews = new Map();
+    this.directEgressProbe = options.directEgressProbe ?? probeDirectEgressIp;
+    this.linkEgressCache = new Map();
+    this.linkEgressDiagnostics = [];
     this.networkRevision = 0; this.checkedProxyIds = new Set(); this.networkRecovery = null; this.networkRecoveryFailures = new Set();
     if (options.profilesDir && !path.isAbsolute(options.profilesDir)) throw error('BrowseForge 资料目录必须是绝对路径。');
     this.profilesDir = path.resolve(options.profilesDir ?? path.join(this.dataDir, 'browseforge', 'profiles'));
@@ -329,7 +340,7 @@ export class BrowseForgeService {
     catch (value) { legacyMigration = { available: false, count: 0, migrated: 0, error: value.message }; }
     const connection = await trace('snapshot.connection', () => this.options.getConnectionInfo?.()) ?? {};
     const publicConnection = Object.fromEntries(['apiUrl', 'mcpUrl', 'status', 'version', 'sourceCommit'].filter((key) => Object.hasOwn(connection, key)).map((key) => [key, connection[key]]));
-    return { networkRevision, networkRecovery, profiles: profiles.sort((a, b) => (a.createdAt ?? '').localeCompare(b.createdAt ?? '')), proxies, groups: this.groups(workspace, remote.groups).map((group) => ({ ...group, proxyId: group.proxy ? proxies.find((proxy) => proxy.id === group.proxy.id)?.id ?? proxies.find((proxy) => sameProxy(proxy, group.proxy))?.id ?? null : null, proxy: undefined })), engines, engine: engines.find((item) => item.id === remote.defaultEngine) ?? engines[0] ?? {}, settings: { ...workspace.settings, defaultEngine: remote.defaultEngine }, events: workspace.events, legacyMigration, system: this.system, integration: { backup: { configExport: true, browserDataExport: false, credentialExport: false }, mcp: { supported: true, authentication: 'bearer', ...publicConnection } } };
+    return { networkRevision, networkRecovery, profiles: profiles.sort((a, b) => (a.createdAt ?? '').localeCompare(b.createdAt ?? '')), proxies, groups: this.groups(workspace, remote.groups).map((group) => ({ ...group, proxyId: group.proxy ? proxies.find((proxy) => proxy.id === group.proxy.id)?.id ?? proxies.find((proxy) => sameProxy(proxy, group.proxy))?.id ?? null : null, proxy: undefined })), engines, engine: engines.find((item) => item.id === remote.defaultEngine) ?? engines[0] ?? {}, settings: { ...workspace.settings, defaultEngine: remote.defaultEngine }, events: workspace.events, linkEgressDiagnostics: this.linkEgressDiagnostics.map((item) => ({ ...item })), legacyMigration, system: this.system, integration: { backup: { configExport: true, browserDataExport: false, credentialExport: false }, mcp: { supported: true, authentication: 'bearer', ...publicConnection } } };
   }
   find(remote, profileId) { identifier(profileId); const profile = remote.profiles.find((item) => item.id === profileId); if (!profile) throw error('环境不存在。', 'PROFILE_NOT_FOUND'); return profile; }
   async assertStopped(remote, profileId) {
@@ -452,12 +463,84 @@ export class BrowseForgeService {
         throw error('链接所属的网络已改变，请重新打开链接。', 'LINK_BROWSER_CHANGED');
       }
       const context = await this.resolveWorkspaceContext(profileId, { remote });
+      const networkRevision = this.networkRevision;
       const bound = await this.assertBoundBrowserReceipt(profileId, context, remote);
       const receipt = this.browserLaunchReceipts.get(profileId);
-      return { profileId, profile: this.find(remote, profileId).name, sessionId: bound.session_id, instanceId: receipt.instanceId, routeDigest: launchRouteDigest(context.proxy) };
+      const targetProfile = this.find(remote, profileId);
+      return { profileId, profile: targetProfile.name, engineId: targetProfile.runtime_id, sessionId: bound.session_id,
+        instanceId: receipt.instanceId, routeDigest: launchRouteDigest(context.proxy), proxied: !!context.proxy,
+        networkRevision, expectedIp: context.network?.ok === true ? context.network.ip ?? null : null,
+        expectedCountry: context.network?.ok === true ? context.network.countryCode ?? null : null };
     }));
+    if (selected.proxied) await this.verifyLinkBrowserEgress(selected);
+    if (this.closed) throw error('应用正在退出。', 'APP_CLOSING');
     await this.request('POST', `/api/sessions/${encoded(selected.sessionId)}/open-link`, { url: target, instance_id: selected.instanceId, route_digest: selected.routeDigest }, { timeoutMs: 20000 });
     return { profileId, profile: selected.profile, opened: 'tab', url: target };
+  }
+  recordLinkEgressDiagnostic(profileId, outcome, { proxied = false, engineId = null, cached = false, code = null } = {}) {
+    this.linkEgressDiagnostics.push({ time: now(), profileId, outcome, proxied: proxied === true,
+      engineId: typeof engineId === 'string' ? engineId : null, cached: cached === true, code: typeof code === 'string' ? code : null });
+    if (this.linkEgressDiagnostics.length > LINK_EGRESS_DIAGNOSTIC_LIMIT) {
+      this.linkEgressDiagnostics.splice(0, this.linkEgressDiagnostics.length - LINK_EGRESS_DIAGNOSTIC_LIMIT);
+    }
+  }
+  cacheLinkEgress(key, networkRevision) {
+    this.linkEgressCache.set(key, { expiresAt: Date.now() + LINK_EGRESS_CACHE_MS, networkRevision });
+    if (this.linkEgressCache.size > 128) {
+      const nowMs = Date.now();
+      for (const [itemKey, item] of this.linkEgressCache) if (item.expiresAt <= nowMs) this.linkEgressCache.delete(itemKey);
+    }
+  }
+  // The browser instance measures its own egress before a link is allowed to
+  // navigate. This runs outside serializeMutation so Stop is never blocked.
+  async verifyLinkBrowserEgress(selected) {
+    const networkRevision = selected.networkRevision;
+    const cacheKey = `${selected.instanceId}\u0000${selected.routeDigest}\u0000${networkRevision}`;
+    const cached = this.linkEgressCache.get(cacheKey);
+    if (cached) {
+      if (cached.expiresAt > Date.now() && cached.networkRevision === networkRevision) {
+        this.recordLinkEgressDiagnostic(selected.profileId, 'match', { proxied: true, engineId: selected.engineId, cached: true });
+        return;
+      }
+      this.linkEgressCache.delete(cacheKey);
+    }
+    const reject = (outcome, message, code, proxied) => {
+      this.recordLinkEgressDiagnostic(selected.profileId, outcome, { proxied, engineId: selected.engineId, code });
+      throw error(message, code);
+    };
+    const unverified = (proxied = true) => reject('probe-failed',
+      '无法确认该浏览器的实际网络出口，链接未打开。请停止该浏览器后重新启动再试。', 'LINK_BROWSER_EGRESS_UNVERIFIED', proxied);
+    let observation;
+    try {
+      observation = unwrap(await this.request('POST', `/api/sessions/${encoded(selected.sessionId)}/link-egress`,
+        { instance_id: selected.instanceId, route_digest: selected.routeDigest }, { timeoutMs: 15000 }));
+    } catch { return unverified(); }
+    const proxied = observation?.proxied === true;
+    const egressIp = observation?.ip;
+    const egressCountry = typeof observation?.country_code === 'string' ? observation.country_code.toUpperCase() : null;
+    if (!proxied || !isPublicIP(egressIp) || !egressCountry || !/^[A-Z]{2}$/.test(egressCountry)) return unverified(proxied);
+    if (this.networkRevision !== networkRevision) return unverified(proxied);
+    const expectedIp = typeof selected.expectedIp === 'string' ? selected.expectedIp : null;
+    const expectedCountry = typeof selected.expectedCountry === 'string' ? selected.expectedCountry.toUpperCase() : null;
+    if (samePublicIP(egressIp, expectedIp)) {
+      this.cacheLinkEgress(cacheKey, networkRevision);
+      this.recordLinkEgressDiagnostic(selected.profileId, 'match', { proxied, engineId: selected.engineId });
+      return;
+    }
+    let direct = null;
+    try { direct = await this.directEgressProbe(); } catch { direct = null; }
+    if (this.networkRevision !== networkRevision) return unverified(proxied);
+    const directIp = isPublicIP(direct?.ip) ? direct.ip : null;
+    if (!directIp) return unverified(proxied);
+    if (samePublicIP(egressIp, directIp)) {
+      return reject('host-egress', '浏览器的实际出口是本机直连网络，链接未打开。请停止该浏览器后重新启动再试。', 'LINK_BROWSER_EGRESS_MISMATCH', proxied);
+    }
+    if (expectedCountry && egressCountry === expectedCountry) {
+      this.cacheLinkEgress(cacheKey, networkRevision);
+      this.recordLinkEgressDiagnostic(selected.profileId, 'match', { proxied, engineId: selected.engineId });
+      return;
+    }
+    return reject('country-mismatch', '浏览器的实际出口国家与所选网络不一致，链接未打开。请停止该浏览器后重新启动再试。', 'LINK_BROWSER_EGRESS_MISMATCH', proxied);
   }
   async startProfile({ id: profileId }) {
     const reservation = await this.serialize(() => this.reserveProfileStart(profileId));
