@@ -650,6 +650,10 @@ export class MacOSTransparentPFRouting {
     this.latestApplicationId = application.id;
 
     const execute = async () => {
+      const checkStop = () => {
+        if (this.closing || this.closed) throw fail('APPLICATION_ROUTING_CLOSED');
+        if (run.stopRequested) throw fail('PF_NOTION_TRIAL_STOPPED');
+      };
       try {
         this.emitEvent(state, 'verifying');
         const availability = await this.controlledNotionTrialAvailability();
@@ -702,6 +706,7 @@ export class MacOSTransparentPFRouting {
           }
         }
 
+        checkStop();
         state.phase = 'authorizing';
         this.emitEvent(state, 'authorizing');
         await this.daemon.ensureConnected();
@@ -732,6 +737,7 @@ export class MacOSTransparentPFRouting {
           ? Promise.resolve()
           : new Promise(resolve => { run.stopResolve = resolve; });
 
+        checkStop();
         const started = await this.daemon.request({
           op: 'start',
           runId,
@@ -758,10 +764,12 @@ export class MacOSTransparentPFRouting {
         state.phase = 'running';
         this.emitEvent(state, 'running');
 
-        const outcome = await Promise.race([
-          endedPromise,
-          stopPromise.then(() => ({ kind: 'stopped' })),
-        ]);
+        const outcome = (run.stopRequested || this.closing)
+          ? { kind: 'stopped' }
+          : await Promise.race([
+              endedPromise,
+              stopPromise.then(() => ({ kind: 'stopped' })),
+            ]);
 
         state.phase = 'stopping';
         this.emitEvent(state, 'stopping');
@@ -848,6 +856,8 @@ export class MacOSTransparentPFRouting {
     return { ready: false, protected: false, productionReady: false, registrations: [], environments: [] };
   }
 
+  /* Requests every running attached application to stop without waiting for it,
+   * so ApplicationService.shutdown() never deadlocks behind an active run. */
   beginShutdown() {
     this.closing = true;
     for (const run of this.runs.values()) {
@@ -869,6 +879,9 @@ export class MacOSTransparentPFRouting {
     this.closing = true;
     this.closed = true;
     await Promise.allSettled([...this.runs.keys()].map(id => this.stopControlledNotionTrial({ applicationId: id })));
+    if (this.daemon.isAlive() && [...this.lastStateByApp.values()].some(state => state?.cleanupUncertain === true)) {
+      console.warn('Envara: 附加软件清理状态尚未确认，正在关闭透明网络隧道。');
+    }
     await this.daemon.close().catch(() => {});
     if (this.housekeeping) await this.housekeeping.catch(() => {});
   }

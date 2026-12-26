@@ -34,10 +34,10 @@ export function registerDesktopIPC({ ipcMain, views, startup, lifecycle, service
       const assertSource = () => {
         if (!source || source !== views.get(event.sender) || source.window.isDestroyed() || event.sender.isDestroyed() || event.senderFrame !== event.sender.mainFrame)
           throw new Error('不允许的请求来源');
-        const { quitting, requestEpoch } = lifecycle();
+        const { quitting, requestEpoch, closingMessage } = lifecycle();
         const updateStatusRead = source.kind !== 'terminal' && request?.method === 'applicationUpdateStatus'
           && lifecycle().applicationUpdateActive === true;
-        if (!updateStatusRead && (quitting || sourceEpoch !== requestEpoch)) throw Object.assign(new Error('应用正在退出。'), { code: 'APP_CLOSING' });
+        if (!updateStatusRead && (quitting || sourceEpoch !== requestEpoch)) throw Object.assign(new Error(closingMessage || '应用正在退出。'), { code: 'APP_CLOSING' });
       };
       assertSource();
       if (!request || typeof request.method !== 'string') throw new Error('无效请求');

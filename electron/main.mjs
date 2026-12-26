@@ -420,8 +420,14 @@ async function signInDataSnapshot() {
   const items = signInDataRows({ applications: attached.applications, profiles: workspace.profiles, names, inventory, running });
   return { items, totalBytes: items.reduce((sum, item) => sum + item.bytes, 0) };
 }
+function closingErrorMessage() {
+  const trial = applications?.routing?.controlledNotionTrialSnapshot?.();
+  if (!trial?.active) return '应用正在退出。';
+  const appName = trial.applicationId ? applications?.applications?.get?.(trial.applicationId)?.name : null;
+  return appName ? `正在关闭「${appName}」并退出境舱，请稍候…` : '正在关闭附加软件并退出境舱，请稍候…';
+}
 async function handleCall(method, args = {}, caller = window) {
-  if (quitting && !(method === 'applicationUpdateStatus' && applicationUpdates.active)) throw Object.assign(new Error('应用正在退出。'), { code: 'APP_CLOSING' });
+  if (quitting && !(method === 'applicationUpdateStatus' && applicationUpdates.active)) throw Object.assign(new Error(closingErrorMessage()), { code: 'APP_CLOSING' });
   if (!allowedMethods.has(method)) throw new Error('不支持的操作');
   if (!args || typeof args !== 'object' || Array.isArray(args)) throw new Error('操作参数无效。');
   if (applicationUpdates.handles(method)) return applicationUpdates.call(method, args);
@@ -1151,7 +1157,7 @@ function reportStartupFailure(error) {
 if (ownsLock) void startupStep('electron-ready', () => app.whenReady()).then(() => {
   if (quitting) return;
   registerDesktopIPC({ ipcMain, views, startup: desktopStartup,
-    lifecycle: () => ({ quitting, requestEpoch, applicationUpdateActive: applicationUpdates.active }), services: () => ({ applications, terminal }),
+    lifecycle: () => ({ quitting, requestEpoch, applicationUpdateActive: applicationUpdates.active, closingMessage: quitting ? closingErrorMessage() : null }), services: () => ({ applications, terminal }),
     transferLock: environmentTransferLock, handleCall, fullWorkspaceSnapshot, diagnostics: runtimeDiagnostics,
     onReady: () => startupDiagnostics?.mark('ipc-ready') });
   if (process.platform === 'darwin') {

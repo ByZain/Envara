@@ -136,12 +136,17 @@ test('diagnostic export remains single flight, bound to the first caller, and do
 test('shipped main keeps its allowlist and delegates caller authority only for explicit workspace tool methods', async () => {
   const source = await readFile(new URL('../electron/main.mjs', import.meta.url), 'utf8');
   const allowed = source.match(/const allowedMethods = new Set\(\[[\s\S]*?\n\]\);/)[0];
+  const closingErrorMessage = source.match(/function closingErrorMessage\([\s\S]*?\n\}/)[0];
   const handler = source.match(/async function handleCall\([\s\S]*?\n\}/)[0];
   const f = fixture(); f.loadServices();
   const caller = { isDestroyed: () => false };
-  const context = { quitting: false, window: caller, TERMINAL_METHODS: new Set(),
+  const applications = {
+    applications: new Map([['fixture-app', { id: 'fixture-app', name: 'Fixture App' }]]),
+    routing: { controlledNotionTrialSnapshot: () => ({ active: true, applicationId: 'fixture-app' }) },
+  };
+  const context = { quitting: false, window: caller, TERMINAL_METHODS: new Set(), applications,
     applicationUpdates: { active: false, handles: () => false }, workspaceTools: f.controller };
-  vm.runInNewContext(`${allowed}\n${handler}`, context);
+  vm.runInNewContext(`${allowed}\n${closingErrorMessage}\n${handler}`, context);
   await assert.rejects(context.handleCall('constructor', {}));
   await assert.rejects(context.handleCall('componentVersions', { url: 'https://fixture.invalid' }));
   assert.equal((await context.handleCall('componentVersions', {})).snapshot.complete, true);
@@ -149,5 +154,10 @@ test('shipped main keeps its allowlist and delegates caller authority only for e
   assert.equal((await f.supportOptions.showSaveDialog({})).caller, caller);
   context.quitting = true;
   await assert.rejects(context.handleCall('listWorkCombinations', {}), { code: 'APP_CLOSING' });
+  await assert.rejects(context.handleCall('listWorkCombinations', {}), error => {
+    assert.equal(error.code, 'APP_CLOSING');
+    assert.match(error.message, /Fixture App/);
+    return true;
+  });
   f.support.resolve({ canceled: true }); await pending;
 });
