@@ -35,6 +35,11 @@ async function fixture(t) {
     const match = route.match(/^\/api\/sessions\/([^/]+)(?:\/(.+))?$/);
     if (match?.[2] === 'identity') return { data: structuredClone(state.identities.get(match[1])) };
     if (match?.[2] === 'eval') return { data: {} };
+    if (match?.[2] === 'link-egress') {
+      const actual = state.identities.get(match[1]);
+      if (actual?.instance_id !== body.instance_id || actual?.route_digest !== body.route_digest) throw Object.assign(new Error('Selected browser changed'), { code: 'LINK_BROWSER_CHANGED' });
+      return { data: { ip: '8.8.8.8', country_code: 'PH', proxied: true } };
+    }
     if (match?.[2] === 'open-link') {
       await state.hooks.beforeOpen?.();
       const actual = state.identities.get(match[1]);
@@ -44,13 +49,13 @@ async function fixture(t) {
     if (match && method === 'DELETE') { state.sessions = state.sessions.filter(session => session.session_id !== match[1]); state.identities.delete(match[1]); return { data: 'closed' }; }
     throw new Error(`Unexpected fixture request ${method} ${route}`);
   } };
-  const service = new BrowseForgeService(directory, client, {}, () => {}, { shutdown: async () => {} });
+  const service = new BrowseForgeService(directory, client, {}, () => {}, { shutdown: async () => {}, directEgressProbe: async () => ({ ip: '1.1.1.1', country: 'United States' }) });
   await service.ready;
   await service.store.transaction(next => { next.proxies = structuredClone(state.proxies); next.profiles = state.profiles.map(p => ({ id: p.id, proxyId: 'node_a' })); });
   service.engines = async () => [{ id: 'cloakbrowser', installed: true, enabled: true }];
   service.capture = async () => {};
   service.resolveWorkspaceContext = async id => ({ id, profileId: id, proxyId: 'node_a', proxy: structuredClone(state.proxies[0]), managedProxy: false,
-    timezone: 'Asia/Manila', locale: 'en-PH', privacy: { mode: 'standard' }, network: { ok: true } });
+    timezone: 'Asia/Manila', locale: 'en-PH', privacy: { mode: 'standard' }, network: { ok: true, ip: '8.8.8.8', countryCode: 'PH' } });
   service.snapshot = async () => ({ profiles: state.profiles.map(p => ({ ...structuredClone(p), proxyId: 'node_a' })), proxies: structuredClone(state.proxies) });
   t.after(async () => { await service.shutdown(); await rm(directory, { recursive: true, force: true }); });
   const selected = () => service.snapshot().then(snapshot => service.linkNetworkSelection(snapshot.profiles[0], snapshot));

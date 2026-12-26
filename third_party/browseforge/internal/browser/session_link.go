@@ -65,23 +65,16 @@ func (m *Manager) LinkIdentity(id string) (SessionLinkIdentity, error) {
 // operates on that context only. Close/relaunch can fail this operation, but a
 // reused session ID can never redirect it into the replacement context.
 func (m *Manager) NewSessionLinkPage(id, instanceID, routeDigest string) (playwright.Page, error) {
-	m.mu.RLock()
-	s := m.sessions[id]
-	closing := m.closing
-	valid := s != nil && !s.closed.Load() && s.Context != nil && instanceID != "" && routeDigest != "" && s.InstanceID == instanceID && s.routeDigest == routeDigest
-	m.mu.RUnlock()
-	if closing {
-		return nil, ErrManagerClosing
-	}
-	if !valid {
-		return nil, ErrSessionLinkChanged
+	s, _, err := m.sessionLinkBinding(id, instanceID, routeDigest)
+	if err != nil {
+		return nil, err
 	}
 	page, err := s.Context.NewPage()
 	if err != nil {
 		return nil, err
 	}
 	m.mu.Lock()
-	valid = !m.closing && m.sessions[id] == s && !s.closed.Load()
+	valid := !m.closing && m.sessions[id] == s && !s.closed.Load()
 	if valid {
 		s.Page = page
 	}
