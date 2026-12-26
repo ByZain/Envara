@@ -265,10 +265,15 @@ export class TerminalController {
     if (method === 'setChinaDirectRules') {
       if (!this.chinaDirectRules) throw fail('中国大陆分流规则服务不可用。', 'CHINA_DIRECT_UNAVAILABLE');
       const keys = Object.keys(args);
-      if (keys.some(key => !['enabled', 'autoUpdateDaily'].includes(key))) throw fail('分流规则参数无效。', 'VALIDATION_ERROR');
+      if (keys.some(key => !['enabled', 'autoUpdateDaily', 'attachedAppStrictProxy'].includes(key))) throw fail('分流规则参数无效。', 'VALIDATION_ERROR');
       if (args.enabled !== undefined && typeof args.enabled !== 'boolean') throw fail('分流规则参数无效。', 'VALIDATION_ERROR');
       if (args.autoUpdateDaily !== undefined && typeof args.autoUpdateDaily !== 'boolean') throw fail('分流规则参数无效。', 'VALIDATION_ERROR');
-      const chinaDirect = await this.chinaDirectRules.setOptions({ enabled: args.enabled, autoUpdateDaily: args.autoUpdateDaily });
+      if (args.attachedAppStrictProxy !== undefined && typeof args.attachedAppStrictProxy !== 'boolean') throw fail('分流规则参数无效。', 'VALIDATION_ERROR');
+      const chinaDirect = await this.chinaDirectRules.setOptions({
+        enabled: args.enabled,
+        autoUpdateDaily: args.autoUpdateDaily,
+        attachedAppStrictProxy: args.attachedAppStrictProxy,
+      });
       return { directHosts: this.terminal.globalDirectHosts(), chinaDirect };
     }
     if (method === 'refreshChinaDirectRules') {

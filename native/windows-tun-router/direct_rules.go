@@ -22,9 +22,10 @@ type chinaRulesFile struct {
 }
 
 type directRulesConfig struct {
-	ChinaEnabled   bool     `json:"chinaEnabled"`
-	ChinaRulesPath string   `json:"chinaRulesPath"`
-	CustomHosts    []string `json:"customHosts"`
+	ChinaEnabled           bool     `json:"chinaEnabled"`
+	ChinaRulesPath         string   `json:"chinaRulesPath"`
+	CustomHosts            []string `json:"customHosts"`
+	AttachedAppStrictProxy bool     `json:"attachedAppStrictProxy,omitempty"`
 }
 
 // directRuleMatcher performs fast, thread-safe matching against China Mainland
@@ -35,6 +36,7 @@ type directRuleMatcher struct {
 	customRanges  []ipv4Range
 	chinaDomains  map[string]struct{}
 	customDomains map[string]struct{}
+	strictProxy   bool
 }
 
 func newDirectRuleMatcher() *directRuleMatcher {
@@ -156,8 +158,19 @@ func (m *directRuleMatcher) update(cfg directRulesConfig) error {
 	m.customRanges = customRanges
 	m.chinaDomains = chinaDomains
 	m.customDomains = customDomains
+	m.strictProxy = cfg.AttachedAppStrictProxy
 	m.mu.Unlock()
 	return nil
+}
+
+func (m *directRuleMatcher) isStrictProxy() bool {
+	if m == nil {
+		return false
+	}
+	m.mu.RLock()
+	strict := m.strictProxy
+	m.mu.RUnlock()
+	return strict
 }
 
 func matchIPv4Ranges(ranges []ipv4Range, addr netip.Addr) bool {

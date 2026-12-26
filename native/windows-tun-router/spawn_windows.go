@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"unicode/utf16"
@@ -22,6 +23,7 @@ type spawnRequest struct {
 	Args           []string          `json:"args"`
 	Cwd            string            `json:"cwd"`
 	Env            map[string]string `json:"env"`
+	PrivacyHookDLL string            `json:"privacyHookDll,omitempty"`
 }
 
 type spawnControl struct {
@@ -35,9 +37,11 @@ type spawnSpawnedMessage struct {
 }
 
 type spawnResumedMessage struct {
-	Type    string `json:"type"`
-	OK      bool   `json:"ok"`
-	Message string `json:"message,omitempty"`
+	Type         string `json:"type"`
+	OK           bool   `json:"ok"`
+	Message      string `json:"message,omitempty"`
+	HookInjected bool   `json:"hookInjected,omitempty"`
+	HookError    string `json:"hookError,omitempty"`
 }
 
 type spawnExitedMessage struct {
@@ -65,6 +69,20 @@ func validateSpawnRequest(req *spawnRequest) error {
 	}
 	if !strings.Contains(req.ExecutablePath, `\`) && !strings.Contains(req.ExecutablePath, "/") {
 		return errors.New("executablePath must be an absolute path")
+	}
+	if req.PrivacyHookDLL != "" {
+		if len(req.PrivacyHookDLL) > 4096 {
+			return errors.New("privacyHookDll is too long")
+		}
+		if strings.ContainsAny(req.PrivacyHookDLL, "\x00\r\n\"") {
+			return errors.New("privacyHookDll contains illegal characters")
+		}
+		if !filepath.IsAbs(req.PrivacyHookDLL) {
+			return errors.New("privacyHookDll must be an absolute path")
+		}
+		if !strings.EqualFold(filepath.Ext(req.PrivacyHookDLL), ".dll") {
+			return errors.New("privacyHookDll must be a .dll file")
+		}
 	}
 	if len(req.Args) > 4096 {
 		return errors.New("too many arguments")
@@ -194,6 +212,82 @@ func buildEnvironmentBlock(env map[string]string) []uint16 {
 	return block
 }
 
+var (
+	procVirtualAllocEx = modKernel32.NewProc("VirtualAllocEx")
+	procVirtualFreeEx  = modKernel32.NewProc("VirtualFreeEx")
+	procLoadLibraryW   = modKernel32.NewProc("LoadLibraryW")
+	procQueueUserAPC   = modKernel32.NewProc("QueueUserAPC")
+)
+
+// queueDLLInjectionAPC loads dllPath into the target process by writing the
+// UTF-16 path into its address space and queuing LoadLibraryW(remoteAddr) as a
+// user-mode APC on its primary thread. A remote thread must not be created
+// while the process is still suspended because LdrInitializeProcess has not
+// run and LoadLibraryW would crash. The queued APC runs during NtTestAlert
+// immediately after ResumeThread, before the executable's entry point. On
+// success the remote allocation is intentionally retained for LoadLibraryW.
+func queueDLLInjectionAPC(processHandle, threadHandle windows.Handle, dllPath string) error {
+	if processHandle == 0 {
+		return errors.New("process handle is required")
+	}
+	if threadHandle == 0 {
+		return errors.New("thread handle is required")
+	}
+	if dllPath == "" {
+		return errors.New("dll path is required")
+	}
+	pathUTF16, err := windows.UTF16FromString(dllPath)
+	if err != nil {
+		return fmt.Errorf("encode dll path: %w", err)
+	}
+	pathSize := uintptr(len(pathUTF16) * 2)
+
+	remoteAddr, _, allocErr := procVirtualAllocEx.Call(
+		uintptr(processHandle),
+		0,
+		pathSize,
+		uintptr(windows.MEM_COMMIT|windows.MEM_RESERVE),
+		uintptr(windows.PAGE_READWRITE),
+	)
+	if remoteAddr == 0 {
+		return fmt.Errorf("VirtualAllocEx failed: %w", allocErr)
+	}
+	freeRemote := func() {
+		_, _, _ = procVirtualFreeEx.Call(uintptr(processHandle), remoteAddr, 0, uintptr(windows.MEM_RELEASE))
+	}
+
+	var written uintptr
+	if err := windows.WriteProcessMemory(processHandle, remoteAddr, (*byte)(unsafe.Pointer(&pathUTF16[0])), pathSize, &written); err != nil {
+		freeRemote()
+		return fmt.Errorf("WriteProcessMemory failed: %w", err)
+	}
+	if written != pathSize {
+		freeRemote()
+		return fmt.Errorf("WriteProcessMemory wrote %d of %d bytes", written, pathSize)
+	}
+
+	if err := procLoadLibraryW.Find(); err != nil {
+		freeRemote()
+		return fmt.Errorf("resolve LoadLibraryW: %w", err)
+	}
+	if err := procQueueUserAPC.Find(); err != nil {
+		freeRemote()
+		return fmt.Errorf("resolve QueueUserAPC: %w", err)
+	}
+
+	queued, _, queueErr := procQueueUserAPC.Call(
+		procLoadLibraryW.Addr(),
+		uintptr(threadHandle),
+		remoteAddr,
+	)
+	if queued == 0 {
+		freeRemote()
+		return fmt.Errorf("QueueUserAPC failed: %w", queueErr)
+	}
+	// Do not free remoteAddr: LoadLibraryW(remoteAddr) runs after ResumeThread.
+	return nil
+}
+
 func runSpawnSuspended() int {
 	reader := bufio.NewReaderSize(os.Stdin, 64*1024)
 	line, err := readProtocolLine(reader)
@@ -287,13 +381,24 @@ func runSpawnSuspended() int {
 				emitJSON(spawnResumedMessage{Type: "resumed", OK: true})
 				continue
 			}
+			resumedMessage := spawnResumedMessage{Type: "resumed", OK: true}
+			if req.PrivacyHookDLL != "" {
+				if err := queueDLLInjectionAPC(processInfo.Process, processInfo.Thread, req.PrivacyHookDLL); err != nil {
+					resumedMessage.HookInjected = false
+					resumedMessage.HookError = err.Error()
+				} else {
+					resumedMessage.HookInjected = true
+				}
+			}
 			if _, err := windows.ResumeThread(processInfo.Thread); err != nil {
 				_ = windows.TerminateProcess(processInfo.Process, 1)
-				emitJSON(spawnResumedMessage{Type: "resumed", OK: false, Message: err.Error()})
+				resumedMessage.OK = false
+				resumedMessage.Message = err.Error()
+				emitJSON(resumedMessage)
 				return 1
 			}
 			resumed = true
-			emitJSON(spawnResumedMessage{Type: "resumed", OK: true})
+			emitJSON(resumedMessage)
 			// Keep watching stdin so a late "kill" still terminates the child.
 			go func() {
 				for {
@@ -328,4 +433,3 @@ func runSpawnSuspended() int {
 		}
 	}
 }
-

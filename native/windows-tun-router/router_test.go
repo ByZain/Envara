@@ -4,8 +4,11 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/netip"
@@ -122,11 +125,13 @@ func TestSpawnSuspendedAndJobObjectAttach(t *testing.T) {
 	}
 	defer func() { _ = cmd.Process.Kill() }()
 
+	missingHookDLL := filepath.Join(t.TempDir(), "missing-hook.dll")
 	req, _ := json.Marshal(map[string]any{
 		"executablePath": comspec,
 		"args":           []string{"/c", "exit", "0"},
 		"cwd":            t.TempDir(),
 		"env":            map[string]string{"SystemRoot": os.Getenv("SystemRoot"), "COMSPEC": comspec},
+		"privacyHookDll": missingHookDLL,
 	})
 	if _, err := stdin.Write(append(req, '\n')); err != nil {
 		t.Fatal(err)
@@ -177,6 +182,22 @@ func TestSpawnSuspendedAndJobObjectAttach(t *testing.T) {
 	}
 	if !strings.Contains(scanner.Text(), `"type":"resumed"`) {
 		t.Fatalf("unexpected resumed line: %s", scanner.Text())
+	}
+	var resumed spawnResumedMessage
+	if err := json.Unmarshal(scanner.Bytes(), &resumed); err != nil {
+		t.Fatalf("invalid resumed JSON: %v (%s)", err, scanner.Text())
+	}
+	if !resumed.OK {
+		t.Fatalf("expected launch to resume with the hook APC queued, got %+v", resumed)
+	}
+	// queueDLLInjectionAPC queues LoadLibraryW as a user-mode APC and reports
+	// whether QueueUserAPC accepted it. LoadLibraryW itself runs in the target
+	// after ResumeThread, so a missing file cannot be observed synchronously.
+	if !resumed.HookInjected {
+		t.Fatalf("expected queued hook APC to report hookInjected=true, got %+v", resumed)
+	}
+	if resumed.HookError != "" {
+		t.Fatalf("expected no queue-time hook error, got %+v", resumed)
 	}
 	if !scanner.Scan() {
 		t.Fatal("expected exited line")
@@ -375,6 +396,150 @@ func TestManagedTCPDirectDecisionSniffedHostPrecedence(t *testing.T) {
 	}
 	if !managedTCPDirectDecision(m, chinaIP, "114.114.114.114") {
 		t.Fatal("expected China IP literal host to route direct")
+	}
+}
+
+func TestAttachedAppStrictProxyForcesAllTrafficViaSOCKS5(t *testing.T) {
+	dir := t.TempDir()
+	rulesPath := filepath.Join(dir, "china-direct-rules.json")
+	doc := map[string]any{
+		"schema":    "envara.china-direct-rules",
+		"version":   1,
+		"enabled":   true,
+		"ipv4Cidrs": []string{"114.114.114.0/24", "223.5.5.0/24"},
+		"domains":   []string{"cn", "baidu.com"},
+	}
+	raw, _ := json.Marshal(doc)
+	if err := os.WriteFile(rulesPath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfgRaw, _ := json.Marshal(map[string]any{
+		"chinaEnabled":           true,
+		"chinaRulesPath":         rulesPath,
+		"customHosts":            []string{"git.internal.corp", "10.20.0.0/16", "192.168.50.10"},
+		"attachedAppStrictProxy": true,
+	})
+	var cfg directRulesConfig
+	if err := json.Unmarshal(cfgRaw, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.AttachedAppStrictProxy {
+		t.Fatal("expected attachedAppStrictProxy JSON field to decode")
+	}
+
+	m := newDirectRuleMatcher()
+	if err := m.update(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if !m.isStrictProxy() {
+		t.Fatal("expected strict proxy matcher to report isStrictProxy=true")
+	}
+	if !m.matchHost("www.baidu.com") || !m.matchHost("git.internal.corp") || !m.matchIP(netip.MustParseAddr("114.114.114.114")) {
+		t.Fatal("expected underlying direct rules to still match while strict proxy is enabled")
+	}
+
+	chinaIP := netip.MustParseAddr("114.114.114.114")
+	customIP := netip.MustParseAddr("10.20.1.5")
+	customSingleIP := netip.MustParseAddr("192.168.50.10")
+	foreignIP := netip.MustParseAddr("1.1.1.1")
+	baiduHost := sniffHost(buildMinimalClientHello("baidu.com"))
+	if baiduHost != "baidu.com" {
+		t.Fatalf("expected sniffed SNI baidu.com, got %q", baiduHost)
+	}
+	httpBaiduHost := sniffHost([]byte("GET / HTTP/1.1\r\nHost: baidu.com\r\n\r\n"))
+	if httpBaiduHost != "baidu.com" {
+		t.Fatalf("expected sniffed HTTP Host baidu.com, got %q", httpBaiduHost)
+	}
+
+	cases := []struct {
+		name string
+		ip   netip.Addr
+		host string
+	}{
+		{name: "China domain baidu.com", ip: foreignIP, host: baiduHost},
+		{name: "China domain baidu.com over China IP", ip: chinaIP, host: httpBaiduHost},
+		{name: "China IP without host", ip: chinaIP, host: ""},
+		{name: "China IP literal host", ip: chinaIP, host: chinaIP.String()},
+		{name: "custom whitelist domain", ip: foreignIP, host: "git.internal.corp"},
+		{name: "custom whitelist CIDR", ip: customIP, host: ""},
+		{name: "custom whitelist single IP", ip: customSingleIP, host: ""},
+		{name: "custom whitelist CIDR with domain", ip: customIP, host: "claude.ai"},
+		{name: "foreign IP without host", ip: foreignIP, host: ""},
+	}
+	for _, tc := range cases {
+		if managedTCPDirectDecision(m, tc.ip, tc.host) {
+			t.Fatalf("expected strict proxy to force %s through SOCKS5, but direct decision returned true", tc.name)
+		}
+	}
+
+	if err := m.update(directRulesConfig{
+		ChinaEnabled:           true,
+		ChinaRulesPath:         rulesPath,
+		CustomHosts:            []string{"git.internal.corp", "10.20.0.0/16", "192.168.50.10"},
+		AttachedAppStrictProxy: false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if m.isStrictProxy() {
+		t.Fatal("expected isStrictProxy=false after disabling attachedAppStrictProxy")
+	}
+	if !managedTCPDirectDecision(m, foreignIP, baiduHost) {
+		t.Fatal("expected baidu.com to route direct when strict proxy is disabled")
+	}
+	if !managedTCPDirectDecision(m, chinaIP, "") {
+		t.Fatal("expected China IP to route direct when strict proxy is disabled")
+	}
+	if !managedTCPDirectDecision(m, foreignIP, "git.internal.corp") {
+		t.Fatal("expected custom whitelist domain to route direct when strict proxy is disabled")
+	}
+	if !managedTCPDirectDecision(m, customIP, "") {
+		t.Fatal("expected custom whitelist CIDR to route direct when strict proxy is disabled")
+	}
+	if !managedTCPDirectDecision(m, customSingleIP, "") {
+		t.Fatal("expected custom whitelist single IP to route direct when strict proxy is disabled")
+	}
+}
+
+func TestValidateSpawnRequestPrivacyHookDLL(t *testing.T) {
+	baseRequest := func() spawnRequest {
+		return spawnRequest{
+			ExecutablePath: `C:\Windows\System32\cmd.exe`,
+		}
+	}
+
+	validPaths := []string{
+		"",
+		`C:\Program Files\Envara\EnvaraPrivacyHook.dll`,
+		`D:\envara\hooks\EnvaraPrivacyHook.DLL`,
+		`C:\` + strings.Repeat("a", 4000) + `\hook.dll`,
+	}
+	for _, dllPath := range validPaths {
+		req := baseRequest()
+		req.PrivacyHookDLL = dllPath
+		if err := validateSpawnRequest(&req); err != nil {
+			t.Fatalf("expected PrivacyHookDLL %q to be accepted, got %v", dllPath, err)
+		}
+	}
+
+	invalidPaths := []string{
+		`EnvaraPrivacyHook.dll`,
+		`hooks\EnvaraPrivacyHook.dll`,
+		`\Program Files\Envara\EnvaraPrivacyHook.dll`,
+		`C:EnvaraPrivacyHook.dll`,
+		`C:\Program Files\Envara\EnvaraPrivacyHook.exe`,
+		`C:\Program Files\Envara\EnvaraPrivacyHook`,
+		`C:\Program Files\Envara\EnvaraPrivacyHook.dll" /c calc`,
+		"C:\\Program Files\\Envara\\EnvaraPrivacyHook.dll\r\n",
+		"C:\\Program Files\\Envara\\EnvaraPrivacyHook\x00.dll",
+		`C:\` + strings.Repeat("a", 4096) + `.dll`,
+	}
+	for _, dllPath := range invalidPaths {
+		req := baseRequest()
+		req.PrivacyHookDLL = dllPath
+		if err := validateSpawnRequest(&req); err == nil {
+			t.Fatalf("expected invalid PrivacyHookDLL %q to be rejected", dllPath)
+		}
 	}
 }
 
@@ -651,5 +816,266 @@ func TestDaemonStateOnDemandTunLifecycle(t *testing.T) {
 	case <-timerFired:
 		t.Fatal("conflict timer fired after idle teardown")
 	default:
+	}
+}
+
+func TestDNSQueryEncodingAndResponseParsing(t *testing.T) {
+	query, err := encodeDNSQuery("WWW.Example.COM.", 0x1a2b)
+	if err != nil {
+		t.Fatalf("encodeDNSQuery: %v", err)
+	}
+	questionName := []byte{
+		0x03, 'w', 'w', 'w',
+		0x07, 'e', 'x', 'a', 'm', 'p', 'l', 'e',
+		0x03, 'c', 'o', 'm',
+		0x00,
+	}
+	want := make([]byte, 0, 12+len(questionName)+4)
+	want = append(want,
+		0x1a, 0x2b, // transaction ID
+		0x01, 0x00, // standard query with recursion desired
+		0x00, 0x01, // QDCOUNT
+		0x00, 0x00, // ANCOUNT
+		0x00, 0x00, // NSCOUNT
+		0x00, 0x00, // ARCOUNT
+	)
+	want = append(want, questionName...)
+	want = append(want, 0x00, 0x01, 0x00, 0x01) // QTYPE=A, QCLASS=IN
+
+	if !bytes.Equal(query, want) {
+		t.Fatalf("DNS query encoding mismatch:\n got %x\nwant %x", query, want)
+	}
+	framed := frameDNSQuery(query)
+	if len(framed) != len(query)+2 || binary.BigEndian.Uint16(framed[0:2]) != uint16(len(query)) {
+		t.Fatalf("DNS-over-TCP length prefix is incorrect: %x", framed[:2])
+	}
+	if !bytes.Equal(framed[2:], query) {
+		t.Fatal("DNS-over-TCP frame body does not match the encoded query")
+	}
+
+	// Build a response with a CNAME, compressed name pointers (including a
+	// chained pointer), multiple A records, and an AAAA record to skip.
+	response := make([]byte, 12)
+	binary.BigEndian.PutUint16(response[0:2], 0x1a2b)
+	binary.BigEndian.PutUint16(response[2:4], 0x8180)
+	binary.BigEndian.PutUint16(response[4:6], 1)
+	binary.BigEndian.PutUint16(response[6:8], 5)
+
+	questionOffset := len(response) // 12
+	response = append(response, questionName...)
+	exampleOffset := questionOffset + 4 // offset of "example.com" (16)
+	response = append(response, 0x00, 0x01, 0x00, 0x01)
+
+	appendPointer := func(dst []byte, offset int) []byte {
+		return append(dst, byte(0xC0|(offset>>8)), byte(offset))
+	}
+	appendRR := func(dst []byte, name []byte, rrType uint16, rdata []byte) []byte {
+		dst = append(dst, name...)
+		var header [10]byte
+		binary.BigEndian.PutUint16(header[0:2], rrType)
+		binary.BigEndian.PutUint16(header[2:4], splitDNSClassIN)
+		binary.BigEndian.PutUint32(header[4:8], 60)
+		binary.BigEndian.PutUint16(header[8:10], uint16(len(rdata)))
+		dst = append(dst, header[:]...)
+		return append(dst, rdata...)
+	}
+
+	// Answer 1: CNAME whose compressed RDATA must be skipped.
+	cnameRData := append([]byte{3, 'c', 'd', 'n'}, appendPointer(nil, exampleOffset)...)
+	response = appendRR(response, appendPointer(nil, questionOffset), 5, cnameRData)
+	// Answer 2: A record for www.example.com via a compression pointer.
+	response = appendRR(response, appendPointer(nil, questionOffset), splitDNSTypeA, []byte{1, 2, 3, 4})
+	// Answer 3: A record for api.example.com using a label plus a pointer.
+	apiNameOffset := len(response)
+	apiName := append([]byte{3, 'a', 'p', 'i'}, appendPointer(nil, exampleOffset)...)
+	response = appendRR(response, apiName, splitDNSTypeA, []byte{5, 6, 7, 8})
+	// Answer 4: A record pointing at answer 3's compressed name (chained pointer).
+	response = appendRR(response, appendPointer(nil, apiNameOffset), splitDNSTypeA, []byte{9, 10, 11, 12})
+	// Answer 5: AAAA record, ignored because only class-IN A records count.
+	response = appendRR(response, appendPointer(nil, questionOffset), 28, make([]byte, 16))
+
+	ips, err := parseDNSARecords(response, 0x1a2b)
+	if err != nil {
+		t.Fatalf("parseDNSARecords: %v", err)
+	}
+	wantIPs := []string{"1.2.3.4", "5.6.7.8", "9.10.11.12"}
+	if strings.Join(ips, ",") != strings.Join(wantIPs, ",") {
+		t.Fatalf("expected A records %v, got %v", wantIPs, ips)
+	}
+
+	if name, next, err := parseDNSName(response, apiNameOffset); err != nil || name != "api.example.com" || next != apiNameOffset+len(apiName) {
+		t.Fatalf("parseDNSName(api) = (%q, %d, %v)", name, next, err)
+	}
+	if _, err := parseDNSARecords(response, 0x9999); err == nil {
+		t.Fatal("expected transaction ID mismatch to be rejected")
+	}
+
+	// A self-referential compression pointer must be rejected without looping.
+	loop := make([]byte, 12)
+	binary.BigEndian.PutUint16(loop[0:2], 0x1a2b)
+	binary.BigEndian.PutUint16(loop[2:4], 0x8180)
+	binary.BigEndian.PutUint16(loop[4:6], 1)
+	binary.BigEndian.PutUint16(loop[6:8], 1)
+	loop = append(loop, 0x00, 0x00, 0x01, 0x00, 0x01) // root question, A, IN
+	loopAnswerOffset := len(loop)
+	loop = append(loop, byte(0xC0|(loopAnswerOffset>>8)), byte(loopAnswerOffset))
+	loop = append(loop, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 60, 0x00, 0x04, 1, 2, 3, 4)
+	if _, err := parseDNSARecords(loop, 0x1a2b); err == nil {
+		t.Fatal("expected self-referential DNS compression pointer to be rejected")
+	}
+}
+
+func newSplitDNSTestServer(t *testing.T, strictProxy bool) (*splitDNSServer, *jobSplitHandler, string) {
+	t.Helper()
+	dir := t.TempDir()
+	rulesPath := filepath.Join(dir, "china-direct-rules.json")
+	doc := map[string]any{
+		"schema":    "envara.china-direct-rules",
+		"version":   1,
+		"enabled":   true,
+		"ipv4Cidrs": []string{"114.114.114.0/24"},
+		"domains":   []string{"cn", "baidu.com"},
+	}
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(rulesPath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	handler := newJobSplitHandler(nil, nil)
+	route := socksRoute{Host: "127.0.0.1", Port: 10808, Username: "envara", Password: "secret"}
+	handler.routeMu.Lock()
+	handler.sessions["session-a"] = sessionPolicy{route: route}
+	handler.routeMu.Unlock()
+	if err := handler.direct.update(directRulesConfig{
+		ChinaEnabled:           true,
+		ChinaRulesPath:         rulesPath,
+		CustomHosts:            []string{"git.internal.corp"},
+		AttachedAppStrictProxy: strictProxy,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pipeName := fmt.Sprintf("envara-wintun-dns-test-%d", time.Now().UnixNano())
+	server, err := newSplitDNSServer(pipeName, strings.Repeat("ab", 32), "", handler)
+	if err != nil {
+		t.Fatalf("newSplitDNSServer: %v", err)
+	}
+	return server, handler, rulesPath
+}
+
+func TestSplitDNSServerRouteDecision(t *testing.T) {
+	server, handler, rulesPath := newSplitDNSTestServer(t, false)
+	if !strings.HasPrefix(server.name, `\\.\pipe\envara-wintun-dns-test-`) || !strings.HasSuffix(server.name, "-dns") {
+		t.Fatalf("unexpected DNS pipe path %q", server.name)
+	}
+	if server.sddl != buildPipeSDDL("") {
+		t.Fatalf("expected split DNS pipe to reuse buildPipeSDDL, got %q", server.sddl)
+	}
+	fullPathServer, err := newSplitDNSServer(strings.TrimSuffix(server.name, "-dns"), strings.Repeat("ab", 32), "", handler)
+	if err != nil {
+		t.Fatalf("newSplitDNSServer(full pipe path): %v", err)
+	}
+	if fullPathServer.name != server.name {
+		t.Fatalf("expected full pipe path %q to yield %q, got %q", server.name, server.name, fullPathServer.name)
+	}
+	if _, err := newSplitDNSServer("", strings.Repeat("ab", 32), "", handler); err == nil {
+		t.Fatal("expected empty pipe name to be rejected")
+	}
+	if _, err := newSplitDNSServer("envara-wintun-dns-test", "not-a-token", "", handler); err == nil {
+		t.Fatal("expected invalid pipe token to be rejected")
+	}
+
+	decision, err := server.decideRoute("session-a", "WWW.BAIDU.COM.")
+	if err != nil {
+		t.Fatalf("decideRoute(China host): %v", err)
+	}
+	if decision.action != "local" || decision.host != "www.baidu.com" {
+		t.Fatalf("expected China domain to resolve locally as www.baidu.com, got %+v", decision)
+	}
+	decision, err = server.decideRoute("session-a", "git.internal.corp")
+	if err != nil || decision.action != "local" {
+		t.Fatalf("expected custom direct host to resolve locally, got %+v err %v", decision, err)
+	}
+	decision, err = server.decideRoute("session-a", "claude.ai")
+	if err != nil || decision.action != "proxy" {
+		t.Fatalf("expected foreign domain to use proxy resolution, got %+v err %v", decision, err)
+	}
+
+	if err := handler.direct.update(directRulesConfig{
+		ChinaEnabled:           true,
+		ChinaRulesPath:         rulesPath,
+		CustomHosts:            []string{"git.internal.corp"},
+		AttachedAppStrictProxy: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, host := range []string{"www.baidu.com", "git.internal.corp", "claude.ai"} {
+		decision, err := server.decideRoute("session-a", host)
+		if err != nil {
+			t.Fatalf("decideRoute(%q) under strict proxy: %v", host, err)
+		}
+		if decision.action != "proxy" {
+			t.Fatalf("expected %q to use proxy resolution under strict proxy, got %+v", host, decision)
+		}
+	}
+
+	handler.routeMu.Lock()
+	blocked := handler.sessions["session-a"]
+	blocked.blocked = true
+	handler.sessions["session-blocked"] = blocked
+	handler.routeMu.Unlock()
+	if _, err := server.decideRoute("session-blocked", "claude.ai"); !errors.Is(err, errDNSSessionBlocked) {
+		t.Fatalf("expected blocked session error, got %v", err)
+	}
+	if _, err := server.decideRoute("missing-session", "claude.ai"); !errors.Is(err, errDNSSessionNotFound) {
+		t.Fatalf("expected missing session error, got %v", err)
+	}
+	for _, host := range []string{"", ".", "1.1.1.1", "bad host", "-bad.com", "a..b", "example.com:443"} {
+		if _, err := server.decideRoute("session-a", host); !errors.Is(err, errDNSInvalidHost) {
+			t.Fatalf("expected invalid host %q to be rejected, got %v", host, err)
+		}
+	}
+}
+
+func TestSplitDNSServerProcessAndCache(t *testing.T) {
+	server, _, _ := newSplitDNSTestServer(t, false)
+	resolveCalls := 0
+	server.resolve = func(_ context.Context, _ socksRoute, host string) ([]string, error) {
+		resolveCalls++
+		if host == "fail.example" {
+			return nil, errors.New("simulated DNS failure")
+		}
+		return []string{"203.0.113.10", "203.0.113.11"}, nil
+	}
+
+	ctx := context.Background()
+	local := server.process(ctx, splitDNSRequest{SessionID: "session-a", Host: "www.baidu.com"})
+	if !local.OK || local.Action != "local" || len(local.IPs) != 0 {
+		t.Fatalf("expected local split-DNS decision, got %+v", local)
+	}
+	if resolveCalls != 0 {
+		t.Fatalf("local decision must not invoke proxy resolution, got %d calls", resolveCalls)
+	}
+
+	first := server.process(ctx, splitDNSRequest{SessionID: "session-a", Host: "claude.ai"})
+	if !first.OK || first.Action != "resolved" || strings.Join(first.IPs, ",") != "203.0.113.10,203.0.113.11" {
+		t.Fatalf("expected resolved reply, got %+v", first)
+	}
+	second := server.process(ctx, splitDNSRequest{SessionID: "session-a", Host: "CLAUDE.AI."})
+	if !second.OK || second.Action != "resolved" || strings.Join(second.IPs, ",") != "203.0.113.10,203.0.113.11" {
+		t.Fatalf("expected cached resolved reply, got %+v", second)
+	}
+	if resolveCalls != 1 {
+		t.Fatalf("expected a single resolver call within the cache TTL, got %d", resolveCalls)
+	}
+
+	failed := server.process(ctx, splitDNSRequest{SessionID: "session-a", Host: "fail.example"})
+	if failed.OK || failed.Action != "error" || failed.Code != "DNS_RESOLVE_FAILED" {
+		t.Fatalf("expected DNS_RESOLVE_FAILED reply, got %+v", failed)
+	}
+	missing := server.process(ctx, splitDNSRequest{SessionID: "missing-session", Host: "claude.ai"})
+	if missing.OK || missing.Action != "error" || missing.Code != "SESSION_NOT_FOUND" {
+		t.Fatalf("expected SESSION_NOT_FOUND reply, got %+v", missing)
 	}
 }

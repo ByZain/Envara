@@ -260,7 +260,7 @@ func (h *gidSplitHandler) NewConnectionEx(ctx context.Context, conn net.Conn, so
 // may route a named host direct. China IP ranges apply only when no domain name
 // is known.
 func managedTCPDirectDecision(matcher *directRuleMatcher, dstIP netip.Addr, host string) bool {
-	if matcher == nil {
+	if matcher == nil || matcher.isStrictProxy() {
 		return false
 	}
 	if host != "" {

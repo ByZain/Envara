@@ -10,7 +10,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { access, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { execFile, spawn as spawnChild } from 'node:child_process';
@@ -29,6 +29,29 @@ const validWindowsExecutablePath = value => typeof value === 'string' && path.is
   /\.exe$/i.test(value) && value.length > 5 && value.length <= 4096 && !/[\0\r\n"]/.test(value);
 const fail = (code, message = '附加软件启动失败。') => Object.assign(new Error(message), { code });
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+function normalizeCountryCode(value) {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return /^[A-Za-z]{2}$/.test(trimmed) ? trimmed.toUpperCase() : null;
+}
+
+function inferCountryCodeFromLocale(locale) {
+  if (typeof locale !== 'string') return null;
+  const match = /[-_]([A-Za-z]{2})(?:$|[-_])/.exec(locale.trim());
+  return match ? match[1].toUpperCase() : null;
+}
+
+export function buildWindowsEnvironmentIdentity(profileId) {
+  const digest = createHash('sha256').update(String(profileId ?? '')).digest('hex');
+  const variant = ((Number.parseInt(digest[16], 16) & 0x3) | 0x8).toString(16);
+  return {
+    machineGuid: `${digest.slice(0, 8)}-${digest.slice(8, 12)}-4${digest.slice(13, 16)}-${variant}${digest.slice(17, 20)}-${digest.slice(20, 32)}`,
+    mac: `02:${digest.slice(32, 34)}:${digest.slice(34, 36)}:${digest.slice(36, 38)}:${digest.slice(38, 40)}:${digest.slice(40, 42)}`,
+    computerName: `DESKTOP-${digest.slice(42, 49).toUpperCase()}`,
+    userName: `user_${digest.slice(49, 57)}`,
+  };
+}
 
 export async function prepareWindowsAttachedAppDataPaths({ dataRoot, environmentId, registrationId }) {
   const base = path.join(dataRoot, environmentId, registrationId);
@@ -66,7 +89,7 @@ export async function prepareWindowsAttachedAppDataPaths({ dataRoot, environment
   };
 }
 
-export function buildWindowsTransparentAppArgs({ executablePath, paths }) {
+export function buildWindowsTransparentAppArgs({ executablePath, paths, privacyHookActive = false }) {
   const baseName = path.basename(executablePath).toLowerCase();
   const isVSCode = VSCODE_BASENAMES.has(baseName);
   const args = [
@@ -74,20 +97,38 @@ export function buildWindowsTransparentAppArgs({ executablePath, paths }) {
     // through a host loopback proxy (e.g. Clash 127.0.0.1:17890).
     '--no-proxy-server',
     '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
+  ];
+  if (privacyHookActive) {
+    args.push('--no-sandbox', '--disable-features=AsyncDns');
+  } else {
     // Disable Chromium's Windows WinRT geolocation backend and auto-deny web prompts.
-    '--disable-features=WinrtGeolocationImplementation',
-    '--deny-permission-prompts',
+    args.push('--disable-features=WinrtGeolocationImplementation', '--deny-permission-prompts');
+  }
+  args.push(
     `--user-data-dir=${paths.userData}`,
     '--lang=en-US',
     `--disk-cache-dir=${paths.cache}`,
-  ];
+  );
   if (isVSCode) {
     args.push(`--extensions-dir=${paths.extensions}`, `--shared-data-dir=${paths.sharedData}`);
   }
   return args;
 }
 
-export function buildWindowsTransparentAppEnv({ paths, timezone, locale, profileId, applicationId, baseEnv = process.env }) {
+export function buildWindowsTransparentAppEnv({
+  paths,
+  timezone,
+  locale,
+  geolocation = null,
+  countryCode = null,
+  privacyHookDllPath = null,
+  dnsPipe = null,
+  dnsToken = null,
+  dnsSessionId = null,
+  profileId,
+  applicationId,
+  baseEnv = process.env,
+}) {
   const env = {};
   for (const key of ['SystemRoot', 'WINDIR', 'COMSPEC', 'PATHEXT', 'PATH', 'Path', 'OS', 'NUMBER_OF_PROCESSORS',
     'PROCESSOR_ARCHITECTURE', 'ProgramData', 'ProgramFiles', 'ProgramFiles(x86)', 'CommonProgramFiles',
@@ -118,6 +159,30 @@ export function buildWindowsTransparentAppEnv({ paths, timezone, locale, profile
   env.ENVARA_APPLICATION_ID = applicationId;
   env.DO_NOT_TRACK = '1';
   env.DISABLE_TELEMETRY = '1';
+  if (typeof privacyHookDllPath === 'string' && privacyHookDllPath) {
+    env.ENVARA_PRIVACY_HOOK_DLL = privacyHookDllPath;
+    env.ENVARA_FAKE_TZ = timezone || 'UTC';
+    env.ENVARA_FAKE_LOCALE = locale || 'en-US';
+    const normalizedCountry = normalizeCountryCode(countryCode);
+    if (normalizedCountry) env.ENVARA_FAKE_COUNTRY = normalizedCountry;
+    if (geolocation && Number.isFinite(geolocation.latitude) && Number.isFinite(geolocation.longitude)) {
+      env.ENVARA_FAKE_LAT = String(geolocation.latitude);
+      env.ENVARA_FAKE_LON = String(geolocation.longitude);
+      env.ENVARA_FAKE_ACC = String(Number.isFinite(geolocation.accuracy) && geolocation.accuracy > 0 ? geolocation.accuracy : 50000);
+    }
+    const identity = buildWindowsEnvironmentIdentity(profileId);
+    env.ENVARA_FAKE_MACHINE_GUID = identity.machineGuid;
+    env.ENVARA_FAKE_MAC = identity.mac;
+    env.ENVARA_FAKE_COMPUTERNAME = identity.computerName;
+    env.ENVARA_FAKE_USERNAME = identity.userName;
+    env.COMPUTERNAME = identity.computerName;
+    env.USERNAME = identity.userName;
+  }
+  if (dnsPipe && dnsToken && dnsSessionId) {
+    env.ENVARA_DNS_PIPE = dnsPipe;
+    env.ENVARA_DNS_TOKEN = dnsToken;
+    env.ENVARA_DNS_SESSION = dnsSessionId;
+  }
   // Explicitly omit HTTP_PROXY / HTTPS_PROXY / ALL_PROXY so apps stay proxy-unaware.
   return env;
 }
@@ -224,6 +289,7 @@ export class ElevatedWinTunDaemonClient {
     this.readyTimeoutMs = readyTimeoutMs;
     this.pipeName = null;
     this.pipePath = null;
+    this.dnsPipe = null;
     this.token = null;
     this.socket = null;
     this.rl = null;
@@ -315,6 +381,7 @@ export class ElevatedWinTunDaemonClient {
       }
       this.pipeName = pipeName;
       this.pipePath = pipePath;
+      this.dnsPipe = typeof readyPayload.dnsPipe === 'string' && readyPayload.dnsPipe ? readyPayload.dnsPipe : `${pipePath}-dns`;
       this.token = token;
       this.socket = socket;
       this.utun = typeof readyPayload.utun === 'string' ? readyPayload.utun : null;
@@ -343,6 +410,7 @@ export class ElevatedWinTunDaemonClient {
           this.rl = null;
           this.readyPromise = null;
           this.utun = null;
+          this.dnsPipe = null;
         }
         for (const [id, item] of this.pending) {
           clearTimeout(item.timer);
@@ -415,6 +483,7 @@ export class ElevatedWinTunDaemonClient {
     this.rl = null;
     this.readyPromise = null;
     this.utun = null;
+    this.dnsPipe = null;
   }
 }
 
@@ -435,10 +504,12 @@ export class WindowsTransparentTunRouting {
     checkTunConflict = null,
     daemonClient = null,
     getDirectRulesConfig = null,
+    privacyHookDllPath = null,
   } = {}) {
     if (typeof dataRoot !== 'string' || !path.isAbsolute(dataRoot)) throw fail('APPLICATION_ROUTING_UNAVAILABLE');
     this.dataRoot = dataRoot;
     this.tunRouterPath = tunRouterPath;
+    this.privacyHookDllPath = typeof privacyHookDllPath === 'string' && privacyHookDllPath.trim() ? privacyHookDllPath : null;
     this.inspectApplication = inspectApplication;
     this.inspectCompatibility = inspectCompatibility;
     this.onEvent = onNotionTrialEvent;
@@ -665,7 +736,7 @@ export class WindowsTransparentTunRouting {
     try { Promise.resolve(this.persistDiagnostics(report)).catch(() => {}); } catch {}
   }
 
-  spawnSuspendedProcess({ executablePath, args, cwd, env }) {
+  spawnSuspendedProcess({ executablePath, args, cwd, env, privacyHookDll = null }) {
     const helper = this.spawn(this.tunRouterPath, ['--spawn-suspended'], {
       shell: false,
       windowsHide: true,
@@ -708,7 +779,9 @@ export class WindowsTransparentTunRouting {
     helper.once('error', onClose);
     helper.once('close', onClose);
 
-    helper.stdin.write(`${JSON.stringify({ executablePath, args, cwd, env })}\n`);
+    const request = { executablePath, args, cwd, env };
+    if (typeof privacyHookDll === 'string' && privacyHookDll) request.privacyHookDll = privacyHookDll;
+    helper.stdin.write(`${JSON.stringify(request)}\n`);
 
     return {
       spawned,
@@ -829,11 +902,34 @@ export class WindowsTransparentTunRouting {
         state.phase = 'preparing';
         this.emitEvent(state, 'preparing');
 
-        const launchArgs = buildWindowsTransparentAppArgs({ executablePath: local.executablePath, paths });
+        let privacyHookActive = false;
+        if (this.privacyHookDllPath) {
+          try {
+            await access(this.privacyHookDllPath, constants.R_OK);
+            privacyHookActive = true;
+          } catch {
+            privacyHookActive = false;
+          }
+        }
+        const countryCode = privacyHookActive
+          ? (normalizeCountryCode(context.selectedLocation?.countryCode)
+            ?? normalizeCountryCode(context.network?.countryCode)
+            ?? normalizeCountryCode(context.network?.country)
+            ?? inferCountryCodeFromLocale(context.locale))
+          : null;
+        const launchArgs = buildWindowsTransparentAppArgs({ executablePath: local.executablePath, paths, privacyHookActive });
         const childEnv = buildWindowsTransparentAppEnv({
           paths,
           timezone: context.timezone || 'UTC',
           locale: context.locale || null,
+          geolocation: context.geolocation ?? null,
+          countryCode,
+          privacyHookDllPath: privacyHookActive ? this.privacyHookDllPath : null,
+          ...(privacyHookActive ? {
+            dnsPipe: this.daemon.dnsPipe,
+            dnsToken: this.daemon.token,
+            dnsSessionId: runId,
+          } : {}),
           profileId: application.profileId,
           applicationId: application.id,
         });
@@ -844,6 +940,7 @@ export class WindowsTransparentTunRouting {
           args: launchArgs,
           cwd: context.cwd || paths.home,
           env: childEnv,
+          ...(privacyHookActive ? { privacyHookDll: this.privacyHookDllPath } : {}),
         });
         const { pid, creationTime } = await spawner.spawned;
         run.rootPid = pid;

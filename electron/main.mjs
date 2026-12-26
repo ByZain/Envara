@@ -988,11 +988,15 @@ async function initializeDesktopServices({ checkOpen }) {
         throw Object.assign(new Error('附加软件的导入资料尚未恢复，请停止软件后重试。'), { code });
       }
     };
-    const getDirectRulesConfig = () => ({
-      chinaEnabled: chinaDirectRules?.enabled === true,
-      chinaRulesPath: chinaDirectRules?.filePath ?? '',
-      customHosts: terminal?.globalDirectHosts?.() ?? [],
-    });
+    const getDirectRulesConfig = () => {
+      const customHosts = terminal?.globalDirectHosts?.() ?? [];
+      return chinaDirectRules
+        ? chinaDirectRules.routerConfig(customHosts)
+        : { chinaEnabled: false, chinaRulesPath: '', customHosts, attachedAppStrictProxy: false };
+    };
+    const privacyHookDllPath = process.platform === 'win32'
+      ? path.join(routingRoot, 'win32', process.arch, 'EnvaraPrivacyHook.dll')
+      : null;
     const applicationRouting = process.platform === 'darwin'
       ? macBackend === 'app-proxy'
         ? new MacOSApplicationRouting({
@@ -1032,6 +1036,7 @@ async function initializeDesktopServices({ checkOpen }) {
         ? new WindowsTransparentTunRouting({
           dataRoot: attachedAppDataRoot,
           tunRouterPath: path.join(routingRoot, 'win32', process.arch, 'EnvaraWinTunRouter.exe'),
+          privacyHookDllPath,
           getDirectRulesConfig,
           onNotionTrialEvent: event => { console.info('Envara attached application', JSON.stringify(event)); void publish(); },
           onNotionTrialDiagnostics: report => notionDiagnostics.save(report),
