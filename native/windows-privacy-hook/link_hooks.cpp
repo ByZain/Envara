@@ -227,6 +227,51 @@ bool StartsWithIgnoreCaseWide(const wchar_t* value, const wchar_t* prefix)
     return true;
 }
 
+bool IsWideSpace(wchar_t value)
+{
+    return value == L' ' || value == L'\t' || value == L'\r' || value == L'\n';
+}
+
+// Chromium and Electron wrap lpFile in double quotes (for example
+// L"\"https://example.com/\""). Strip surrounding whitespace and matching
+// quote pairs before classifying the target so quoted URLs are intercepted.
+std::wstring NormalizeShellArgument(const wchar_t* value)
+{
+    if (!value) {
+        return std::wstring();
+    }
+
+    constexpr size_t kMaxArgumentScan = kMaxLinkUrlLength + 64;
+    size_t length = 0;
+    while (length <= kMaxArgumentScan && value[length] != L'\0') {
+        ++length;
+    }
+    if (length == 0 || length > kMaxArgumentScan) {
+        return std::wstring();
+    }
+
+    const wchar_t* start = value;
+    const wchar_t* end = value + length;
+    while (start < end && IsWideSpace(*start)) {
+        ++start;
+    }
+    while (end > start && IsWideSpace(*(end - 1))) {
+        --end;
+    }
+    while (end - start >= 2 && *start == L'"' && *(end - 1) == L'"') {
+        ++start;
+        --end;
+        while (start < end && IsWideSpace(*start)) {
+            ++start;
+        }
+        while (end > start && IsWideSpace(*(end - 1))) {
+            --end;
+        }
+    }
+
+    return std::wstring(start, static_cast<size_t>(end - start));
+}
+
 bool IsDefaultOpenVerb(const wchar_t* verb)
 {
     if (!verb || verb[0] == L'\0') {
@@ -755,13 +800,16 @@ LinkReplyAction ParseLinkReplyAction(const std::string& body)
 LinkDecision EvaluateLink(const wchar_t* verb, const wchar_t* file)
 {
     const EnvaraPrivacyConfig& config = GetEnvaraPrivacyConfig();
-    if (!ShouldInterceptLink(config, verb, file)) {
-        return LinkDecision::PassThrough;
-    }
 
     try {
+        const std::wstring normalizedVerb = NormalizeShellArgument(verb);
+        const std::wstring normalizedFile = NormalizeShellArgument(file);
+        if (!ShouldInterceptLink(config, normalizedVerb.c_str(), normalizedFile.c_str())) {
+            return LinkDecision::PassThrough;
+        }
+
         std::string url;
-        if (!WideToUtf8(file, url)) {
+        if (!WideToUtf8(normalizedFile.c_str(), url)) {
             return LinkDecision::FailClosed;
         }
 
