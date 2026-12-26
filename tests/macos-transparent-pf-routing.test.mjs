@@ -715,3 +715,27 @@ test('TransparentTunRootDaemon pushes set-direct-rules before add-gid and suppor
   await daemon.cleanupRun('run-direct-1', 'stopped', null, { notify: false });
 });
 
+test('MacOSTransparentPFRouting.beginShutdown requests stop on every active run immediately', async t => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'envara-tpf-begin-shutdown-'));
+  t.after(() => rm(tmp, { recursive: true, force: true }));
+  const routing = new MacOSTransparentPFRouting({
+    dataRoot: path.join(tmp, 'attached-app-data'),
+    helperPath: helperBin,
+    tunRouterPath: tunRouterBin,
+    daemonScript,
+    nodePath: process.execPath,
+  });
+  let stopped = false;
+  routing.runs.set('app_1', {
+    applicationId: 'app_1',
+    stopRequested: false,
+    stopResolve: () => { stopped = true; },
+    state: { active: true, phase: 'running' },
+  });
+  routing.beginShutdown();
+  assert.equal(routing.closing, true);
+  assert.equal(routing.runs.get('app_1').stopRequested, true);
+  assert.equal(stopped, true);
+});
+
+

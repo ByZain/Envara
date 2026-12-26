@@ -985,11 +985,14 @@ export class WindowsTransparentTunRouting {
         attached = true;
         state.staged = true;
 
-        // 3. Only after Job + WFP loopback fence + Wintun route are active, resume.
-        await spawner.resume();
-        state.resumed = true;
-        state.phase = 'running';
-        this.emitEvent(state, 'running');
+        // 3. Only after Job + WFP loopback fence + Wintun route are active, resume
+        //    (unless a stop or application shutdown was already requested while starting).
+        if (!run.stopRequested && !this.closing) {
+          await spawner.resume();
+          state.resumed = true;
+          state.phase = 'running';
+          this.emitEvent(state, 'running');
+        }
 
         // Wait for the whole Job Object process family to finish (via daemon
         // `session-ended` when ActiveProcesses reaches 0), a route conflict,
@@ -997,7 +1000,9 @@ export class WindowsTransparentTunRouting {
         // keeps Squirrel launcher stubs (like Claude Desktop's outer claude.exe)
         // alive while app-x.y.z/claude.exe runs inside the same Job.
         const endedPromise = new Promise(resolve => { run.endedResolve = resolve; });
-        const stopPromise = new Promise(resolve => { run.stopResolve = resolve; });
+        const stopPromise = run.stopRequested || this.closing
+          ? Promise.resolve()
+          : new Promise(resolve => { run.stopResolve = resolve; });
 
         const outcome = await Promise.race([
           endedPromise,
@@ -1096,6 +1101,10 @@ export class WindowsTransparentTunRouting {
 
   beginShutdown() {
     this.closing = true;
+    for (const run of this.runs.values()) {
+      run.stopRequested = true;
+      run.stopResolve?.();
+    }
   }
 
   async shutdown() {

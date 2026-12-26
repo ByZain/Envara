@@ -728,7 +728,9 @@ export class MacOSTransparentPFRouting {
         });
 
         const endedPromise = new Promise(resolve => { run.endedResolve = resolve; });
-        const stopPromise = new Promise(resolve => { run.stopResolve = resolve; });
+        const stopPromise = run.stopRequested || this.closing
+          ? Promise.resolve()
+          : new Promise(resolve => { run.stopResolve = resolve; });
 
         const started = await this.daemon.request({
           op: 'start',
@@ -848,6 +850,10 @@ export class MacOSTransparentPFRouting {
 
   beginShutdown() {
     this.closing = true;
+    for (const run of this.runs.values()) {
+      run.stopRequested = true;
+      run.stopResolve?.();
+    }
   }
 
   async syncDirectRules() {

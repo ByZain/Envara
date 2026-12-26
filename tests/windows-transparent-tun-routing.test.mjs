@@ -681,3 +681,77 @@ test('ElevatedWinTunDaemonClient terminates the known daemon pid when pipe conne
   assert.deepEqual(terminated, [43210]);
   assert.equal(existsSync(stageDir), false);
 });
+
+test('WindowsTransparentTunRouting.beginShutdown wakes running attached app so ApplicationService.shutdown never deadlocks', { timeout: 5000 }, async t => {
+  if (process.platform !== 'win32') return;
+  const root = await mkdtemp(path.join(os.tmpdir(), 'envara-win-begin-shutdown-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const routerBin = path.join(root, 'EnvaraWinTunRouter.exe');
+  await writeFile(routerBin, 'stub');
+  const appDir = path.join(root, 'Claude');
+  await mkdir(path.join(appDir, 'resources'), { recursive: true });
+  const appExe = path.join(appDir, 'claude.exe');
+  await writeFile(appExe, makeMinimalPE(2));
+  await writeFile(path.join(appDir, 'resources', 'app.asar'), 'asar');
+  await writeFile(path.join(appDir, 'icudtl.dat'), 'icu');
+
+  const daemonCalls = [];
+  const fakeDaemon = {
+    alive: true,
+    isAlive() { return this.alive; },
+    async ensureConnected() { this.alive = true; },
+    async request(payload) {
+      daemonCalls.push(payload.op);
+      if (payload.op === 'attach-session') return { attached: true, utun: 'EnvaraWinTun' };
+      if (payload.op === 'stop-session') return { cleaned: true, ok: true };
+      return { ok: true };
+    },
+    async close() { this.alive = false; },
+  };
+  let closeCalled = false;
+  const routing = new WindowsTransparentTunRouting({
+    dataRoot: path.join(root, 'data'),
+    tunRouterPath: routerBin,
+    daemonClient: fakeDaemon,
+    inspectApplication: async p => ({ path: p, executablePath: p, identity: 'path:' + 'c'.repeat(64), name: 'Claude' }),
+    verifyUpstream: async () => {},
+    checkTunConflict: async () => null,
+    exec: (_file, _args, _opts, cb) => cb(null, ''),
+  });
+  routing.spawnSuspendedProcess = () => ({
+    spawned: Promise.resolve({ pid: 51515, creationTime: '999999999999999' }),
+    resume: async () => {},
+    exited: new Promise(() => {}),
+    close: () => { closeCalled = true; },
+    kill: () => {},
+  });
+
+  // Simulate ApplicationService.serialized() holding the queue for the entire run.
+  let releaseQueue;
+  const runPromise = routing.controlledNotionTrial({
+    activationAuthorized: true,
+    application: { id: 'app_shutdown', profileId: 'prof_1', path: appExe, executablePath: appExe, identity: 'path:' + 'c'.repeat(64), name: 'Claude', args: [] },
+    context: {
+      profileId: 'prof_1',
+      cwd: root,
+      timezone: 'UTC',
+      network: { ok: true, ip: '203.0.113.10' },
+      proxyEndpoint: { protocol: 'socks5', host: '127.0.0.1', port: 10808, username: 'u', password: 'p' },
+    },
+  });
+  for (let i = 0; i < 40; i++) {
+    if (routing.controlledNotionTrialSnapshot({ applicationId: 'app_shutdown' }).phase === 'running') break;
+    await new Promise(r => setTimeout(r, 20));
+  }
+  assert.equal(routing.controlledNotionTrialSnapshot({ applicationId: 'app_shutdown' }).phase, 'running');
+
+  // ApplicationService.shutdown() calls beginShutdown() BEFORE awaiting the serialized queue.
+  routing.beginShutdown();
+  const finalState = await runPromise;
+  assert.equal(finalState.active, false);
+  assert.equal(finalState.cleanupComplete, true);
+  assert.ok(daemonCalls.includes('stop-session'));
+  assert.equal(closeCalled, true);
+  await routing.shutdown();
+  assert.equal(releaseQueue, undefined);
+});
