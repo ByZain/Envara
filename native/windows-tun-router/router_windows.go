@@ -79,6 +79,15 @@ type flowDecision struct {
 	route     socksRoute
 }
 
+const (
+	flowHighWaterMark = 4096
+	flowLowWaterMark  = 3072
+	flowStaleAge      = 15 * time.Second
+	flowPruneInterval = 30 * time.Second
+	tcpIdleTimeout    = 10 * time.Minute
+	tcpDrainTimeout   = 5 * time.Second
+)
+
 // jobSplitHandler implements tun.HandlerEx. Traffic whose owning PID belongs to
 // a registered Job Object is a managed session and is either proxied over the
 // session's loopback SOCKS5 route (IPv4 TCP only) or dropped fail-closed.
@@ -97,10 +106,14 @@ type jobSplitHandler struct {
 
 	flowMu sync.Mutex
 	flows  map[flowKey]flowDecision
+
+	pruneMu   sync.Mutex
+	pruneStop chan struct{}
+	pruneDone chan struct{}
 }
 
 func newJobSplitHandler(finder control.InterfaceFinder, monitor tun.DefaultInterfaceMonitor) *jobSplitHandler {
-	return &jobSplitHandler{
+	handler := &jobSplitHandler{
 		selfPID:  uint32(os.Getpid()),
 		resolver: newWindowsProcessResolver(),
 		jobs:     newWindowsJobManager(),
@@ -110,6 +123,8 @@ func newJobSplitHandler(finder control.InterfaceFinder, monitor tun.DefaultInter
 		sessions: make(map[string]sessionPolicy),
 		flows:    make(map[flowKey]flowDecision),
 	}
+	handler.startPrune()
+	return handler
 }
 
 func (h *jobSplitHandler) addSession(sessionID string, job windows.Handle, route socksRoute) error {
@@ -125,6 +140,7 @@ func (h *jobSplitHandler) addSession(sessionID string, job windows.Handle, route
 		return err
 	}
 	h.sessions[sessionID] = sessionPolicy{route: route}
+	h.startPrune()
 	return nil
 }
 
@@ -194,8 +210,13 @@ func (h *jobSplitHandler) terminateAllSessions() int {
 		delete(h.sessions, id)
 	}
 	h.routeMu.Unlock()
+	h.stopPrune()
 	terminated := h.jobs.terminateAll()
 	return terminated
+}
+
+func (h *jobSplitHandler) close() {
+	h.stopPrune()
 }
 
 func (h *jobSplitHandler) matchPolicy(sessionID string) (sessionPolicy, bool) {
@@ -234,17 +255,93 @@ func (h *jobSplitHandler) storeDecision(network string, source, destination M.So
 		src:     normalizeAddrPort(source.AddrPort()),
 		dst:     normalizeAddrPort(destination.AddrPort()),
 	}
+	now := time.Now()
 	h.flowMu.Lock()
-	if len(h.flows) > 4096 {
-		cutoff := time.Now().Add(-15 * time.Second)
-		for k, v := range h.flows {
-			if v.createdAt.Before(cutoff) {
-				delete(h.flows, k)
-			}
+	if len(h.flows) >= flowHighWaterMark {
+		h.pruneFlowsLocked(flowStaleAge, now)
+		if len(h.flows) >= flowHighWaterMark {
+			h.evictOldestFlowsLocked(flowLowWaterMark)
 		}
 	}
 	h.flows[key] = dec
 	h.flowMu.Unlock()
+}
+
+func (h *jobSplitHandler) pruneFlows(maxAge time.Duration) {
+	h.flowMu.Lock()
+	h.pruneFlowsLocked(maxAge, time.Now())
+	h.flowMu.Unlock()
+}
+
+func (h *jobSplitHandler) pruneFlowsLocked(maxAge time.Duration, now time.Time) {
+	cutoff := now.Add(-maxAge)
+	for key, dec := range h.flows {
+		if dec.createdAt.Before(cutoff) {
+			delete(h.flows, key)
+		}
+	}
+}
+
+type agedFlow struct {
+	key       flowKey
+	createdAt time.Time
+}
+
+func (h *jobSplitHandler) evictOldestFlowsLocked(target int) {
+	if target < 0 {
+		target = 0
+	}
+	if len(h.flows) <= target {
+		return
+	}
+	entries := make([]agedFlow, 0, len(h.flows))
+	for key, dec := range h.flows {
+		entries = append(entries, agedFlow{key: key, createdAt: dec.createdAt})
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].createdAt.Before(entries[j].createdAt)
+	})
+	remove := len(entries) - target
+	for i := 0; i < remove; i++ {
+		delete(h.flows, entries[i].key)
+	}
+}
+
+func (h *jobSplitHandler) startPrune() {
+	h.pruneMu.Lock()
+	defer h.pruneMu.Unlock()
+	if h.pruneStop != nil {
+		return
+	}
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	h.pruneStop = stop
+	h.pruneDone = done
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(flowPruneInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-ticker.C:
+				h.pruneFlows(flowStaleAge)
+			}
+		}
+	}()
+}
+
+func (h *jobSplitHandler) stopPrune() {
+	h.pruneMu.Lock()
+	defer h.pruneMu.Unlock()
+	if h.pruneStop == nil {
+		return
+	}
+	close(h.pruneStop)
+	<-h.pruneDone
+	h.pruneStop = nil
+	h.pruneDone = nil
 }
 
 func (h *jobSplitHandler) takeDecision(network string, source, destination M.Socksaddr) (flowDecision, bool) {
@@ -401,7 +498,7 @@ func (h *jobSplitHandler) handleManagedTCP(ctx context.Context, conn net.Conn, d
 			return err
 		}
 	}
-	return spliceTCP(conn, upstream)
+	return spliceTCP(ctx, conn, upstream)
 }
 
 func (h *jobSplitHandler) handleDirectTCP(ctx context.Context, conn net.Conn, destination M.Socksaddr) error {
@@ -429,7 +526,7 @@ func (h *jobSplitHandler) handleDirectTCPWithPeeked(ctx context.Context, conn ne
 			return err
 		}
 	}
-	return spliceTCP(conn, upstream)
+	return spliceTCP(ctx, conn, upstream)
 }
 
 func (h *jobSplitHandler) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
@@ -471,23 +568,122 @@ func (h *jobSplitHandler) NewPacketConnectionEx(ctx context.Context, conn N.Pack
 	err = bufio.CopyPacketConn(ctx, conn, bufio.NewPacketConn(pc))
 }
 
-func spliceTCP(a, b net.Conn) error {
+type idleTimeoutConn struct {
+	net.Conn
+	timeout time.Duration
+}
+
+func (c *idleTimeoutConn) Read(p []byte) (int, error) {
+	if c.timeout > 0 {
+		if err := c.Conn.SetReadDeadline(time.Now().Add(c.timeout)); err != nil {
+			return 0, err
+		}
+	}
+	return c.Conn.Read(p)
+}
+
+func (c *idleTimeoutConn) Write(p []byte) (int, error) {
+	if c.timeout > 0 {
+		if err := c.Conn.SetWriteDeadline(time.Now().Add(c.timeout)); err != nil {
+			return 0, err
+		}
+	}
+	return c.Conn.Write(p)
+}
+
+func spliceTCP(ctx context.Context, a, b net.Conn) error {
+	return spliceTCPWithTimeouts(ctx, a, b, tcpIdleTimeout, tcpDrainTimeout)
+}
+
+func spliceTCPWithTimeouts(ctx context.Context, a, b net.Conn, idleTimeout, drainTimeout time.Duration) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	wrappedA := &idleTimeoutConn{Conn: a, timeout: idleTimeout}
+	wrappedB := &idleTimeoutConn{Conn: b, timeout: idleTimeout}
+
+	var closeOnce sync.Once
+	closeBoth := func() {
+		closeOnce.Do(func() {
+			_ = a.Close()
+			_ = b.Close()
+		})
+	}
+	defer closeBoth()
+
 	errCh := make(chan error, 2)
-	copyHalf := func(dst, src net.Conn) {
-		_, err := io.Copy(dst, src)
+	var copyWG sync.WaitGroup
+	copyWG.Add(2)
+	copyHalf := func(dst, src net.Conn, wrappedDst, wrappedSrc *idleTimeoutConn) {
+		defer copyWG.Done()
+		_, err := io.Copy(wrappedDst, wrappedSrc)
 		if cw, ok := dst.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
 		}
 		errCh <- err
 	}
-	go copyHalf(b, a)
-	go copyHalf(a, b)
-	err1 := <-errCh
-	err2 := <-errCh
-	if err1 != nil {
-		return err1
+	go copyHalf(b, a, wrappedB, wrappedA)
+	go copyHalf(a, b, wrappedA, wrappedB)
+
+	stopWatch := make(chan struct{})
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		select {
+		case <-ctx.Done():
+			closeBoth()
+		case <-stopWatch:
+		}
+	}()
+	defer func() {
+		close(stopWatch)
+		<-watchDone
+	}()
+
+	firstErr := <-errCh
+	if ctx.Err() != nil {
+		closeBoth()
+		<-errCh
+		copyWG.Wait()
+		return ctx.Err()
 	}
-	return err2
+
+	// Once either direction finishes, allow only a short drain window for the
+	// other direction. Force-close both sockets if it does not finish in time.
+	drainAt := time.Now().Add(drainTimeout)
+	_ = a.SetDeadline(drainAt)
+	_ = b.SetDeadline(drainAt)
+
+	var secondErr error
+	if drainTimeout > 0 {
+		timer := time.NewTimer(drainTimeout)
+		select {
+		case secondErr = <-errCh:
+			timer.Stop()
+		case <-timer.C:
+			closeBoth()
+			secondErr = <-errCh
+		case <-ctx.Done():
+			timer.Stop()
+			closeBoth()
+			secondErr = <-errCh
+		}
+	} else {
+		select {
+		case secondErr = <-errCh:
+		case <-ctx.Done():
+			closeBoth()
+			secondErr = <-errCh
+		}
+	}
+	copyWG.Wait()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if firstErr != nil {
+		return firstErr
+	}
+	return secondErr
 }
 
 type stdDialer struct {

@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"sort"
 	"sync"
 	"syscall"
 	"time"
@@ -24,6 +25,15 @@ import (
 const (
 	minManagedGID = 7100
 	maxManagedGID = 7999
+
+	flowHardCap       = 4096
+	flowSoftCap       = 3072
+	flowEntryMaxAge   = 15 * time.Second
+	flowPruneInterval = 30 * time.Second
+
+	tcpIdleTimeout          = 10 * time.Minute
+	tcpHalfCloseDrainWindow = 5 * time.Second
+	tcpCopyBufferSize       = 32 * 1024
 )
 
 type socksRoute struct {
@@ -73,8 +83,9 @@ type gidSplitHandler struct {
 
 	directRules *directRuleMatcher
 
-	flowMu sync.Mutex
-	flows  map[flowKey]flowDecision
+	flowMu    sync.Mutex
+	flows     map[flowKey]flowDecision
+	lastPrune time.Time
 }
 
 func newGIDSplitHandler(finder control.InterfaceFinder, monitor tun.DefaultInterfaceMonitor) *gidSplitHandler {
@@ -86,6 +97,7 @@ func newGIDSplitHandler(finder control.InterfaceFinder, monitor tun.DefaultInter
 		routes:      make(map[uint32]gidPolicy),
 		directRules: newDirectRuleMatcher(),
 		flows:       make(map[flowKey]flowDecision),
+		lastPrune:   time.Now(),
 	}
 }
 
@@ -160,13 +172,16 @@ func (h *gidSplitHandler) storeDecision(network string, source, destination M.So
 		src:     normalizeAddrPort(source.AddrPort()),
 		dst:     normalizeAddrPort(destination.AddrPort()),
 	}
+	now := time.Now()
+	if dec.createdAt.IsZero() {
+		dec.createdAt = now
+	}
 	h.flowMu.Lock()
-	if len(h.flows) > 4096 {
-		cutoff := time.Now().Add(-15 * time.Second)
-		for k, v := range h.flows {
-			if v.createdAt.Before(cutoff) {
-				delete(h.flows, k)
-			}
+	h.maybePruneFlowsLocked(now)
+	if len(h.flows) >= flowHardCap {
+		h.pruneFlowsBeforeLocked(now.Add(-flowEntryMaxAge))
+		if len(h.flows) >= flowHardCap {
+			h.evictOldestFlowsLocked(flowSoftCap)
 		}
 	}
 	h.flows[key] = dec
@@ -179,13 +194,67 @@ func (h *gidSplitHandler) takeDecision(network string, source, destination M.Soc
 		src:     normalizeAddrPort(source.AddrPort()),
 		dst:     normalizeAddrPort(destination.AddrPort()),
 	}
+	now := time.Now()
 	h.flowMu.Lock()
+	h.maybePruneFlowsLocked(now)
 	dec, ok := h.flows[key]
 	if ok {
 		delete(h.flows, key)
 	}
 	h.flowMu.Unlock()
 	return dec, ok
+}
+
+// pruneFlows deletes flow decisions older than maxAge. Since main.go never
+// calls a Close method on the handler, the janitor runs lazily from
+// storeDecision/takeDecision at most once per flowPruneInterval instead of
+// owning a background goroutine.
+func (h *gidSplitHandler) pruneFlows(maxAge time.Duration) {
+	now := time.Now()
+	cutoff := now.Add(-maxAge)
+	h.flowMu.Lock()
+	h.pruneFlowsBeforeLocked(cutoff)
+	h.lastPrune = now
+	h.flowMu.Unlock()
+}
+
+func (h *gidSplitHandler) pruneFlowsBeforeLocked(cutoff time.Time) {
+	for k, v := range h.flows {
+		if v.createdAt.Before(cutoff) {
+			delete(h.flows, k)
+		}
+	}
+}
+
+func (h *gidSplitHandler) maybePruneFlowsLocked(now time.Time) {
+	if !h.lastPrune.IsZero() && now.Sub(h.lastPrune) <= flowPruneInterval {
+		return
+	}
+	h.pruneFlowsBeforeLocked(now.Add(-flowEntryMaxAge))
+	h.lastPrune = now
+}
+
+// evictOldestFlowsLocked drops the oldest decisions until the map holds at
+// most target entries.
+func (h *gidSplitHandler) evictOldestFlowsLocked(target int) {
+	excess := len(h.flows) - target
+	if excess <= 0 {
+		return
+	}
+	type flowEntry struct {
+		key       flowKey
+		createdAt time.Time
+	}
+	entries := make([]flowEntry, 0, len(h.flows))
+	for k, v := range h.flows {
+		entries = append(entries, flowEntry{key: k, createdAt: v.createdAt})
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].createdAt.Before(entries[j].createdAt)
+	})
+	for i := 0; i < excess; i++ {
+		delete(h.flows, entries[i].key)
+	}
 }
 
 func (h *gidSplitHandler) PrepareConnection(network string, source M.Socksaddr, destination M.Socksaddr) error {
@@ -321,7 +390,7 @@ func (h *gidSplitHandler) handleManagedTCP(ctx context.Context, conn net.Conn, d
 			return err
 		}
 	}
-	return spliceTCP(conn, upstream)
+	return spliceTCP(ctx, conn, upstream)
 }
 
 func (h *gidSplitHandler) handleDirectTCP(ctx context.Context, conn net.Conn, destination M.Socksaddr) error {
@@ -349,7 +418,7 @@ func (h *gidSplitHandler) handleDirectTCPWithPeeked(ctx context.Context, conn ne
 			return err
 		}
 	}
-	return spliceTCP(conn, upstream)
+	return spliceTCP(ctx, conn, upstream)
 }
 
 func (h *gidSplitHandler) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
@@ -391,23 +460,90 @@ func (h *gidSplitHandler) NewPacketConnectionEx(ctx context.Context, conn N.Pack
 	err = bufio.CopyPacketConn(ctx, conn, bufio.NewPacketConn(pc))
 }
 
-func spliceTCP(a, b net.Conn) error {
+func spliceTCP(ctx context.Context, a, b net.Conn) error {
+	return spliceTCPWithTimeouts(ctx, a, b, tcpIdleTimeout, tcpHalfCloseDrainWindow)
+}
+
+// spliceTCPWithTimeouts relays bytes in both directions until both sides
+// finish, the idle timeout fires, the half-close drain window expires, or ctx
+// is canceled. Both connections are closed before returning so no copy
+// goroutine or socket survives the call.
+func spliceTCPWithTimeouts(ctx context.Context, a, b net.Conn, idleTimeout, halfCloseDrain time.Duration) error {
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = a.Close()
+		_ = b.Close()
+	})
+	defer stopCancel()
+
 	errCh := make(chan error, 2)
 	copyHalf := func(dst, src net.Conn) {
-		_, err := io.Copy(dst, src)
+		err := copyConnWithIdleTimeout(dst, src, idleTimeout)
 		if cw, ok := dst.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
 		}
 		errCh <- err
 	}
-	go copyHalf(b, a)
 	go copyHalf(a, b)
-	err1 := <-errCh
-	err2 := <-errCh
-	if err1 != nil {
-		return err1
+	go copyHalf(b, a)
+
+	firstErr := <-errCh
+	if firstErr != nil {
+		// A hard failure (idle timeout, reset, write error) means the peer is
+		// dead or done; abort the reverse direction and wait for its goroutine.
+		_ = a.Close()
+		_ = b.Close()
+		<-errCh
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		return firstErr
 	}
-	return err2
+
+	// One side closed its write half cleanly. Give the reverse direction a
+	// short drain window, then force both sockets closed so a half-closed or
+	// dead peer cannot pin a goroutine and socket indefinitely.
+	timer := time.NewTimer(halfCloseDrain)
+	var secondErr error
+	select {
+	case secondErr = <-errCh:
+		timer.Stop()
+	case <-timer.C:
+		_ = a.Close()
+		_ = b.Close()
+		secondErr = <-errCh
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	return secondErr
+}
+
+func copyConnWithIdleTimeout(dst, src net.Conn, idleTimeout time.Duration) error {
+	buf := make([]byte, tcpCopyBufferSize)
+	for {
+		if idleTimeout > 0 {
+			_ = src.SetReadDeadline(time.Now().Add(idleTimeout))
+		}
+		nr, rerr := src.Read(buf)
+		if nr > 0 {
+			if idleTimeout > 0 {
+				_ = dst.SetWriteDeadline(time.Now().Add(idleTimeout))
+			}
+			nw, werr := dst.Write(buf[:nr])
+			if werr != nil {
+				return werr
+			}
+			if nw != nr {
+				return io.ErrShortWrite
+			}
+		}
+		if rerr != nil {
+			if errors.Is(rerr, io.EOF) {
+				return nil
+			}
+			return rerr
+		}
+	}
 }
 
 type stdDialer struct {

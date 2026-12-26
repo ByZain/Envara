@@ -103,17 +103,44 @@ export function TerminalSession({ session, active, visible, autoFocus, focusRequ
     const protocol = attachTerminalProtocol(terminal);
     terminal.textarea?.setAttribute('aria-label', translationRef.current('环境终端输入'));
 
-    // Serialize xterm writes so a replay repair cannot reset queued live output.
+    // Serialize xterm writes so a replay repair cannot reset queued live output,
+    // while coalescing bursts and capping backlog for 24/7 memory stability.
+    const MAX_PENDING_OUTPUT_CHARS = 2 * 1024 * 1024;
     const output = [];
+    let pendingChars = 0;
     let writing = false;
     const pumpOutput = () => {
       if (writing || disposed || !output.length) return;
       const item = output.shift();
+      pendingChars = Math.max(0, pendingChars - (item.data?.length ?? 0));
       if (item.reset) terminal.reset();
       writing = true;
       terminal.write(item.data, () => { writing = false; pumpOutput(); });
     };
-    const receive = item => { if (!disposed) { output.push(item); pumpOutput(); } };
+    const receive = item => {
+      if (disposed) return;
+      const data = typeof item?.data === 'string' ? item.data : '';
+      if (item?.reset) {
+        output.length = 0;
+        pendingChars = 0;
+      }
+      const tail = output.length ? output[output.length - 1] : null;
+      if (!item?.reset && tail && !tail.reset && tail.data.length + data.length <= 131072) {
+        tail.data += data;
+      } else {
+        output.push({ reset: Boolean(item?.reset), data });
+      }
+      pendingChars += data.length;
+      while (pendingChars > MAX_PENDING_OUTPUT_CHARS && output.length > 1) {
+        const dropped = output.shift();
+        pendingChars = Math.max(0, pendingChars - (dropped.data?.length ?? 0));
+      }
+      if (pendingChars > MAX_PENDING_OUTPUT_CHARS && output.length === 1) {
+        output[0].data = output[0].data.slice(-MAX_PENDING_OUTPUT_CHARS);
+        pendingChars = output[0].data.length;
+      }
+      pumpOutput();
+    };
     const unregister = register(session.sessionId, receive);
 
     const flushInput = () => {

@@ -20,11 +20,17 @@ export function holdsLastWindowClose({ platform = process.platform, remainingVie
 
 /** Options for dialog.showMessageBox; button 0 ends the work and quits. */
 export function lastWindowCloseDialog(_language, work) {
-  const count = (work?.terminals ?? 0) + (work?.applications ?? 0);
+  const terminals = work?.terminals ?? 0;
+  const applications = work?.applications ?? 0;
+  const message = terminals > 0 && applications > 0
+    ? `仍有 ${terminals} 个终端和 ${applications} 个附加软件在运行。`
+    : applications > 0
+      ? `仍有 ${applications} 个附加软件在运行。`
+      : `仍有 ${terminals} 个终端在运行。`;
   return {
     type: 'warning',
     title: '仍有任务在运行',
-    message: `仍有 ${count} 个终端或附加软件在运行。`,
+    message,
     detail: '关闭最后一个窗口会结束它们并退出境舱。',
     buttons: ['结束并退出', '取消'],
     defaultId: 1,

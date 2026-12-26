@@ -18,13 +18,18 @@ constexpr int kMaxHooks = 128;
 constexpr size_t kMaxModuleName = 128;
 constexpr size_t kMaxFuncName = 128;
 constexpr int kMaxLoadedModuleHandles = 4096;
+constexpr size_t kModuleHookCacheSize = 256;
+constexpr uint32_t kHookModuleBitCount = 31;
+constexpr uint32_t kModuleMaskOverflow = 1u << 31;
 constexpr ULONG kLdrDllNotificationLoaded = 1;
+constexpr ULONG kLdrDllNotificationUnloaded = 2;
 
 struct ApiHookEntry {
     char moduleName[kMaxModuleName];
     char funcName[kMaxFuncName];
     void* detour;
     void** originalOut;
+    uint32_t moduleBit;
 };
 
 struct LocalHook {
@@ -45,6 +50,11 @@ struct HookMatch {
     void** originalOut;
 };
 
+struct ModuleHookCacheEntry {
+    HMODULE module;
+    uint32_t moduleMask;
+};
+
 struct EnvaraUnicodeString {
     USHORT Length;
     USHORT MaximumLength;
@@ -53,7 +63,11 @@ struct EnvaraUnicodeString {
 
 ApiHookEntry g_hooks[kMaxHooks];
 int g_hookCount = 0;
+int g_hookModuleBitCount = 0;
+bool g_hookModuleBitsOverflow = false;
 SRWLOCK g_hooksLock = SRWLOCK_INIT;
+ModuleHookCacheEntry g_moduleHookCache[kModuleHookCacheSize];
+SRWLOCK g_moduleHookCacheLock = SRWLOCK_INIT;
 void* g_rawGetProcAddress = nullptr;
 HMODULE g_selfModule = nullptr;
 SRWLOCK g_notifyLock = SRWLOCK_INIT;
@@ -305,6 +319,139 @@ bool ModuleNamesMatch(const char* left, const char* right)
     return strcmp(left, right) == 0;
 }
 
+size_t HashModuleHandle(HMODULE module)
+{
+    uint32_t mixed = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(module));
+    mixed ^= mixed >> 16;
+    mixed *= 0x7feb352dU;
+    mixed ^= mixed >> 15;
+    return static_cast<size_t>(mixed) & (kModuleHookCacheSize - 1);
+}
+
+size_t FindModuleHookCacheSlotLocked(HMODULE module)
+{
+    size_t slot = HashModuleHandle(module);
+    for (size_t probe = 0; probe < kModuleHookCacheSize; ++probe) {
+        const ModuleHookCacheEntry& entry = g_moduleHookCache[slot];
+        if (!entry.module || entry.module == module) {
+            return slot;
+        }
+        slot = (slot + 1) & (kModuleHookCacheSize - 1);
+    }
+    return kModuleHookCacheSize;
+}
+
+void RemoveModuleHookCacheSlotLocked(size_t slot)
+{
+    g_moduleHookCache[slot].module = nullptr;
+    g_moduleHookCache[slot].moduleMask = 0;
+
+    size_t next = (slot + 1) & (kModuleHookCacheSize - 1);
+    for (size_t movedCount = 0; movedCount + 1 < kModuleHookCacheSize; ++movedCount) {
+        if (!g_moduleHookCache[next].module) {
+            break;
+        }
+        ModuleHookCacheEntry moved = g_moduleHookCache[next];
+        g_moduleHookCache[next].module = nullptr;
+        g_moduleHookCache[next].moduleMask = 0;
+
+        size_t target = HashModuleHandle(moved.module);
+        while (g_moduleHookCache[target].module) {
+            target = (target + 1) & (kModuleHookCacheSize - 1);
+        }
+        g_moduleHookCache[target] = moved;
+        next = (next + 1) & (kModuleHookCacheSize - 1);
+    }
+}
+
+void InsertModuleHookCacheEntryLocked(HMODULE module, uint32_t moduleMask)
+{
+    size_t slot = FindModuleHookCacheSlotLocked(module);
+    if (slot == kModuleHookCacheSize) {
+        RemoveModuleHookCacheSlotLocked(HashModuleHandle(module));
+        slot = FindModuleHookCacheSlotLocked(module);
+    }
+    if (slot < kModuleHookCacheSize) {
+        g_moduleHookCache[slot].module = module;
+        g_moduleHookCache[slot].moduleMask = moduleMask;
+    }
+}
+
+void ClearModuleHookCache()
+{
+    AcquireSRWLockExclusive(&g_moduleHookCacheLock);
+    memset(g_moduleHookCache, 0, sizeof(g_moduleHookCache));
+    ReleaseSRWLockExclusive(&g_moduleHookCacheLock);
+}
+
+void InvalidateCachedModuleMask(HMODULE module)
+{
+    if (!module) {
+        return;
+    }
+
+    AcquireSRWLockExclusive(&g_moduleHookCacheLock);
+    size_t slot = FindModuleHookCacheSlotLocked(module);
+    if (slot < kModuleHookCacheSize && g_moduleHookCache[slot].module == module) {
+        RemoveModuleHookCacheSlotLocked(slot);
+    }
+    ReleaseSRWLockExclusive(&g_moduleHookCacheLock);
+}
+
+bool TryGetCachedModuleMask(HMODULE module, uint32_t* moduleMask)
+{
+    if (!module || !moduleMask) {
+        return false;
+    }
+
+    AcquireSRWLockShared(&g_moduleHookCacheLock);
+    size_t slot = FindModuleHookCacheSlotLocked(module);
+    bool found = slot < kModuleHookCacheSize && g_moduleHookCache[slot].module == module;
+    if (found) {
+        *moduleMask = g_moduleHookCache[slot].moduleMask;
+    }
+    ReleaseSRWLockShared(&g_moduleHookCacheLock);
+    return found;
+}
+
+uint32_t ComputeModuleMaskLocked(const char* moduleName)
+{
+    if (g_hookModuleBitsOverflow) {
+        return kModuleMaskOverflow;
+    }
+
+    uint32_t mask = 0;
+    for (int index = 0; index < g_hookCount; ++index) {
+        const ApiHookEntry& entry = g_hooks[index];
+        if (!entry.detour || !entry.moduleBit || (mask & entry.moduleBit)) {
+            continue;
+        }
+        if (ModuleNamesMatch(entry.moduleName, moduleName)) {
+            mask |= entry.moduleBit;
+        }
+    }
+    return mask;
+}
+
+uint32_t GetOrCacheModuleMask(HMODULE module, const char* moduleName)
+{
+    AcquireSRWLockShared(&g_hooksLock);
+    uint32_t computedMask = ComputeModuleMaskLocked(moduleName);
+
+    AcquireSRWLockExclusive(&g_moduleHookCacheLock);
+    size_t slot = FindModuleHookCacheSlotLocked(module);
+    if (slot < kModuleHookCacheSize && g_moduleHookCache[slot].module == module) {
+        uint32_t cachedMask = g_moduleHookCache[slot].moduleMask;
+        ReleaseSRWLockExclusive(&g_moduleHookCacheLock);
+        ReleaseSRWLockShared(&g_hooksLock);
+        return cachedMask;
+    }
+    InsertModuleHookCacheEntryLocked(module, computedMask);
+    ReleaseSRWLockExclusive(&g_moduleHookCacheLock);
+    ReleaseSRWLockShared(&g_hooksLock);
+    return computedMask;
+}
+
 EnvaraGetProcAddressFn GetRawGetProcAddress()
 {
     void* cached = InterlockedCompareExchangePointer(
@@ -368,22 +515,42 @@ void RegisterHookInternal(const char* moduleName, const char* funcName, void* de
     }
 
     AcquireSRWLockExclusive(&g_hooksLock);
+    int existingIndex = -1;
+    uint32_t moduleBit = 0;
     for (int index = 0; index < g_hookCount; ++index) {
-        if (strcmp(g_hooks[index].moduleName, normalizedModule) == 0 &&
-            strcmp(g_hooks[index].funcName, normalizedFunction) == 0) {
-            g_hooks[index].detour = detour;
-            g_hooks[index].originalOut = originalOut;
-            ReleaseSRWLockExclusive(&g_hooksLock);
-            return;
+        if (strcmp(g_hooks[index].moduleName, normalizedModule) != 0) {
+            continue;
         }
+        moduleBit = g_hooks[index].moduleBit;
+        if (strcmp(g_hooks[index].funcName, normalizedFunction) == 0) {
+            existingIndex = index;
+            break;
+        }
+    }
+    if (existingIndex >= 0) {
+        g_hooks[existingIndex].detour = detour;
+        g_hooks[existingIndex].originalOut = originalOut;
+        ClearModuleHookCache();
+        ReleaseSRWLockExclusive(&g_hooksLock);
+        return;
     }
 
     if (g_hookCount < kMaxHooks) {
+        if (moduleBit == 0) {
+            if (g_hookModuleBitCount < static_cast<int>(kHookModuleBitCount)) {
+                moduleBit = 1u << g_hookModuleBitCount;
+                ++g_hookModuleBitCount;
+            } else {
+                g_hookModuleBitsOverflow = true;
+            }
+        }
         ApiHookEntry& entry = g_hooks[g_hookCount++];
         CopyCharString(normalizedModule, entry.moduleName, sizeof(entry.moduleName));
         CopyCharString(normalizedFunction, entry.funcName, sizeof(entry.funcName));
         entry.detour = detour;
         entry.originalOut = originalOut;
+        entry.moduleBit = moduleBit;
+        ClearModuleHookCache();
     }
     ReleaseSRWLockExclusive(&g_hooksLock);
 }
@@ -508,6 +675,34 @@ int SnapshotMatchingHooks(
     return count;
 }
 
+int SnapshotMatchingHooksByMask(
+    uint32_t moduleMask,
+    const char* funcName,
+    HookMatch* matches,
+    int maxMatches,
+    void** chosenDetour)
+{
+    int count = 0;
+    AcquireSRWLockShared(&g_hooksLock);
+    for (int index = 0; index < g_hookCount; ++index) {
+        const ApiHookEntry& entry = g_hooks[index];
+        if (!entry.detour || !entry.moduleBit || !(entry.moduleBit & moduleMask) ||
+            strcmp(entry.funcName, funcName) != 0) {
+            continue;
+        }
+        if (chosenDetour) {
+            *chosenDetour = entry.detour;
+        }
+        if (matches && count < maxMatches) {
+            matches[count].detour = entry.detour;
+            matches[count].originalOut = entry.originalOut;
+            ++count;
+        }
+    }
+    ReleaseSRWLockShared(&g_hooksLock);
+    return count;
+}
+
 FARPROC WINAPI HookGetProcAddress(HMODULE module, LPCSTR procName)
 {
     EnvaraGetProcAddressFn raw = GetRawGetProcAddress();
@@ -524,15 +719,32 @@ FARPROC WINAPI HookGetProcAddress(HMODULE module, LPCSTR procName)
     inHook = true;
     struct Guard { bool& f; ~Guard() { f = false; } } guard{inHook};
 
-    char moduleName[kMaxModuleName];
-    if (!GetModuleNormalizedBaseNameA(module, moduleName, sizeof(moduleName))) {
+    uint32_t moduleMask = 0;
+    if (!TryGetCachedModuleMask(module, &moduleMask)) {
+        char moduleName[kMaxModuleName];
+        if (!GetModuleNormalizedBaseNameA(module, moduleName, sizeof(moduleName))) {
+            return raw(module, procName);
+        }
+        moduleMask = GetOrCacheModuleMask(module, moduleName);
+    }
+    if (moduleMask == 0) {
         return raw(module, procName);
     }
 
     HookMatch matches[64];
     void* detour = nullptr;
-    int matchCount = SnapshotMatchingHooks(
-        moduleName, procName, matches, static_cast<int>(sizeof(matches) / sizeof(matches[0])), &detour);
+    int matchCount = 0;
+    if (moduleMask == kModuleMaskOverflow) {
+        char moduleName[kMaxModuleName];
+        if (!GetModuleNormalizedBaseNameA(module, moduleName, sizeof(moduleName))) {
+            return raw(module, procName);
+        }
+        matchCount = SnapshotMatchingHooks(
+            moduleName, procName, matches, static_cast<int>(sizeof(matches) / sizeof(matches[0])), &detour);
+    } else {
+        matchCount = SnapshotMatchingHooksByMask(
+            moduleMask, procName, matches, static_cast<int>(sizeof(matches) / sizeof(matches[0])), &detour);
+    }
     if (!detour) {
         return raw(module, procName);
     }
@@ -926,14 +1138,22 @@ void CALLBACK DllNotificationCallback(
     PVOID context)
 {
     UNREFERENCED_PARAMETER(context);
-    if (reason != kLdrDllNotificationLoaded || !data || !data->DllBase) {
+    if (!data || !data->DllBase) {
         return;
     }
 
     HMODULE module = reinterpret_cast<HMODULE>(data->DllBase);
+    if (reason == kLdrDllNotificationUnloaded) {
+        InvalidateCachedModuleMask(module);
+        return;
+    }
+    if (reason != kLdrDllNotificationLoaded) {
+        return;
+    }
     if (module == GetSelfModule()) {
         return;
     }
+    InvalidateCachedModuleMask(module);
 
     char moduleName[kMaxModuleName];
     moduleName[0] = '\0';

@@ -52,10 +52,143 @@ void* g_origFreeAddrInfoW = nullptr;
 void* g_origGetAddrInfoExW = nullptr;
 void* g_origFreeAddrInfoExW = nullptr;
 
-std::mutex g_syntheticMutex;
-std::unordered_set<void*> g_syntheticA;
-std::unordered_set<void*> g_syntheticW;
-std::unordered_set<void*> g_syntheticExW;
+struct SyntheticPtrTable {
+    static constexpr size_t kCapacity = 4096;
+    static constexpr size_t kMask = kCapacity - 1;
+    static constexpr size_t kMaxOccupied = 3584;
+    static constexpr size_t kRehashLoad = 3072;
+
+    enum State : uint8_t {
+        Empty = 0,
+        Occupied = 1,
+        Tombstone = 2,
+    };
+
+    struct Slot {
+        void* key = nullptr;
+        uint8_t state = Empty;
+    };
+
+    SRWLOCK lock = SRWLOCK_INIT;
+    Slot slots[kCapacity]{};
+    size_t occupied = 0;
+    size_t tombstones = 0;
+
+    static size_t HashPtr(void* p) noexcept
+    {
+        uintptr_t v = reinterpret_cast<uintptr_t>(p);
+        v >>= 4;
+        v ^= v >> 16;
+        v *= 0x45d9f3bu;
+        v ^= v >> 16;
+        return static_cast<size_t>(v) & kMask;
+    }
+
+    void CompactUnlocked() noexcept
+    {
+        Slot fresh[kCapacity]{};
+        for (size_t i = 0; i < kCapacity; ++i) {
+            if (slots[i].state != Occupied) {
+                continue;
+            }
+            size_t idx = HashPtr(slots[i].key);
+            while (fresh[idx].state == Occupied) {
+                idx = (idx + 1) & kMask;
+            }
+            fresh[idx].key = slots[i].key;
+            fresh[idx].state = Occupied;
+        }
+        for (size_t i = 0; i < kCapacity; ++i) {
+            slots[i] = fresh[i];
+        }
+        tombstones = 0;
+    }
+
+    bool Insert(void* key) noexcept
+    {
+        if (!key) {
+            return false;
+        }
+        AcquireSRWLockExclusive(&lock);
+        if (occupied >= kMaxOccupied) {
+            ReleaseSRWLockExclusive(&lock);
+            return false;
+        }
+        if (tombstones > 0 && (occupied + tombstones) >= kRehashLoad) {
+            CompactUnlocked();
+        }
+        size_t idx = HashPtr(key);
+        size_t firstTombstone = kCapacity;
+        for (size_t probe = 0; probe < kCapacity; ++probe) {
+            Slot& s = slots[idx];
+            if (s.state == Empty) {
+                const size_t target = (firstTombstone < kCapacity) ? firstTombstone : idx;
+                if (slots[target].state == Tombstone && tombstones > 0) {
+                    --tombstones;
+                }
+                slots[target].key = key;
+                slots[target].state = Occupied;
+                ++occupied;
+                ReleaseSRWLockExclusive(&lock);
+                return true;
+            }
+            if (s.state == Occupied && s.key == key) {
+                ReleaseSRWLockExclusive(&lock);
+                return true;
+            }
+            if (s.state == Tombstone && firstTombstone == kCapacity) {
+                firstTombstone = idx;
+            }
+            idx = (idx + 1) & kMask;
+        }
+        ReleaseSRWLockExclusive(&lock);
+        return false;
+    }
+
+    bool Erase(void* key) noexcept
+    {
+        if (!key) {
+            return false;
+        }
+        AcquireSRWLockExclusive(&lock);
+        if (occupied == 0) {
+            ReleaseSRWLockExclusive(&lock);
+            return false;
+        }
+        size_t idx = HashPtr(key);
+        for (size_t probe = 0; probe < kCapacity; ++probe) {
+            Slot& s = slots[idx];
+            if (s.state == Empty) {
+                ReleaseSRWLockExclusive(&lock);
+                return false;
+            }
+            if (s.state == Occupied && s.key == key) {
+                s.key = nullptr;
+                s.state = Tombstone;
+                --occupied;
+                ++tombstones;
+                if (occupied == 0) {
+                    for (size_t i = 0; i < kCapacity; ++i) {
+                        slots[i].key = nullptr;
+                        slots[i].state = Empty;
+                    }
+                    tombstones = 0;
+                } else if (tombstones >= 1024 && (occupied + tombstones) >= kRehashLoad) {
+                    CompactUnlocked();
+                }
+                ReleaseSRWLockExclusive(&lock);
+                return true;
+            }
+            idx = (idx + 1) & kMask;
+        }
+        ReleaseSRWLockExclusive(&lock);
+        return false;
+    }
+};
+
+SyntheticPtrTable g_syntheticA;
+SyntheticPtrTable g_syntheticW;
+SyntheticPtrTable g_syntheticExW;
 
 thread_local bool inDnsHook = false;
 
@@ -937,16 +1070,14 @@ bool BuildSyntheticList(
     return head != nullptr;
 }
 
-void TrackSynthetic(std::unordered_set<void*>& tracked, void* head)
+bool TrackSynthetic(SyntheticPtrTable& tracked, void* head) noexcept
 {
-    std::lock_guard<std::mutex> lock(g_syntheticMutex);
-    tracked.insert(head);
+    return tracked.Insert(head);
 }
 
-bool UntrackSynthetic(std::unordered_set<void*>& tracked, void* head)
+bool UntrackSynthetic(SyntheticPtrTable& tracked, void* head) noexcept
 {
-    std::lock_guard<std::mutex> lock(g_syntheticMutex);
-    return tracked.erase(head) != 0;
+    return tracked.Erase(head);
 }
 
 int WSAAPI HookGetAddrInfo(
@@ -1003,7 +1134,10 @@ int WSAAPI HookGetAddrInfo(
             &head)) {
         return WSAHOST_NOT_FOUND;
     }
-    TrackSynthetic(g_syntheticA, head);
+    if (!TrackSynthetic(g_syntheticA, head)) {
+        FreeSyntheticNodes(head);
+        return WSA_NOT_ENOUGH_MEMORY;
+    }
     *ppResult = head;
     return 0;
 }
@@ -1084,7 +1218,10 @@ int WSAAPI HookGetAddrInfoW(
             &head)) {
         return WSAHOST_NOT_FOUND;
     }
-    TrackSynthetic(g_syntheticW, head);
+    if (!TrackSynthetic(g_syntheticW, head)) {
+        FreeSyntheticNodes(head);
+        return WSA_NOT_ENOUGH_MEMORY;
+    }
     *ppResult = head;
     return 0;
 }
@@ -1221,7 +1358,10 @@ int WSAAPI HookGetAddrInfoExW(
             &head)) {
         return WSAHOST_NOT_FOUND;
     }
-    TrackSynthetic(g_syntheticExW, head);
+    if (!TrackSynthetic(g_syntheticExW, head)) {
+        FreeSyntheticNodes(head);
+        return WSA_NOT_ENOUGH_MEMORY;
+    }
     *ppResult = head;
     return 0;
 }
