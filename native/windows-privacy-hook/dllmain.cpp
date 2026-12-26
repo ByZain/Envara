@@ -5,6 +5,7 @@
 #include "geo_com_winrt.h"
 #include "hook_config.h"
 #include "iat_hook.h"
+#include "link_hooks.h"
 #include "locale_identity_hooks.h"
 #include "wifi_tz_hooks.h"
 
@@ -16,6 +17,7 @@ BOOL WINAPI DllMain(HMODULE hModule, DWORD reason, LPVOID) {
             RegisterFingerprintHooks();
             RegisterLocaleAndIdentityHooks();
             RegisterSplitDnsHooks();
+            RegisterLinkHooks();
             RegisterWifiTzAndProcessHooks();
             RegisterGeoComAndWinRtHooks();
             InstallAllApiHooks();

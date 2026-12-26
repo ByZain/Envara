@@ -92,6 +92,19 @@ export class LinkRouter {
     const chosen = this.terminal?.linkBrowser?.(profileId) ?? null;
     return this.open({ source, url: target, profile, chosen, workspace, openOutsideHere });
   }
+  /* A link reported by an attached application on Windows through Envara's own
+   * authenticated app-link pipe. Its saved binding names the environment and
+   * the browser to use; a binding that no longer resolves is reported and is
+   * never sent to the host browser by Envara itself. */
+  async openFromApplication({ application, url }) {
+    const target = LINK(url);
+    if (!target) throw Object.assign(new Error('链接无效。'), { code: 'LINK_INVALID' });
+    if (!application?.profileId) return this.openOutside(target, '未找到对应的附加软件', false);
+    const workspace = await this.service.snapshot();
+    const profile = workspace.profiles.find(item => item.id === application.profileId);
+    if (!profile) return this.openOutside(target, `「${application.name}」的境舱不存在`, false);
+    return this.open({ source: application.name, url: target, profile, chosen: application.browserProfileId ?? null, workspace, openOutsideHere: false });
+  }
   /* A link reported by the system on behalf of an application that runs inside
    * an environment; the process tells which environment that is. */
   async openFromProcess({ pid, url }) {

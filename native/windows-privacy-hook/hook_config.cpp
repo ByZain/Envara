@@ -28,6 +28,10 @@ EnvaraPrivacyConfig g_config = {
     {},
     {},
     {},
+    {},
+    {},
+    {},
+    {},
     {}
 };
 
@@ -242,6 +246,22 @@ void InitEnvaraPrivacyConfig(HMODULE selfModule)
         L"ENVARA_DNS_SESSION",
         config.dnsSessionId,
         static_cast<DWORD>(sizeof(config.dnsSessionId)));
+    ReadEnvStringW(
+        L"ENVARA_LINK_PIPE",
+        config.linkPipe,
+        static_cast<DWORD>(sizeof(config.linkPipe) / sizeof(config.linkPipe[0])));
+    ReadEnvStringUtf8(
+        L"ENVARA_LINK_TOKEN",
+        config.linkToken,
+        static_cast<DWORD>(sizeof(config.linkToken)));
+    ReadEnvStringUtf8(
+        L"ENVARA_PROFILE_ID",
+        config.profileId,
+        static_cast<DWORD>(sizeof(config.profileId)));
+    ReadEnvStringUtf8(
+        L"ENVARA_APPLICATION_ID",
+        config.applicationId,
+        static_cast<DWORD>(sizeof(config.applicationId)));
 
     config.enabled =
         config.hasGeo ||
@@ -252,6 +272,7 @@ void InitEnvaraPrivacyConfig(HMODULE selfModule)
         config.hasMac ||
         config.computerName[0] != L'\0' ||
         config.userName[0] != L'\0' ||
-        config.dnsPipe[0] != L'\0';
+        config.dnsPipe[0] != L'\0' ||
+        config.linkPipe[0] != L'\0';
     g_config = config;
 }

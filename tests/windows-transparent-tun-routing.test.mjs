@@ -16,6 +16,7 @@ import {
   buildWindowsTransparentAppEnv,
   buildWindowsTunDaemonLaunchCommand,
   prepareWindowsAttachedAppDataPaths,
+  validateProtocolCallbackUrl,
 } from '../electron/windows-transparent-tun-routing.mjs';
 
 function parsePowerShellArg(command, flag) {
@@ -754,4 +755,234 @@ test('WindowsTransparentTunRouting.beginShutdown wakes running attached app so A
   assert.equal(closeCalled, true);
   await routing.shutdown();
   assert.equal(releaseQueue, undefined);
+});
+
+test('buildWindowsTransparentAppEnv forwards link pipe credentials only when present', () => {
+  const paths = {
+    base: 'C:\\Envara\\profile',
+    userData: 'C:\\Envara\\profile\\UserData',
+    home: 'C:\\Envara\\profile\\home',
+    appData: 'C:\\Envara\\profile\\AppData',
+    localAppData: 'C:\\Envara\\profile\\LocalAppData',
+    cache: 'C:\\Envara\\profile\\Cache',
+    temp: 'C:\\Envara\\profile\\Temp',
+    extensions: 'C:\\Envara\\profile\\Extensions',
+    sharedData: 'C:\\Envara\\profile\\SharedData',
+    privacyBin: 'C:\\Envara\\profile\\PrivacyBin',
+  };
+  const withoutLink = buildWindowsTransparentAppEnv({
+    paths,
+    timezone: 'Asia/Shanghai',
+    locale: 'zh-CN',
+    profileId: 'prof_link',
+    applicationId: 'app_link',
+    baseEnv: {},
+  });
+  assert.equal(withoutLink.ENVARA_LINK_PIPE, undefined);
+  assert.equal(withoutLink.ENVARA_LINK_TOKEN, undefined);
+
+  const linkPipe = '\\\\.\\pipe\\envara-link-test';
+  const linkToken = 'e'.repeat(64);
+  const withLink = buildWindowsTransparentAppEnv({
+    paths,
+    timezone: 'Asia/Shanghai',
+    locale: 'zh-CN',
+    profileId: 'prof_link',
+    applicationId: 'app_link',
+    linkPipe,
+    linkToken,
+    baseEnv: {},
+  });
+  assert.equal(withLink.ENVARA_LINK_PIPE, linkPipe);
+  assert.equal(withLink.ENVARA_LINK_TOKEN, linkToken);
+});
+
+test('validateProtocolCallbackUrl accepts only supported safe schemes', () => {
+  for (const scheme of ['claude', 'vscode', 'vscode-insiders', 'cursor', 'notion', 'obsidian']) {
+    const raw = scheme + '://open/path?code=abc&state=xyz#frag';
+    assert.deepEqual(validateProtocolCallbackUrl(raw), { url: raw, scheme });
+  }
+  assert.deepEqual(
+    validateProtocolCallbackUrl('CLAUDE://auth/callback?code=1'),
+    { url: 'CLAUDE://auth/callback?code=1', scheme: 'claude' },
+  );
+  assert.deepEqual(
+    validateProtocolCallbackUrl('VSCode-Insiders://auth'),
+    { url: 'VSCode-Insiders://auth', scheme: 'vscode-insiders' },
+  );
+  assert.equal(validateProtocolCallbackUrl('https://example.com/callback'), null);
+  assert.equal(validateProtocolCallbackUrl('http://example.com/callback'), null);
+  assert.equal(validateProtocolCallbackUrl('file:///C:/secret.txt'), null);
+  assert.equal(validateProtocolCallbackUrl('javascript://alert(1)'), null);
+  assert.equal(validateProtocolCallbackUrl('claude:auth/callback'), null);
+  assert.equal(validateProtocolCallbackUrl('c://x'), null);
+  assert.equal(validateProtocolCallbackUrl('claude://'), null);
+  assert.equal(validateProtocolCallbackUrl('claude://auth callback'), null);
+  assert.equal(validateProtocolCallbackUrl('claude://auth"callback'), null);
+  assert.equal(validateProtocolCallbackUrl("claude://auth'callback"), null);
+  assert.equal(validateProtocolCallbackUrl('claude://auth\ncallback'), null);
+  assert.equal(validateProtocolCallbackUrl('claude://auth\0callback'), null);
+  assert.equal(validateProtocolCallbackUrl(' claude://auth/callback'), null);
+  assert.ok(validateProtocolCallbackUrl('claude://' + 'a'.repeat(4000)));
+  assert.equal(validateProtocolCallbackUrl('claude://' + 'a'.repeat(4001)), null);
+  assert.equal(validateProtocolCallbackUrl(null), null);
+  assert.equal(validateProtocolCallbackUrl(undefined), null);
+  assert.equal(validateProtocolCallbackUrl(42), null);
+  assert.equal(validateProtocolCallbackUrl(''), null);
+});
+
+test('deliverProtocolCallback relays a protocol link into the running app job with the same user-data-dir', async t => {
+  if (process.platform !== 'win32') return;
+  const root = await mkdtemp(path.join(os.tmpdir(), 'envara-win-relay-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const routerBin = path.join(root, 'EnvaraWinTunRouter.exe');
+  const hookDll = path.join(root, 'EnvaraPrivacyHook.dll');
+  await writeFile(routerBin, 'stub');
+  await writeFile(hookDll, 'hook');
+
+  const appDir = path.join(root, 'Claude');
+  await mkdir(path.join(appDir, 'resources'), { recursive: true });
+  const appExe = path.join(appDir, 'claude.exe');
+  await writeFile(appExe, makeMinimalPE(2));
+  await writeFile(path.join(appDir, 'resources', 'app.asar'), 'asar');
+  await writeFile(path.join(appDir, 'icudtl.dat'), 'icu');
+
+  let appExitedResolve;
+  const daemonRequests = [];
+  const fakeDaemon = {
+    utun: '',
+    dnsPipe: '\\\\.\\pipe\\envara-wintun-test-dns',
+    token: 'b'.repeat(64),
+    isAlive: () => true,
+    ensureConnected: async () => ({ utun: '' }),
+    request: async payload => {
+      daemonRequests.push(payload);
+      if (payload.op === 'attach-session') return { attached: true, utun: '' };
+      if (payload.op === 'stop-session') return { ok: true, cleaned: true };
+      return { ok: true };
+    },
+    close: async () => {},
+  };
+  const linkPipe = '\\\\.\\pipe\\envara-link-relay-test';
+  const linkToken = 'd'.repeat(64);
+  const routing = new WindowsTransparentTunRouting({
+    dataRoot: path.join(root, 'data'),
+    tunRouterPath: routerBin,
+    privacyHookDllPath: hookDll,
+    getLinkPipeConfig: () => ({ pipePath: linkPipe, token: linkToken }),
+    inspectApplication: async p => ({ path: p, executablePath: p, identity: 'path:' + 'a'.repeat(64), name: 'Claude' }),
+    verifyUpstream: async () => {},
+    checkTunConflict: async () => ({ conflict: false }),
+    exec: (_file, _args, _opts, cb) => cb(null, ''),
+    daemonClient: fakeDaemon,
+  });
+
+  const spawnRequests = [];
+  let relayCounter = 0;
+  let relayClosed = 0;
+  routing.spawnSuspendedProcess = request => {
+    spawnRequests.push(request);
+    if (spawnRequests.length === 1) {
+      return {
+        spawned: Promise.resolve({ pid: 4343, creationTime: '133700000000000001' }),
+        exited: new Promise(resolve => { appExitedResolve = resolve; }),
+        resume: async () => {},
+        kill: () => {},
+        close: () => {},
+      };
+    }
+    relayCounter++;
+    const pid = 4500 + relayCounter;
+    const creationTime = '13370000000000000' + relayCounter;
+    let exitedResolve;
+    return {
+      spawned: Promise.resolve({ pid, creationTime }),
+      exited: new Promise(resolve => { exitedResolve = resolve; }),
+      resume: async () => { exitedResolve({ kind: 'ended', cleaned: false, reason: 'process-exited' }); },
+      kill: () => {},
+      close: () => { relayClosed++; },
+    };
+  };
+
+  const runPromise = routing.controlledNotionTrial({
+    activationAuthorized: true,
+    application: { id: 'app_relay', profileId: 'prof_1', path: appExe, executablePath: appExe, identity: 'path:' + 'a'.repeat(64), name: 'Claude', args: [] },
+    context: {
+      profileId: 'prof_1',
+      timezone: 'UTC',
+      network: { ok: true, ip: '203.0.113.10' },
+      proxyEndpoint: { protocol: 'socks5', host: '127.0.0.1', port: 10808, username: 'u', password: 'p' },
+    },
+  });
+  for (let i = 0; i < 40 && routing.controlledNotionTrialSnapshot({ applicationId: 'app_relay' }).phase !== 'running'; i++) {
+    await new Promise(r => setTimeout(r, 20));
+  }
+  assert.equal(routing.controlledNotionTrialSnapshot({ applicationId: 'app_relay' }).phase, 'running');
+
+  const launch = spawnRequests[0];
+  assert.equal(launch.env.ENVARA_LINK_PIPE, linkPipe);
+  assert.equal(launch.env.ENVARA_LINK_TOKEN, linkToken);
+  const appUserDataArg = launch.args.find(arg => arg.startsWith('--user-data-dir='));
+  assert.ok(appUserDataArg);
+  const attachSession = daemonRequests.find(req => req.op === 'attach-session');
+  assert.ok(attachSession);
+
+  await assert.rejects(
+    () => routing.deliverProtocolCallback({ url: 'https://example.com/callback' }),
+    err => err.code === 'APPLICATION_CALLBACK_INVALID' && err.message === '回调链接格式无效或不受支持。',
+  );
+  await assert.rejects(
+    () => routing.deliverProtocolCallback({ applicationId: 'missing_app', url: 'claude://auth/callback' }),
+    err => err.code === 'APPLICATION_NOT_RUNNING' && err.message === '对应的附加软件当前未在境舱中运行。',
+  );
+  await assert.rejects(
+    () => routing.deliverProtocolCallback({ url: 'vscode://file/code' }),
+    err => err.code === 'APPLICATION_NOT_RUNNING',
+  );
+  assert.equal(spawnRequests.length, 1);
+
+  const callbackUrl = 'claude://auth/callback?code=abc&state=xyz';
+  const result = await routing.deliverProtocolCallback({ url: callbackUrl });
+  assert.equal(result.delivered, true);
+  assert.equal(result.applicationId, 'app_relay');
+  assert.ok(typeof result.registrationId === 'string' && result.registrationId.length > 0);
+  assert.equal(result.rootPid, 4343);
+  assert.equal(result.scheme, 'claude');
+  assert.equal(relayClosed, 1);
+
+  assert.equal(spawnRequests.length, 2);
+  const relay = spawnRequests[1];
+  assert.equal(relay.executablePath, appExe);
+  assert.equal(relay.cwd, launch.cwd);
+  assert.deepEqual(relay.args, [
+    appUserDataArg,
+    '--no-proxy-server',
+    '--disable-features=AsyncDns',
+    '--no-sandbox',
+    callbackUrl,
+  ]);
+  assert.equal(relay.env.ENVARA_APPLICATION_ID, 'app_relay');
+  assert.equal(relay.env.ENVARA_LINK_PIPE, linkPipe);
+  assert.equal(relay.privacyHookDll, hookDll);
+
+  const attachPid = daemonRequests.find(req => req.op === 'attach-pid');
+  assert.ok(attachPid);
+  assert.equal(attachPid.sessionId, attachSession.sessionId);
+  assert.equal(attachPid.pid, 4501);
+  assert.equal(attachPid.creationTime, '133700000000000001');
+
+  const explicit = await routing.deliverProtocolCallback({ applicationId: 'app_relay', url: 'claude://auth/finish' });
+  assert.equal(explicit.delivered, true);
+  assert.equal(explicit.scheme, 'claude');
+  assert.equal(spawnRequests.length, 3);
+  assert.equal(spawnRequests[2].args[0], appUserDataArg);
+  const attachPids = daemonRequests.filter(req => req.op === 'attach-pid');
+  assert.equal(attachPids.length, 2);
+  assert.equal(attachPids[1].sessionId, attachSession.sessionId);
+  assert.equal(attachPids[1].pid, 4502);
+  assert.equal(relayClosed, 2);
+
+  await routing.stopControlledNotionTrial({ applicationId: 'app_relay' });
+  appExitedResolve?.({ kind: 'ended', cleaned: true, reason: 'stopped' });
+  await runPromise;
 });

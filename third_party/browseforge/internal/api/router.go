@@ -101,6 +101,7 @@ func NewRouter(cfg *config.Config, store *profile.Store, mgr *browser.Manager, f
 
 		r.Get("/api/playwright/endpoint", h.playwrightEndpoint)
 		r.Get("/api/playwright/ws/{id}", h.playwrightWSProxy)
+		r.Get("/api/protocol-callbacks", h.listProtocolCallbacks)
 		r.Post("/api/backup", h.backup)
 		r.Post("/api/restore", h.restore)
 		r.Post("/api/shutdown", h.shutdown)
