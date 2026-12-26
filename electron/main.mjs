@@ -187,7 +187,10 @@ function findAttachmentApplication(args) {
   if (!args || Object.keys(args).length !== 1 || typeof args.id !== 'string' || !applications ||
       typeof applications.routing?.controlledNotionTrial !== 'function') throw Object.assign(new Error('当前桌面版本不支持软件附加。'), { code: 'PF_NOTION_TRIAL_NOT_ENABLED' });
   const application = applications.find(args.id);
-  if (!application || typeof application.path !== 'string' || !application.path.endsWith('.app') ||
+  const validPath = typeof application?.path === 'string' && (process.platform === 'win32'
+    ? /\.exe$/i.test(application.path)
+    : application.path.endsWith('.app'));
+  if (!application || !validPath ||
       typeof application.identity !== 'string' || !application.identity) throw Object.assign(new Error('请先添加要附加的本地软件。'), { code: 'PF_NOTION_TRIAL_REQUEST_INVALID' });
   return application;
 }

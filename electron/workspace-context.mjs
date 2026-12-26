@@ -75,8 +75,12 @@ export function localeForCountry(countryCode) {
  * readable directory. */
 async function usableDirectory(cwd) {
   try {
-    if (await realpath(cwd) !== cwd || !(await stat(cwd)).isDirectory()) return false;
-    await access(cwd, constants.R_OK | constants.X_OK); return true;
+    const resolved = await realpath(cwd);
+    const matches = process.platform === 'win32'
+      ? resolved.toLowerCase() === path.resolve(cwd).toLowerCase()
+      : resolved === cwd;
+    if (!matches || !(await stat(cwd)).isDirectory()) return false;
+    await access(cwd, process.platform === 'win32' ? constants.R_OK : constants.R_OK | constants.X_OK); return true;
   } catch { return false; }
 }
 export async function applicationWorkspaceContext(profileId, { service, terminal, directoryUsable = usableDirectory }) {

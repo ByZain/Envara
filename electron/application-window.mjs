@@ -70,7 +70,7 @@ export async function showManagedApplicationWindow({ registrationId, pid: knownP
     const pid = Number.isInteger(knownPid) && knownPid >= 2 ? knownPid : null;
     if (!pid) throw failed('APPLICATION_WINDOW_UNAVAILABLE', '软件没有在境舱中运行。');
     const out = await new Promise((resolve, reject) =>
-      run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', WIN32_FOCUS, String(pid)],
+      run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `& { ${WIN32_FOCUS} }`, String(pid)],
         { timeout: 10000, windowsHide: true },
         (error, stdout) => error && !String(stdout ?? '').includes('OK') ? reject(error) : resolve(String(stdout ?? '').trim()))).catch(() => '');
     if (!out.includes('OK')) throw failed('APPLICATION_WINDOW_UNAVAILABLE', '未能唤醒软件窗口，请点击任务栏中的对应图标。');
