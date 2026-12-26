@@ -77,6 +77,7 @@ export function DirectHostsWorkspace({ profiles = [], proxies = [], onError, onS
       setChina({
         enabled: true,
         autoUpdateDaily: true,
+        attachedAppStrictProxy: false,
         updating: false,
         lastUpdatedAt: null,
         lastError: null,
@@ -256,6 +257,19 @@ export function DirectHostsWorkspace({ profiles = [], proxies = [], onError, onS
             disabled={chinaBusy}
             label={t("每天启动自动更新地址库")}
             onChange={autoUpdateDaily => void updateChinaOptions({ autoUpdateDaily })}
+          />
+        </div>
+        <div className="china-direct-row">
+          <label htmlFor="china-attached-strict-proxy" className="china-direct-row-text">
+            <strong>{t("附加软件严格走环境出口")}</strong>
+            <span>{t("开启后，附加软件（如 Claude Desktop）忽略大陆直连与白名单，100% 公网流量强制走环境出口，防止国内接口获取本机真实 IP。")}</span>
+          </label>
+          <SwitchControl
+            id="china-attached-strict-proxy"
+            checked={Boolean(china.attachedAppStrictProxy)}
+            disabled={chinaBusy}
+            label={t("附加软件严格走环境出口")}
+            onChange={attachedAppStrictProxy => void updateChinaOptions({ attachedAppStrictProxy })}
           />
         </div>
       </div>

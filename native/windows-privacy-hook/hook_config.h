@@ -1,0 +1,23 @@
+#pragma once
+#include <windows.h>
+struct EnvaraPrivacyConfig {
+    bool enabled;
+    bool hasGeo;
+    double latitude;
+    double longitude;
+    double accuracyMeters;
+    wchar_t ianaTz[128];
+    wchar_t countryCode[16];
+    wchar_t locale[32];
+    wchar_t selfDllPath[MAX_PATH];
+    wchar_t machineGuid[64];
+    bool hasMac;
+    BYTE macBytes[6];
+    wchar_t computerName[64];
+    wchar_t userName[64];
+    wchar_t dnsPipe[256];
+    char dnsToken[128];
+    char dnsSessionId[160];
+};
+const EnvaraPrivacyConfig& GetEnvaraPrivacyConfig();
+void InitEnvaraPrivacyConfig(HMODULE selfModule);

@@ -241,6 +241,7 @@ type daemonState struct {
 	wfp       *wfpLoopbackFence
 	ifMonitor tun.DefaultInterfaceMonitor
 	pipe      *pipeServer
+	dns       *splitDNSServer
 	finder    control.InterfaceFinder
 	log       logger.Logger
 
@@ -436,6 +437,13 @@ func (d *daemonState) currentTunName() string {
 	return d.tunName
 }
 
+func (d *daemonState) dnsPipeName() string {
+	if d.dns == nil {
+		return ""
+	}
+	return d.dns.name
+}
+
 func (d *daemonState) scheduleConflictCheck() {
 	if d.currentTunName() == "" || d.handler == nil || d.handler.activeSessionCount() == 0 {
 		return
@@ -566,6 +574,7 @@ func (d *daemonState) handlePipeRequest(conn *pipeConn, req pipeRequest) {
 			"pid":       req.PID,
 			"attached":  true,
 			"utun":      d.currentTunName(),
+			"dnsPipe":   d.dnsPipeName(),
 		}, "", "")
 		if d.onSessionAttached != nil {
 			d.onSessionAttached()
@@ -740,9 +749,20 @@ func runDaemon(opts cliOptions) int {
 	}
 	pipe.onLastClientDisconnected = func() { state.shutdown() }
 	state.pipe = pipe
+	dnsServer, err := newSplitDNSServer(opts.pipeName, token, allowedSID, handler)
+	if err != nil {
+		emitDaemonError(opts.readyFile, "DNS_PIPE_INIT_FAILED", err.Error())
+		state.shutdown()
+		return 1
+	}
+	state.dns = dnsServer
 	serveDone := make(chan error, 1)
 	go func() {
 		serveDone <- pipe.serve(ctx)
+	}()
+	dnsServeDone := make(chan error, 1)
+	go func() {
+		dnsServeDone <- dnsServer.serve(ctx)
 	}()
 	// Only tear the daemon down when no authenticated client ever connects
 	// within the startup window. Once authenticated, it stays alive idle
@@ -768,6 +788,7 @@ func runDaemon(opts cliOptions) int {
 		"type":      "ready",
 		"utun":      "",
 		"defaultIf": state.currentDefaultIf(),
+		"dnsPipe":   dnsServer.name,
 		"pid":       os.Getpid(),
 	}
 	if opts.readyFile != "" {
@@ -834,10 +855,27 @@ func runDaemon(opts cliOptions) int {
 			emitDaemonError(opts.readyFile, "PIPE_SERVER_FAILED", err.Error())
 		}
 		state.shutdown()
+	case err := <-dnsServeDone:
+		serveExited = true
+		if err != nil {
+			emitDaemonError(opts.readyFile, "DNS_PIPE_SERVER_FAILED", err.Error())
+		}
+		state.shutdown()
 	}
 	if !serveExited {
 		select {
 		case <-serveDone:
+		case <-time.After(500 * time.Millisecond):
+		}
+		select {
+		case <-dnsServeDone:
+		case <-time.After(500 * time.Millisecond):
+		}
+	} else {
+		// The remaining server observes ctx cancellation and exits; bound the wait.
+		select {
+		case <-serveDone:
+		case <-dnsServeDone:
 		case <-time.After(500 * time.Millisecond):
 		}
 	}

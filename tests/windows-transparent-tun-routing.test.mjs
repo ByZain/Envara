@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import { existsSync } from 'node:fs';
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { inspectApplicationCompatibility } from '../electron/application-compatibility.mjs';
@@ -10,6 +11,7 @@ import {
   ElevatedWinTunDaemonClient,
   WindowsTransparentTunRouting,
   WINDOWS_TRANSPARENT_TUN_BACKEND,
+  buildWindowsEnvironmentIdentity,
   buildWindowsTransparentAppArgs,
   buildWindowsTransparentAppEnv,
   buildWindowsTunDaemonLaunchCommand,
@@ -87,7 +89,20 @@ test('Windows transparent app launch args & env stay proxy-unaware and isolate u
   assert.ok(claudeArgs.includes('--deny-permission-prompts'));
   assert.ok(claudeArgs.includes(`--user-data-dir=${paths.userData}`));
   assert.ok(claudeArgs.includes('--lang=en-US'));
+  assert.ok(!claudeArgs.includes('--no-sandbox'));
   assert.ok(!claudeArgs.some(arg => arg.startsWith('--proxy-server') || arg.startsWith('--host-resolver-rules')));
+
+  const hookArgs = buildWindowsTransparentAppArgs({
+    executablePath: 'C:\\Apps\\Claude\\claude.exe',
+    paths,
+    privacyHookActive: true,
+  });
+  assert.ok(hookArgs.includes('--no-sandbox'));
+  assert.ok(hookArgs.includes('--disable-features=AsyncDns'));
+  assert.ok(hookArgs.includes('--no-proxy-server'));
+  assert.ok(hookArgs.includes('--force-webrtc-ip-handling-policy=disable_non_proxied_udp'));
+  assert.ok(!hookArgs.includes('--disable-features=WinrtGeolocationImplementation'));
+  assert.ok(!hookArgs.includes('--deny-permission-prompts'));
 
   const vscodeArgs = buildWindowsTransparentAppArgs({ executablePath: 'C:\\Apps\\VSCode\\Code.exe', paths });
   assert.ok(vscodeArgs.includes(`--extensions-dir=${paths.extensions}`));
@@ -110,6 +125,100 @@ test('Windows transparent app launch args & env stay proxy-unaware and isolate u
   assert.equal(env.DO_NOT_TRACK, '1');
   assert.equal(env.HTTP_PROXY, undefined);
   assert.equal(env.HTTPS_PROXY, undefined);
+  assert.equal(env.ENVARA_PRIVACY_HOOK_DLL, undefined);
+  assert.equal(env.ENVARA_FAKE_TZ, undefined);
+  assert.equal(env.ENVARA_FAKE_MACHINE_GUID, undefined);
+  assert.equal(env.ENVARA_DNS_PIPE, undefined);
+
+  const hookDll = path.join(root, 'EnvaraPrivacyHook.dll');
+  const identity = buildWindowsEnvironmentIdentity('prof_1');
+  assert.deepEqual(buildWindowsEnvironmentIdentity('prof_1'), identity);
+  assert.notDeepEqual(buildWindowsEnvironmentIdentity('prof_2'), identity);
+  assert.match(identity.machineGuid, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  assert.match(identity.mac, /^02(:[0-9a-f]{2}){5}$/);
+  assert.match(identity.computerName, /^DESKTOP-[A-Z0-9]{7}$/);
+  assert.match(identity.userName, /^user_[0-9a-f]{8}$/);
+  const dnsPipe = '\\\\.\\pipe\\envara-wintun-test-dns';
+  const dnsToken = 'a'.repeat(64);
+  const hookEnv = buildWindowsTransparentAppEnv({
+    paths,
+    timezone: 'Asia/Tokyo',
+    locale: 'ja-JP',
+    geolocation: { latitude: 35.6762, longitude: 139.6503 },
+    countryCode: 'jp',
+    privacyHookDllPath: hookDll,
+    profileId: 'prof_1',
+    applicationId: 'app_1',
+    dnsPipe,
+    dnsToken,
+    dnsSessionId: 'session-1',
+    baseEnv: { SystemRoot: 'C:\\Windows', USERNAME: 'host-user', COMPUTERNAME: 'HOST-PC' },
+  });
+  assert.equal(hookEnv.ENVARA_PRIVACY_HOOK_DLL, hookDll);
+  assert.equal(hookEnv.ENVARA_FAKE_TZ, 'Asia/Tokyo');
+  assert.equal(hookEnv.ENVARA_FAKE_LOCALE, 'ja-JP');
+  assert.equal(hookEnv.ENVARA_FAKE_COUNTRY, 'JP');
+  assert.equal(hookEnv.ENVARA_FAKE_LAT, '35.6762');
+  assert.equal(hookEnv.ENVARA_FAKE_LON, '139.6503');
+  assert.equal(hookEnv.ENVARA_FAKE_ACC, '50000');
+  assert.equal(hookEnv.ENVARA_FAKE_MACHINE_GUID, identity.machineGuid);
+  assert.equal(hookEnv.ENVARA_FAKE_MAC, identity.mac);
+  assert.equal(hookEnv.ENVARA_FAKE_COMPUTERNAME, identity.computerName);
+  assert.equal(hookEnv.ENVARA_FAKE_USERNAME, identity.userName);
+  assert.equal(hookEnv.COMPUTERNAME, identity.computerName);
+  assert.equal(hookEnv.USERNAME, identity.userName);
+  assert.equal(hookEnv.ENVARA_DNS_PIPE, dnsPipe);
+  assert.equal(hookEnv.ENVARA_DNS_TOKEN, dnsToken);
+  assert.equal(hookEnv.ENVARA_DNS_SESSION, 'session-1');
+
+  const defaultsEnv = buildWindowsTransparentAppEnv({
+    paths,
+    timezone: '',
+    locale: null,
+    geolocation: { latitude: 1, longitude: 2, accuracy: 2500 },
+    countryCode: 'Japan',
+    privacyHookDllPath: hookDll,
+    profileId: 'prof_1',
+    applicationId: 'app_1',
+    baseEnv: {},
+  });
+  assert.equal(defaultsEnv.ENVARA_FAKE_TZ, 'UTC');
+  assert.equal(defaultsEnv.ENVARA_FAKE_LOCALE, 'en-US');
+  assert.equal(defaultsEnv.ENVARA_FAKE_COUNTRY, undefined);
+  assert.equal(defaultsEnv.ENVARA_FAKE_ACC, '2500');
+});
+
+test('spawnSuspendedProcess forwards privacyHookDll only when provided', () => {
+  const requests = [];
+  const routing = new WindowsTransparentTunRouting({
+    dataRoot: path.join(os.tmpdir(), 'envara-win-spawn-hook'),
+    tunRouterPath: 'C:\\Envara\\EnvaraWinTunRouter.exe',
+    spawn: () => ({
+      stdin: { on() {}, write(line) { requests.push(JSON.parse(line.trim())); }, end() {} },
+      stdout: Readable.from([]),
+      once() {},
+    }),
+  });
+  const spawner = routing.spawnSuspendedProcess({
+    executablePath: 'C:\\Apps\\Claude\\claude.exe',
+    args: ['--no-sandbox'],
+    cwd: 'C:\\Users\\envara',
+    env: { ENVARA_PRIVACY_HOOK_DLL: 'C:\\Envara\\EnvaraPrivacyHook.dll' },
+    privacyHookDll: 'C:\\Envara\\EnvaraPrivacyHook.dll',
+  });
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].privacyHookDll, 'C:\\Envara\\EnvaraPrivacyHook.dll');
+  assert.deepEqual(requests[0].args, ['--no-sandbox']);
+  spawner.close();
+
+  const spawnerWithoutHook = routing.spawnSuspendedProcess({
+    executablePath: 'C:\\Apps\\Claude\\claude.exe',
+    args: [],
+    cwd: 'C:\\Users\\envara',
+    env: {},
+  });
+  assert.equal(Object.hasOwn(requests[1], 'privacyHookDll'), false);
+  spawnerWithoutHook.close();
 });
 
 test('WindowsTransparentTunRouting attaches suspended process to Job before resuming and stops cleanly', async t => {
@@ -198,6 +307,102 @@ test('WindowsTransparentTunRouting attaches suspended process to Job before resu
   assert.equal(routing.activeUtun, null);
   assert.deepEqual(steps.slice(0, 5), ['verify-socks', 'daemon-connect', 'spawn-suspended', 'daemon:attach-session', 'resume']);
   assert.ok(steps.includes('daemon:stop-session'));
+});
+
+test('WindowsTransparentTunRouting activates EnvaraPrivacyHook.dll for attached-app launch', async t => {
+  if (process.platform !== 'win32') return;
+  const root = await mkdtemp(path.join(os.tmpdir(), 'envara-win-hook-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const routerBin = path.join(root, 'EnvaraWinTunRouter.exe');
+  const hookDll = path.join(root, 'EnvaraPrivacyHook.dll');
+  await writeFile(routerBin, 'stub');
+  await writeFile(hookDll, 'hook');
+
+  const appDir = path.join(root, 'Claude');
+  await mkdir(path.join(appDir, 'resources'), { recursive: true });
+  const appExe = path.join(appDir, 'claude.exe');
+  await writeFile(appExe, makeMinimalPE(2));
+  await writeFile(path.join(appDir, 'resources', 'app.asar'), 'asar');
+  await writeFile(path.join(appDir, 'icudtl.dat'), 'icu');
+
+  let exitedResolve;
+  const fakeDaemon = {
+    utun: '',
+    dnsPipe: '\\\\.\\pipe\\envara-wintun-test-dns',
+    token: 'b'.repeat(64),
+    isAlive: () => true,
+    ensureConnected: async () => ({ utun: '' }),
+    request: async payload => payload.op === 'stop-session' ? { ok: true, cleaned: true } : { ok: true },
+    close: async () => {},
+  };
+  const routing = new WindowsTransparentTunRouting({
+    dataRoot: path.join(root, 'data'),
+    tunRouterPath: routerBin,
+    privacyHookDllPath: hookDll,
+    inspectApplication: async p => ({ path: p, executablePath: p, identity: 'path:' + 'a'.repeat(64), name: 'Claude' }),
+    verifyUpstream: async () => {},
+    checkTunConflict: async () => ({ conflict: false }),
+    exec: (_file, _args, _opts, cb) => cb(null, ''),
+    daemonClient: fakeDaemon,
+  });
+
+  let spawnRequest = null;
+  routing.spawnSuspendedProcess = request => {
+    spawnRequest = request;
+    return {
+      spawned: Promise.resolve({ pid: 4343, creationTime: '133700000000000001' }),
+      exited: new Promise(resolve => { exitedResolve = resolve; }),
+      resume: async () => {},
+      kill: () => {},
+      close: () => {},
+    };
+  };
+
+  const runPromise = routing.controlledNotionTrial({
+    activationAuthorized: true,
+    application: { id: 'app_hook', profileId: 'prof_1', path: appExe, executablePath: appExe, identity: 'path:' + 'a'.repeat(64), name: 'Claude', args: [] },
+    context: {
+      profileId: 'prof_1',
+      timezone: 'Asia/Tokyo',
+      locale: 'ja-JP',
+      geolocation: { latitude: 35.6762, longitude: 139.6503 },
+      selectedLocation: { countryCode: 'jp' },
+      network: { ok: true, ip: '203.0.113.77', country: 'Japan' },
+      proxyEndpoint: { protocol: 'socks5', host: '127.0.0.1', port: 10808, username: 'u', password: 'p' },
+    },
+  });
+
+  for (let i = 0; i < 40 && routing.controlledNotionTrialSnapshot({ applicationId: 'app_hook' }).phase !== 'running'; i++) {
+    await new Promise(r => setTimeout(r, 20));
+  }
+  assert.equal(routing.controlledNotionTrialSnapshot({ applicationId: 'app_hook' }).phase, 'running');
+  assert.ok(spawnRequest);
+  assert.equal(spawnRequest.privacyHookDll, hookDll);
+  assert.ok(spawnRequest.args.includes('--no-sandbox'));
+  assert.ok(spawnRequest.args.includes('--disable-features=AsyncDns'));
+  assert.ok(spawnRequest.args.includes('--no-proxy-server'));
+  assert.ok(spawnRequest.args.includes('--force-webrtc-ip-handling-policy=disable_non_proxied_udp'));
+  assert.ok(!spawnRequest.args.includes('--disable-features=WinrtGeolocationImplementation'));
+  assert.ok(!spawnRequest.args.includes('--deny-permission-prompts'));
+  assert.equal(spawnRequest.env.ENVARA_PRIVACY_HOOK_DLL, hookDll);
+  assert.equal(spawnRequest.env.ENVARA_FAKE_TZ, 'Asia/Tokyo');
+  assert.equal(spawnRequest.env.ENVARA_FAKE_LOCALE, 'ja-JP');
+  assert.equal(spawnRequest.env.ENVARA_FAKE_COUNTRY, 'JP');
+  assert.equal(spawnRequest.env.ENVARA_FAKE_LAT, '35.6762');
+  assert.equal(spawnRequest.env.ENVARA_FAKE_LON, '139.6503');
+  assert.equal(spawnRequest.env.ENVARA_FAKE_ACC, '50000');
+  const identity = buildWindowsEnvironmentIdentity('prof_1');
+  assert.equal(spawnRequest.env.ENVARA_FAKE_MACHINE_GUID, identity.machineGuid);
+  assert.equal(spawnRequest.env.ENVARA_FAKE_MAC, identity.mac);
+  assert.equal(spawnRequest.env.ENVARA_FAKE_COMPUTERNAME, identity.computerName);
+  assert.equal(spawnRequest.env.ENVARA_FAKE_USERNAME, identity.userName);
+  assert.equal(spawnRequest.env.ENVARA_DNS_PIPE, fakeDaemon.dnsPipe);
+  assert.equal(spawnRequest.env.ENVARA_DNS_TOKEN, fakeDaemon.token);
+  assert.equal(spawnRequest.env.ENVARA_DNS_SESSION, routing.controlledNotionTrialSnapshot({ applicationId: 'app_hook' }).runId);
+
+  await routing.stopControlledNotionTrial({ applicationId: 'app_hook' });
+  exitedResolve?.({ kind: 'ended', cleaned: true, reason: 'stopped' });
+  await runPromise;
 });
 
 test('WindowsTransparentTunRouting refuses launch when competing global TUN VPN is detected', async t => {
@@ -300,6 +505,7 @@ test('ElevatedWinTunDaemonClient launches with --allowed-sid and exchanges reque
   const daemon = new ElevatedWinTunDaemonClient({ tunRouterPath: routerBin, exec, terminateProcess: () => {} });
   const connected = await daemon.ensureConnected();
   assert.equal(connected.utun, 'EnvaraWinTun');
+  assert.equal(daemon.dnsPipe, `\\\\.\\pipe\\${parsePowerShellArg(launchedCommand, '--pipe')}-dns`);
   const reply = await daemon.request({ op: 'status' });
   assert.deepEqual(reply, { ok: true, utun: 'EnvaraWinTun' });
   await daemon.close();

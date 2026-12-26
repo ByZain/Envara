@@ -87,6 +87,14 @@ test('ChinaDirectRulesManager persists rules, updates from mocked sources, and h
     });
     await manager.ready;
     assert.equal(manager.enabled, true);
+    assert.equal(manager.attachedAppStrictProxy, false);
+    assert.equal(manager.snapshot().attachedAppStrictProxy, false);
+    assert.deepEqual(manager.routerConfig(['git.internal.example']), {
+      chinaEnabled: true,
+      chinaRulesPath: manager.filePath,
+      customHosts: ['git.internal.example'],
+      attachedAppStrictProxy: false,
+    });
     assert.equal(manager.matchesHost('www.baidu.com'), true); // from baseline
     assert.equal(manager.matchesHost('api.anthropic.com'), false);
 
@@ -104,10 +112,19 @@ test('ChinaDirectRulesManager persists rules, updates from mocked sources, and h
     // Persisted JSON readable by native Go router
     const disk = JSON.parse(await readFile(manager.filePath, 'utf8'));
     assert.equal(disk.enabled, true);
+    assert.equal(disk.attachedAppStrictProxy, false);
     assert.equal(disk.ipv4Cidrs.length, 3);
 
+    // Strict attached-app proxy persists and is exposed to native TUN routers
+    const strictUpdated = await manager.setAttachedAppStrictProxy(true);
+    assert.equal(strictUpdated.attachedAppStrictProxy, true);
+    assert.equal(manager.routerConfig(['10.0.0.0/8']).attachedAppStrictProxy, true);
+    const strictDisk = JSON.parse(await readFile(manager.filePath, 'utf8'));
+    assert.equal(strictDisk.attachedAppStrictProxy, true);
+
     // Disabling immediately stops matching
-    await manager.setOptions({ enabled: false, autoUpdateDaily: false });
+    await manager.setEnabled(false);
+    await manager.setOptions({ autoUpdateDaily: false });
     assert.equal(manager.matchesHost('ipv4:114.114.114.114'), false);
     assert.equal(manager.matchesHost('host:sub.taobao.com'), false);
 
@@ -116,6 +133,13 @@ test('ChinaDirectRulesManager persists rules, updates from mocked sources, and h
     await reloaded.ready;
     assert.equal(reloaded.enabled, false);
     assert.equal(reloaded.autoUpdateDaily, false);
+    assert.equal(reloaded.attachedAppStrictProxy, true);
+    assert.deepEqual(reloaded.routerConfig([]), {
+      chinaEnabled: false,
+      chinaRulesPath: reloaded.filePath,
+      customHosts: [],
+      attachedAppStrictProxy: true,
+    });
     assert.equal(reloaded.ipv4Cidrs.length, 3);
     reloaded.close();
     manager.close();
@@ -257,4 +281,14 @@ test('TerminalController.testDirectRule evaluates proxy, custom whitelist, China
   // China baseline domain -> direct with matched suffix
   assert.deepEqual(china.explainMatch('www.baidu.com'), { matched: true, kind: 'domain-suffix', rule: 'baidu.com' });
   assert.deepEqual(china.explainMatch('api.anthropic.com'), { matched: false });
+
+  // IPC accepts attachedAppStrictProxy and returns the refreshed snapshot
+  const strict = await controller.dispatch('setChinaDirectRules', { attachedAppStrictProxy: true });
+  assert.equal(strict.chinaDirect.attachedAppStrictProxy, true);
+  assert.equal(china.attachedAppStrictProxy, true);
+  assert.deepEqual(strict.directHosts, ['git.internal.example', '10.20.0.0/16']);
+  await assert.rejects(
+    () => controller.dispatch('setChinaDirectRules', { attachedAppStrictProxy: 'yes' }),
+    { code: 'VALIDATION_ERROR' },
+  );
 });

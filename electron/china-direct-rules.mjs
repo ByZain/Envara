@@ -320,6 +320,7 @@ export class ChinaDirectRulesManager {
     this.minDomainCount = minDomainCount;
 
     this.enabled = true;
+    this.attachedAppStrictProxy = false;
     this.autoUpdateDaily = true;
     this.lastUpdatedAt = null;
     this.lastError = null;
@@ -347,6 +348,7 @@ export class ChinaDirectRulesManager {
       const doc = JSON.parse(raw);
       if (doc?.schema === CHINA_DIRECT_RULES_SCHEMA) {
         if (typeof doc.enabled === 'boolean') this.enabled = doc.enabled;
+        if (typeof doc.attachedAppStrictProxy === 'boolean') this.attachedAppStrictProxy = doc.attachedAppStrictProxy;
         if (typeof doc.autoUpdateDaily === 'boolean') this.autoUpdateDaily = doc.autoUpdateDaily;
         if (typeof doc.lastUpdatedAt === 'string') this.lastUpdatedAt = doc.lastUpdatedAt;
         if (typeof doc.lastError === 'string' || doc.lastError === null) this.lastError = doc.lastError;
@@ -375,6 +377,7 @@ export class ChinaDirectRulesManager {
       schema: CHINA_DIRECT_RULES_SCHEMA,
       version: CHINA_DIRECT_RULES_VERSION,
       enabled: this.enabled,
+      attachedAppStrictProxy: this.attachedAppStrictProxy,
       autoUpdateDaily: this.autoUpdateDaily,
       lastUpdatedAt: this.lastUpdatedAt,
       lastError: this.lastError,
@@ -394,6 +397,7 @@ export class ChinaDirectRulesManager {
   snapshot() {
     return {
       enabled: this.enabled,
+      attachedAppStrictProxy: this.attachedAppStrictProxy,
       autoUpdateDaily: this.autoUpdateDaily,
       updating: this.updating,
       lastUpdatedAt: this.lastUpdatedAt,
@@ -427,9 +431,31 @@ export class ChinaDirectRulesManager {
     return matchDom(cleaned);
   }
 
-  async setOptions({ enabled, autoUpdateDaily } = {}) {
+  routerConfig(customHosts = []) {
+    return {
+      chinaEnabled: this.enabled === true,
+      chinaRulesPath: this.filePath,
+      customHosts: Array.isArray(customHosts) ? customHosts : [],
+      attachedAppStrictProxy: this.attachedAppStrictProxy === true,
+    };
+  }
+
+  async setEnabled(flag) {
+    return this.setOptions({ enabled: flag });
+  }
+
+  async setAttachedAppStrictProxy(flag) {
+    return this.setOptions({ attachedAppStrictProxy: flag });
+  }
+
+  async setSettings({ enabled, attachedAppStrictProxy, autoUpdateDaily } = {}) {
+    return this.setOptions({ enabled, attachedAppStrictProxy, autoUpdateDaily });
+  }
+
+  async setOptions({ enabled, attachedAppStrictProxy, autoUpdateDaily } = {}) {
     await this.ready;
     if (typeof enabled === 'boolean') this.enabled = enabled;
+    if (typeof attachedAppStrictProxy === 'boolean') this.attachedAppStrictProxy = attachedAppStrictProxy;
     if (typeof autoUpdateDaily === 'boolean') this.autoUpdateDaily = autoUpdateDaily;
     await this.save();
     this.notify();
