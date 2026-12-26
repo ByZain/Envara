@@ -309,6 +309,141 @@ test('WindowsTransparentTunRouting attaches suspended process to Job before resu
   assert.ok(steps.includes('daemon:stop-session'));
 });
 
+test('WindowsTransparentTunRouting snapshot clears stale active and uncertain cleanup after the daemon exits', async t => {
+  if (process.platform !== 'win32') return;
+  const root = await mkdtemp(path.join(os.tmpdir(), 'envara-win-tun-snapshot-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const routerBin = path.join(root, 'EnvaraWinTunRouter.exe');
+  await writeFile(routerBin, 'stub');
+
+  const appDir = path.join(root, 'Claude');
+  await mkdir(path.join(appDir, 'resources'), { recursive: true });
+  const appExe = path.join(appDir, 'claude.exe');
+  await writeFile(appExe, makeMinimalPE(2));
+  await writeFile(path.join(appDir, 'resources', 'app.asar'), 'asar');
+  await writeFile(path.join(appDir, 'icudtl.dat'), 'icu');
+
+  let daemonAlive = true;
+  const fakeDaemon = {
+    utun: '',
+    isAlive: () => daemonAlive,
+    ensureConnected: async () => ({ utun: '' }),
+    request: async payload => {
+      if (payload.op === 'attach-session') return { ok: true, utun: 'EnvaraAttachTun' };
+      if (payload.op === 'stop-session') return { ok: false, cleaned: false };
+      return { ok: true };
+    },
+    close: async () => {},
+  };
+  const routing = new WindowsTransparentTunRouting({
+    dataRoot: path.join(root, 'data'),
+    tunRouterPath: routerBin,
+    inspectApplication: async p => ({ path: p, executablePath: p, identity: 'path:' + 'c'.repeat(64), name: 'Claude' }),
+    verifyUpstream: async () => {},
+    checkTunConflict: async () => ({ conflict: false }),
+    exec: (_file, _args, _opts, cb) => cb(null, ''),
+    daemonClient: fakeDaemon,
+  });
+  routing.spawnSuspendedProcess = () => ({
+    spawned: Promise.resolve({ pid: 4444, creationTime: '133700000000000002' }),
+    exited: new Promise(() => {}),
+    resume: async () => {},
+    kill: () => {},
+    close: () => {},
+  });
+
+  const runPromise = routing.controlledNotionTrial({
+    activationAuthorized: true,
+    application: { id: 'app_cleanup', profileId: 'prof_1', path: appExe, executablePath: appExe, identity: 'path:' + 'c'.repeat(64), name: 'Claude', args: [] },
+    context: {
+      profileId: 'prof_1',
+      timezone: 'UTC',
+      network: { ok: true, ip: '1.2.3.4' },
+      proxyEndpoint: { protocol: 'socks5', host: '127.0.0.1', port: 10808, username: 'u', password: 'p' },
+    },
+  });
+
+  for (let i = 0; i < 40 && routing.controlledNotionTrialSnapshot({ applicationId: 'app_cleanup' }).phase !== 'running'; i++) {
+    await new Promise(r => setTimeout(r, 20));
+  }
+  assert.equal(routing.controlledNotionTrialSnapshot({ applicationId: 'app_cleanup' }).phase, 'running');
+
+  const failedCleanup = await routing.stopControlledNotionTrial({ applicationId: 'app_cleanup' });
+  await runPromise;
+  if (routing.housekeeping) await routing.housekeeping.catch(() => {});
+  assert.equal(routing.runs.size, 0);
+  assert.equal(failedCleanup.phase, 'cleanup-required');
+  assert.equal(failedCleanup.cleanupUncertain, true);
+  assert.deepEqual(failedCleanup.cleanupFailure, { stage: 'cleanup', code: 'APPLICATION_APP_CLEANUP_UNCONFIRMED' });
+
+  // While the elevated daemon is still alive, the uncertain cleanup stays visible.
+  const whileAlive = routing.controlledNotionTrialSnapshot({ applicationId: 'app_cleanup' });
+  assert.equal(whileAlive.active, false);
+  assert.equal(whileAlive.cleanupUncertain, true);
+
+  // A historical entry that still carries active: true never reports active outside this.runs.
+  routing.lastStateByApp.set('app_stale', { ...failedCleanup, applicationId: 'app_stale', active: true, cleanupUncertain: true });
+  const staleWhileAlive = routing.controlledNotionTrialSnapshot({ applicationId: 'app_stale' });
+  assert.equal(staleWhileAlive.active, false);
+  assert.equal(staleWhileAlive.cleanupUncertain, true);
+
+  // Once the elevated daemon exits, Windows destroys Job Objects and dynamic WFP
+  // filters: stale quit-blocking uncertainty clears while the diagnostics stay.
+  daemonAlive = false;
+  const afterExit = routing.controlledNotionTrialSnapshot({ applicationId: 'app_cleanup' });
+  assert.equal(afterExit.active, false);
+  assert.equal(afterExit.cleanupUncertain, false);
+  assert.equal(afterExit.phase, 'cleanup-required');
+  assert.deepEqual(afterExit.cleanupFailure, { stage: 'cleanup', code: 'APPLICATION_APP_CLEANUP_UNCONFIRMED' });
+
+  const afterExitPrimary = routing.controlledNotionTrialSnapshot();
+  assert.equal(afterExitPrimary.applicationId, 'app_cleanup');
+  assert.equal(afterExitPrimary.active, false);
+  assert.equal(afterExitPrimary.cleanupUncertain, false);
+
+  const staleAfterExit = routing.controlledNotionTrialSnapshot({ applicationId: 'app_stale' });
+  assert.equal(staleAfterExit.active, false);
+  assert.equal(staleAfterExit.cleanupUncertain, false);
+  assert.deepEqual(staleAfterExit.cleanupFailure, { stage: 'cleanup', code: 'APPLICATION_APP_CLEANUP_UNCONFIRMED' });
+});
+
+test('WindowsTransparentTunRouting keeps lastStateByApp bounded while preserving running entries', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'envara-win-tun-state-cap-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const routing = new WindowsTransparentTunRouting({
+    dataRoot: path.join(root, 'data'),
+    tunRouterPath: path.join(root, 'EnvaraWinTunRouter.exe'),
+    exec: (_file, _args, _opts, cb) => cb(null, ''),
+    daemonClient: { isAlive: () => false, close: async () => {} },
+  });
+  const stateFor = applicationId => ({ applicationId, active: false, phase: 'cleaned', events: [] });
+
+  const runningState = stateFor('app_running');
+  routing.runs.set('app_running', { state: runningState });
+  routing.rememberLastState('app_running', runningState);
+
+  for (let i = 0; i < 100; i++) {
+    routing.rememberLastState(`app_${i}`, stateFor(`app_${i}`));
+  }
+
+  assert.ok(routing.lastStateByApp.size <= 64);
+  assert.equal(routing.lastStateByApp.size, 64);
+  assert.equal(routing.lastStateByApp.has('app_running'), true);
+  assert.equal(routing.lastStateByApp.has('app_99'), true);
+  assert.equal(routing.lastStateByApp.has('app_0'), false);
+  assert.equal(routing.lastStateByApp.has('app_36'), false);
+  assert.equal(routing.lastStateByApp.has('app_37'), true);
+
+  // Re-setting an existing application refreshes its recency instead of keeping it oldest.
+  routing.rememberLastState('app_40', stateFor('app_40'));
+  routing.rememberLastState('app_100', stateFor('app_100'));
+  assert.equal(routing.lastStateByApp.size, 64);
+  assert.equal(routing.lastStateByApp.has('app_40'), true);
+  assert.equal(routing.lastStateByApp.has('app_37'), false);
+  assert.equal(routing.lastStateByApp.has('app_100'), true);
+  assert.equal(routing.lastStateByApp.has('app_running'), true);
+});
+
 test('WindowsTransparentTunRouting activates EnvaraPrivacyHook.dll for attached-app launch', async t => {
   if (process.platform !== 'win32') return;
   const root = await mkdtemp(path.join(os.tmpdir(), 'envara-win-hook-'));

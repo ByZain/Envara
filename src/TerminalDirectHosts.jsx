@@ -100,7 +100,13 @@ export function DirectHostsWorkspace({ profiles = [], proxies = [], onError, onS
         }
       });
     void load();
-    // Poll lightly while a background startup update is in flight.
+    return () => { live = false; };
+  }, [onError]);
+
+  const isChinaDbUpdating = china?.updating === true;
+  useEffect(() => {
+    if (!api.isDesktop || !isChinaDbUpdating) return undefined;
+    let live = true;
     const timer = setInterval(() => {
       if (!live) return;
       api.call("directHostsSnapshot").then(result => {
@@ -109,7 +115,7 @@ export function DirectHostsWorkspace({ profiles = [], proxies = [], onError, onS
       }).catch(() => {});
     }, 5000);
     return () => { live = false; clearInterval(timer); };
-  }, [onError]);
+  }, [isChinaDbUpdating]);
 
   const save = async next => {
     if (!api.isDesktop) { setHosts(next); return true; }

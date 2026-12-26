@@ -10,14 +10,14 @@
 
 ## 安装与界面
 
-1. 从 [Releases](https://github.com/ink-scholar/Envara/releases/latest) 下载 **macOS Apple Silicon（arm64）** 的 DMG 或 ZIP；校验文件随版本提供。
-2. 打开 DMG，将 Envara 拖入“应用程序”；ZIP 解压后同样放入“应用程序”。当前制品没有 Apple Developer ID 签名或公证，首次打开可能受到 macOS 安全检查，请先核对下载来源与校验值。
+1. 从 [Releases](https://github.com/ByZain/Envara/releases/latest) 下载对应平台的安装包：**Windows x64**（`.exe` 安装程序）或 **macOS Apple Silicon（arm64）**（DMG / ZIP）；校验文件随版本提供。
+2. Windows 直接运行安装程序即可；macOS 打开 DMG 将 Envara 拖入“应用程序”。当前制品未附带商业代码签名证书或 Apple 公证，首次打开可能触发系统安全提示，请先核对下载来源与 SHA-256 校验值。
 3. 界面为简体中文，首次启动直接进入工作区，无需选择语言。
 4. 在左下角 **设置** 中选择浅色、深色或跟随系统；外观选择会保存。
 
 安装包自带桌面运行依赖，不需要另装 Node.js 或 Go。浏览器内核按需从应用内安装；附加软件的系统网络组件也由你明确选择安装。
 
-左侧依次是 **环境、网络出口、浏览器、终端、SSH 连接、附加软件、运行监控**。用侧栏的收起/展开按钮切换图标导航与完整导航，选择会保存；中间处理当前工作，右侧查看所选环境。界面语言与浏览器语言独立，外观、环境时区和位置设置不会改变宿主系统的对应设置。
+左侧依次是 **环境、网络出口、直连规则、浏览器、终端、SSH 连接、附加软件、运行监控**。用侧栏的收起/展开按钮切换图标导航与完整导航，选择会保存；中间处理当前工作，右侧查看所选环境。界面语言与浏览器语言独立，外观、环境时区和位置设置不会改变宿主系统的对应设置。
 
 ## 网络出口
 
@@ -164,9 +164,9 @@ macOS 的托管回环路线使用网络围栏：不支持代理的程序连接�
 
 **停止、移除绑定、退出 Envara 都保留登录与离线资料。** 想删除时，在 **应用数据** 中选中对应项并确认；外部项目文件与软件本体不在该删除范围。日志同时保留首次启动错误和后续清理错误，可展开查看或导出诊断。
 
-macOS 路线需要原生网络组件与外层 Seatbelt 围栏。Chromium/Electron 运行时使用 `--no-sandbox`，会关闭应用自身的 Chromium 内层沙箱；外层网络围栏不能代替同一种内部进程隔离。当前 PF 路线阻断 UDP，节点支持 UDP 也不代表附加软件能使用它。
+Windows 路线使用自研用户态 Wintun + Job Object + WFP 动态防火墙与 `EnvaraPrivacyHook.dll`（阻断 Wi-Fi 扫描、同步模拟定位/时区/语言/标识并提供真实 IP 分流 DNS）；macOS 路线使用用户态 `utun` + 独立 GID + 外层 Seatbelt 隐私围栏（零 PF 规则）。Chromium/Electron 运行时均使用 `--no-sandbox`，会关闭应用自身的 Chromium 内层沙箱；外层网络与进程围栏不能代替同一种内部进程隔离。两平台受管透明隧道均阻断非代理 UDP 与 IPv6，节点支持 UDP 也不代表附加软件能使用它。
 
-独立资料目录不会替换 macOS 用户、Keychain、硬件身份或系统定位，也不会自动给软件加入浏览器指纹与跟踪规则。支持范围与已测场景见[附加软件路由](application-routing-options.md)。
+独立资料目录与进程级隐私加固不会替换操作系统用户、系统 Keychain、物理硬件身份或宿主定位服务，也不会自动给软件加入浏览器指纹与追踪规则。支持范围与已测场景见[附加软件路由](application-routing-options.md)。
 
 ## 打开链接
 
@@ -224,7 +224,7 @@ macOS 路线需要原生网络组件与外层 Seatbelt 围栏。Chromium/Electro
 
 ## 能力边界
 
-当前发布制品面向 **macOS Apple Silicon**；Windows、macOS Intel 与 Linux 的源码或构建入口不等于已完成实机支持。Envara 是本机单用户工作区，当前没有云同步、成员邀请或团队权限管理。
+当前发布制品面向 **Windows x64** 与 **macOS Apple Silicon（arm64）**；macOS Intel、Linux 与 Windows ARM64 的源码或构建入口不等于已完成实机支持。Envara 是本机单用户工作区，当前没有云同步、成员邀请或团队权限管理。
 
 浏览器身份、独立目录和受管网络不构成虚拟机、独立系统用户或完整匿名。指纹表面、WebRTC、字体、GPU 与各应用的路由能力需要分别检查；不承诺所有检测器、全部追踪或服务端账号规则都失效。
 

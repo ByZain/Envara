@@ -181,6 +181,13 @@ test('transparent launch emits zero proxy flags/env vars and privacy Seatbelt bl
   assert.ok(!claudeArgs.some(a => /^--(?:proxy-server|proxy-bypass-list|host-resolver-rules)=/.test(a)));
   assert.ok(claudeArgs.includes('--user-data-dir=/tmp/data/UserData'));
   assert.ok(claudeArgs.includes('--force-webrtc-ip-handling-policy=disable_non_proxied_udp'));
+  assert.ok(claudeArgs.includes('--no-sandbox'));
+  assert.ok(claudeArgs.includes('--disable-features=AsyncDns'));
+  assert.ok(claudeArgs.includes('--disable-quic'));
+  assert.ok(claudeArgs.includes('--deny-permission-prompts'));
+  assert.ok(claudeArgs.includes('--lang=en-US'));
+  assert.equal(claudeArgs[claudeArgs.indexOf('-AppleLanguages') + 1], '(en-US)');
+  assert.equal(claudeArgs[claudeArgs.indexOf('-AppleLocale') + 1], 'en_US');
 
   const env = buildTransparentAppEnvironment({
     paths,
@@ -205,6 +212,200 @@ test('transparent launch emits zero proxy flags/env vars and privacy Seatbelt bl
   // Verify compiled EnvaraTransparentPF --kill-gid 7999 0 works unprivileged.
   const killOut = JSON.parse(execFileSync(helperBin, ['--kill-gid', '7999', '0'], { encoding: 'utf8' }).trim());
   assert.equal(killOut.count, 0);
+});
+
+test('transparent launch hardening denies hardware, Wi-Fi, Bluetooth and location channels and normalizes locale', () => {
+  const profile = buildTransparentPrivacySeatbeltProfile();
+  for (const expected of [
+    '(deny mach-lookup (global-name "com.apple.nsurlsessiond") (global-name "com.apple.nsurlsessiond-launchondemand"))',
+    '(deny iokit-get-properties (iokit-property "IOPlatformSerialNumber" "IOPlatformUUID"))',
+    '(deny iokit-get-properties (iokit-property "IOMACAddress"))',
+    '(deny iokit-get-properties (iokit-property "local-mac-address"))',
+    '(deny syscall-unix (syscall-number SYS_gethostuuid))',
+    '(deny sysctl-read (sysctl-name "kern.uuid"))',
+    '(global-name "com.apple.CoreLocation.agent")',
+    '(global-name "com.apple.locationd.desktop.registration")',
+    '(global-name "com.apple.locationd.desktop.synchronous")',
+    '(global-name "com.apple.locationd.desktop.agent")',
+    '(global-name "com.apple.locationd.desktop.spi")',
+    '(global-name "com.apple.locationd.registration")',
+    '(global-name "com.apple.locationd.synchronous")',
+    '(global-name "com.apple.airportd")',
+    '(global-name "com.apple.wifi.WiFiAgent")',
+    '(global-name "com.apple.wifip2pd")',
+    '(global-name "com.apple.WiFiVelocityAgent")',
+    '(global-name "com.apple.bluetoothd")',
+    '(global-name "com.apple.server.bluetooth.classic.xpc")',
+    '(global-name "com.apple.server.bluetooth.le.att.xpc")',
+    '(global-name "com.apple.geod")',
+    '(global-name "com.apple.routined.registration")',
+    '(global-name "com.apple.CoreRoutine.registration")',
+  ]) {
+    assert.ok(profile.includes(expected), `missing profile rule ${expected}`);
+  }
+
+  const paths = {
+    home: '/tmp/data/Home',
+    userData: '/tmp/data/UserData',
+    userDataAlias: '/tmp/a/u',
+    cache: '/tmp/data/Cache',
+    tempAlias: '/tmp/a/t',
+    extensions: '/tmp/data/Extensions',
+    sharedData: '/tmp/data/Home/.vscode-shared',
+  };
+  const baseArgs = {
+    executablePath: '/Applications/Claude.app/Contents/MacOS/Claude',
+    bundleIdentifier: 'com.anthropic.claudefordesktop',
+    paths,
+  };
+  const assertLocaleArgs = (args, bcp47, underscore) => {
+    for (const required of ['--no-proxy-server', '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
+      '--no-sandbox', '--disable-features=AsyncDns', '--disable-quic', '--deny-permission-prompts',
+      '--user-data-dir=/tmp/data/UserData', '--disk-cache-dir=/tmp/data/Cache', `--lang=${bcp47}`]) {
+      assert.ok(args.includes(required), `missing launch arg ${required}`);
+    }
+    assert.equal(args[args.indexOf('-AppleLanguages') + 1], `(${bcp47})`);
+    assert.equal(args[args.indexOf('-AppleLocale') + 1], underscore);
+    assert.ok(!args.some(arg => /^--(?:proxy-server|proxy-bypass-list|host-resolver-rules)=/.test(arg)));
+  };
+
+  assertLocaleArgs(buildTransparentAppLaunchArguments(baseArgs), 'en-US', 'en_US');
+  assertLocaleArgs(buildTransparentAppLaunchArguments({ ...baseArgs, locale: 'ja-JP' }), 'ja-JP', 'ja_JP');
+  assertLocaleArgs(buildTransparentAppLaunchArguments({ ...baseArgs, locale: 'en-GB' }), 'en-GB', 'en_GB');
+  assertLocaleArgs(buildTransparentAppLaunchArguments({ ...baseArgs, locale: 'zh-hant-tw' }), 'zh-Hant-TW', 'zh_Hant_TW');
+  assertLocaleArgs(buildTransparentAppLaunchArguments({ ...baseArgs, locale: 'en_us' }), 'en-US', 'en_US');
+  for (const invalid of [null, undefined, '', 'not a locale', 'en-US; rm -rf /', 'en-US"', '../en-US', 'en_US/../../x']) {
+    assertLocaleArgs(buildTransparentAppLaunchArguments({ ...baseArgs, locale: invalid }), 'en-US', 'en_US');
+  }
+
+  const vscodeArgs = buildTransparentAppLaunchArguments({
+    executablePath: '/Applications/Visual Studio Code.app/Contents/MacOS/Electron',
+    bundleIdentifier: 'com.microsoft.VSCode',
+    paths,
+    locale: 'en-GB',
+  });
+  assert.ok(vscodeArgs.includes('--user-data-dir=/tmp/a/u'));
+  assert.ok(vscodeArgs.includes('--extensions-dir=/tmp/data/Extensions'));
+  assert.ok(vscodeArgs.includes('--shared-data-dir=/tmp/data/Home/.vscode-shared'));
+  assert.ok(vscodeArgs.includes('--lang=en-GB'));
+
+  const env = buildTransparentAppEnvironment({ paths, timezone: 'Asia/Tokyo', locale: 'ja-JP', profileId: 'prof_1', applicationId: 'app_1', username: 'tester' });
+  assert.equal(env.LANG, 'ja_JP.UTF-8');
+  assert.equal(env.LC_CTYPE, 'ja_JP.UTF-8');
+  assert.equal(env.LC_ALL, 'ja_JP.UTF-8');
+  assert.equal(env.ENVARA_BROWSER_LOCALE, 'ja-JP');
+
+  const fallbackEnv = buildTransparentAppEnvironment({ paths, timezone: 'UTC', locale: null, profileId: 'prof_1', applicationId: 'app_1', username: 'tester' });
+  assert.equal(fallbackEnv.LANG, 'en_US.UTF-8');
+  assert.equal(fallbackEnv.LC_CTYPE, 'en_US.UTF-8');
+  assert.equal(fallbackEnv.LC_ALL, 'en_US.UTF-8');
+  assert.equal(Object.hasOwn(fallbackEnv, 'ENVARA_BROWSER_LOCALE'), false);
+
+  const invalidEnv = buildTransparentAppEnvironment({ paths, timezone: 'UTC', locale: 'en-US; id', profileId: 'prof_1', applicationId: 'app_1', username: 'tester' });
+  assert.equal(invalidEnv.LANG, 'en_US.UTF-8');
+  assert.equal(invalidEnv.LC_ALL, 'en_US.UTF-8');
+});
+
+test('MacOSTransparentPFRouting snapshot clears stale active and uncertain cleanup after the daemon exits', async t => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'envara-tpf-snapshot-'));
+  t.after(() => rm(tmp, { recursive: true, force: true }));
+  let daemonAlive = true;
+  const routing = new MacOSTransparentPFRouting({
+    dataRoot: tmp,
+    daemonClient: { isAlive: () => daemonAlive, close: async () => {} },
+  });
+  t.after(() => routing.shutdown());
+
+  const archived = {
+    applicationId: 'app_cleanup',
+    profileId: 'prof_1',
+    runId: 'run_cleanup',
+    environmentId: 'env_1',
+    active: true,
+    phase: 'cleanup-required',
+    staged: true,
+    resumed: true,
+    cleanupComplete: false,
+    cleanupUncertain: true,
+    cleanupRetryable: true,
+    lifecyclePassed: false,
+    errorCode: 'APPLICATION_APP_CLEANUP_UNCONFIRMED',
+    initialFailure: null,
+    cleanupFailure: { stage: 'cleanup', code: 'APPLICATION_APP_CLEANUP_UNCONFIRMED' },
+    events: [],
+    ready: false, protected: false, productionReady: false, genericApplicationRouting: false, udpSupported: false,
+  };
+  routing.lastStateByApp.set('app_cleanup', archived);
+  routing.latestApplicationId = 'app_cleanup';
+
+  // An archived entry never reports active outside this.runs, even while the daemon is alive.
+  const whileAlive = routing.controlledNotionTrialSnapshot({ applicationId: 'app_cleanup' });
+  assert.equal(whileAlive.active, false);
+  assert.equal(whileAlive.cleanupUncertain, true);
+  assert.deepEqual(whileAlive.cleanupFailure, { stage: 'cleanup', code: 'APPLICATION_APP_CLEANUP_UNCONFIRMED' });
+  assert.equal(archived.active, true, 'snapshot must not mutate the archived state');
+  assert.equal(archived.cleanupUncertain, true, 'snapshot must not mutate the archived state');
+
+  const primaryWhileAlive = routing.controlledNotionTrialSnapshot();
+  assert.equal(primaryWhileAlive.applicationId, 'app_cleanup');
+  assert.equal(primaryWhileAlive.active, false);
+  assert.equal(primaryWhileAlive.cleanupUncertain, true);
+
+  // A live run reports its stored state until it leaves this.runs.
+  routing.runs.set('app_live', { state: { ...archived, applicationId: 'app_live', active: true, cleanupUncertain: true } });
+  const liveWhileAlive = routing.controlledNotionTrialSnapshot({ applicationId: 'app_live' });
+  assert.equal(liveWhileAlive.active, true);
+  assert.equal(liveWhileAlive.cleanupUncertain, true);
+  routing.runs.delete('app_live');
+
+  // Once the elevated daemon exits, stale quit-blocking uncertainty clears while diagnostics stay.
+  daemonAlive = false;
+  const afterExit = routing.controlledNotionTrialSnapshot({ applicationId: 'app_cleanup' });
+  assert.equal(afterExit.active, false);
+  assert.equal(afterExit.cleanupUncertain, false);
+  assert.equal(afterExit.phase, 'cleanup-required');
+  assert.deepEqual(afterExit.cleanupFailure, { stage: 'cleanup', code: 'APPLICATION_APP_CLEANUP_UNCONFIRMED' });
+
+  const primaryAfterExit = routing.controlledNotionTrialSnapshot();
+  assert.equal(primaryAfterExit.applicationId, 'app_cleanup');
+  assert.equal(primaryAfterExit.active, false);
+  assert.equal(primaryAfterExit.cleanupUncertain, false);
+  assert.equal(archived.cleanupUncertain, true, 'snapshot must not mutate the archived state');
+});
+
+test('MacOSTransparentPFRouting keeps lastStateByApp bounded while preserving running entries', async t => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'envara-tpf-state-cap-'));
+  t.after(() => rm(tmp, { recursive: true, force: true }));
+  const routing = new MacOSTransparentPFRouting({
+    dataRoot: tmp,
+    daemonClient: { isAlive: () => false, close: async () => {} },
+  });
+  t.after(() => routing.shutdown());
+  const stateFor = applicationId => ({ applicationId, active: false, phase: 'cleaned', events: [] });
+
+  const runningState = stateFor('app_running');
+  routing.runs.set('app_running', { state: runningState });
+  routing.rememberLastState('app_running', runningState);
+
+  for (let i = 0; i < 100; i += 1) {
+    routing.rememberLastState(`app_${i}`, stateFor(`app_${i}`));
+  }
+
+  assert.equal(routing.lastStateByApp.size, 64);
+  assert.equal(routing.lastStateByApp.has('app_running'), true);
+  assert.equal(routing.lastStateByApp.has('app_99'), true);
+  assert.equal(routing.lastStateByApp.has('app_0'), false);
+  assert.equal(routing.lastStateByApp.has('app_36'), false);
+  assert.equal(routing.lastStateByApp.has('app_37'), true);
+
+  // Re-setting an existing application refreshes its recency instead of keeping it oldest.
+  routing.rememberLastState('app_40', stateFor('app_40'));
+  routing.rememberLastState('app_100', stateFor('app_100'));
+  assert.equal(routing.lastStateByApp.size, 64);
+  assert.equal(routing.lastStateByApp.has('app_40'), true);
+  assert.equal(routing.lastStateByApp.has('app_37'), false);
+  assert.equal(routing.lastStateByApp.has('app_100'), true);
+  assert.equal(routing.lastStateByApp.has('app_running'), true);
 });
 
 test('MacOSTransparentPFRouting runs clean start/stop lifecycle with EnvaraTunRouter, prepares Keychain, routes links, and handles auth cancellation', onlyMac, async t => {

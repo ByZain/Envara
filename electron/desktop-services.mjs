@@ -8,26 +8,27 @@ export async function shutdownDesktopServices({ applications, diagnostics, termi
   const optional = async (stage, operation) => {
     try { return await trace(stage, operation); } catch (error) { if (strict) throw error; }
   };
+  const cleanup = async (stage, operation) => {
+    try { return await trace(stage, operation); } catch (error) {
+      if (strict) throw error;
+      console.error(`Unable to complete ${stage}:`, error?.message ?? error);
+    }
+  };
   try {
     if (applications) await trace('shutdown.applications', async () => {
       if (await applications.ready.then(() => true, () => false)) await applications.shutdown();
     });
   } finally { await trace('shutdown.diagnostics', async () => diagnostics?.pending).catch(() => {}); }
-  await trace('shutdown.network-recovery', async () => networkRecovery?.close());
+  await cleanup('shutdown.network-recovery', async () => networkRecovery?.close());
   await optional('shutdown.terminal', async () => terminal?.shutdown());
   await optional('shutdown.broker', async () => terminalBrowserBroker?.shutdown({ strict }));
   await optional('shutdown.links', async () => linkChannel?.close());
   await optional('shutdown.router', async () => routerChannel?.close());
-  const closeBackend = () => trace('shutdown.backend', async () => {
+  const closeBackend = async () => {
     const serviceReady = service && await service.ready.then(() => true, () => false);
     if (serviceReady) await service.shutdown({ strict });
     else { service?.networkProbe?.close?.(); await sidecar?.shutdown(); }
-  });
-  if (strict) {
-    await closeBackend();
-    await trace('shutdown.proxy', () => proxyCore?.close());
-  } else {
-    try { await closeBackend(); }
-    finally { await trace('shutdown.proxy', () => proxyCore?.close()); }
-  }
+  };
+  await cleanup('shutdown.backend', closeBackend);
+  await cleanup('shutdown.proxy', () => proxyCore?.close());
 }

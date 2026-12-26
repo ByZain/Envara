@@ -25,6 +25,9 @@ import { NotionSOCKSReader } from '../native/macos-pf-routing/notion-socks-reade
 export const MACOS_TRANSPARENT_PF_BACKEND = 'transparent-pf';
 const SANDBOX_EXEC = '/usr/bin/sandbox-exec';
 const VSCODE_BUNDLE_IDS = new Set(['com.microsoft.VSCode', 'com.microsoft.VSCodeInsiders']);
+const LAST_STATE_BY_APP_LIMIT = 64;
+const FALLBACK_TRANSPARENT_LOCALE = { bcp47: 'en-US', underscore: 'en_US' };
+const TRANSPARENT_LOCALE_PATTERN = /^[A-Za-z]{2,3}(?:-[A-Za-z]{4})?(?:-(?:[A-Za-z]{2}|\d{3}))?$/;
 
 const safeId = value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,160}$/.test(value);
 const validBundlePath = value => typeof value === 'string' && path.isAbsolute(value) && value.endsWith('.app') &&
@@ -32,12 +35,28 @@ const validBundlePath = value => typeof value === 'string' && path.isAbsolute(va
   value.split('/').every(segment => segment !== '.' && segment !== '..');
 const fail = (code, message = '附加软件启动失败。') => Object.assign(new Error(message), { code });
 
+function normalizeTransparentLocale(locale) {
+  if (typeof locale !== 'string') return FALLBACK_TRANSPARENT_LOCALE;
+  const candidate = locale.trim().replaceAll('_', '-');
+  if (!TRANSPARENT_LOCALE_PATTERN.test(candidate)) return FALLBACK_TRANSPARENT_LOCALE;
+  const [language, ...subtags] = candidate.split('-');
+  const canonical = [language.toLowerCase()];
+  for (const subtag of subtags) {
+    canonical.push(subtag.length === 4
+      ? `${subtag[0].toUpperCase()}${subtag.slice(1).toLowerCase()}`
+      : subtag.toUpperCase());
+  }
+  const bcp47 = canonical.join('-');
+  return { bcp47, underscore: bcp47.replaceAll('-', '_') };
+}
+
 export function buildTransparentPrivacySeatbeltProfile() {
   return [
     '(version 1)(allow default)',
     '(deny mach-lookup (global-name "com.apple.nsurlsessiond") (global-name "com.apple.nsurlsessiond-launchondemand"))',
     '(deny iokit-get-properties (iokit-property "IOPlatformSerialNumber" "IOPlatformUUID"))',
     '(deny iokit-get-properties (iokit-property "IOMACAddress"))',
+    '(deny iokit-get-properties (iokit-property "local-mac-address"))',
     '(deny syscall-unix (syscall-number SYS_gethostuuid))',
     '(deny sysctl-read (sysctl-name "kern.uuid"))',
     '(deny mach-lookup',
@@ -48,12 +67,26 @@ export function buildTransparentPrivacySeatbeltProfile() {
     ' (global-name "com.apple.locationd.desktop.spi")',
     ' (global-name "com.apple.locationd.registration")',
     ' (global-name "com.apple.locationd.synchronous"))',
+    '(deny mach-lookup',
+    ' (global-name "com.apple.airportd")',
+    ' (global-name "com.apple.wifi.WiFiAgent")',
+    ' (global-name "com.apple.wifip2pd")',
+    ' (global-name "com.apple.WiFiVelocityAgent"))',
+    '(deny mach-lookup',
+    ' (global-name "com.apple.bluetoothd")',
+    ' (global-name "com.apple.server.bluetooth.classic.xpc")',
+    ' (global-name "com.apple.server.bluetooth.le.att.xpc"))',
+    '(deny mach-lookup',
+    ' (global-name "com.apple.geod")',
+    ' (global-name "com.apple.routined.registration")',
+    ' (global-name "com.apple.CoreRoutine.registration"))',
   ].join('');
 }
 
-export function buildTransparentAppLaunchArguments({ executablePath, bundleIdentifier, paths }) {
+export function buildTransparentAppLaunchArguments({ executablePath, bundleIdentifier, paths, locale = null }) {
   const isVSCode = VSCODE_BUNDLE_IDS.has(bundleIdentifier);
   const userDataDir = isVSCode ? paths.userDataAlias : paths.userData;
+  const { bcp47, underscore } = normalizeTransparentLocale(locale);
   const args = [
     '-p',
     buildTransparentPrivacySeatbeltProfile(),
@@ -61,11 +94,14 @@ export function buildTransparentAppLaunchArguments({ executablePath, bundleIdent
     '--no-proxy-server',
     '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
     `--user-data-dir=${userDataDir}`,
-    '--lang=en-US',
+    `--lang=${bcp47}`,
     '--no-sandbox',
     `--disk-cache-dir=${paths.cache}`,
-    '-AppleLanguages', '(en-US)',
-    '-AppleLocale', 'en_US',
+    '--disable-features=AsyncDns',
+    '--disable-quic',
+    '--deny-permission-prompts',
+    '-AppleLanguages', `(${bcp47})`,
+    '-AppleLocale', underscore,
   ];
   if (isVSCode) {
     args.push(`--extensions-dir=${paths.extensions}`, `--shared-data-dir=${paths.sharedData}`);
@@ -74,14 +110,16 @@ export function buildTransparentAppLaunchArguments({ executablePath, bundleIdent
 }
 
 export function buildTransparentAppEnvironment({ paths, timezone, locale, profileId, applicationId, username }) {
+  const { underscore } = normalizeTransparentLocale(locale);
+  const posixLocale = `${underscore}.UTF-8`;
   return {
     HOME: paths.home,
     USER: username,
     LOGNAME: username,
     PATH: '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin',
-    LANG: 'en_US.UTF-8',
-    LC_CTYPE: 'en_US.UTF-8',
-    LC_ALL: 'en_US.UTF-8',
+    LANG: posixLocale,
+    LC_CTYPE: posixLocale,
+    LC_ALL: posixLocale,
     TZ: timezone,
     ...(locale ? { ENVARA_BROWSER_LOCALE: locale } : {}),
     TMPDIR: `${paths.tempAlias}/`,
@@ -390,6 +428,16 @@ export class MacOSTransparentPFRouting {
     return active.length ? Promise.allSettled(active) : null;
   }
 
+  rememberLastState(applicationId, state) {
+    this.lastStateByApp.delete(applicationId);
+    this.lastStateByApp.set(applicationId, state);
+    for (const key of this.lastStateByApp.keys()) {
+      if (this.lastStateByApp.size <= LAST_STATE_BY_APP_LIMIT) break;
+      if (key === applicationId || this.runs.has(key)) continue;
+      this.lastStateByApp.delete(key);
+    }
+  }
+
   activePidForRegistration(registrationId) {
     for (const run of this.runs.values()) {
       if (run.registrationId === registrationId && run.state.active && run.rootPid) return run.rootPid;
@@ -484,9 +532,13 @@ export class MacOSTransparentPFRouting {
   }
 
   controlledNotionTrialSnapshot({ applicationId } = {}) {
-    const state = applicationId
-      ? (this.runs.get(applicationId)?.state ?? this.lastStateByApp.get(applicationId) ?? null)
-      : this.primaryState();
+    const run = applicationId
+      ? (this.runs.get(applicationId) ?? null)
+      : (this.runs.values().next().value ?? null);
+    const state = run?.state
+      ?? (applicationId
+        ? (this.lastStateByApp.get(applicationId) ?? null)
+        : (this.latestApplicationId ? (this.lastStateByApp.get(this.latestApplicationId) ?? null) : null));
     if (!state) {
       return {
         applicationId: applicationId ?? null,
@@ -497,7 +549,12 @@ export class MacOSTransparentPFRouting {
         ready: false, protected: false, productionReady: false, genericApplicationRouting: false, udpSupported: false,
       };
     }
-    return structuredClone(state);
+    const snapshot = structuredClone(state);
+    if (!run) {
+      snapshot.active = false;
+      if (!this.daemon.isAlive()) snapshot.cleanupUncertain = false;
+    }
+    return snapshot;
   }
 
   emitEvent(state, stage, code = null) {
@@ -582,7 +639,7 @@ export class MacOSTransparentPFRouting {
       done: null,
     };
     this.runs.set(application.id, run);
-    this.lastStateByApp.set(application.id, state);
+    this.rememberLastState(application.id, state);
     this.latestApplicationId = application.id;
 
     const execute = async () => {
@@ -651,6 +708,7 @@ export class MacOSTransparentPFRouting {
           executablePath: local.executablePath,
           bundleIdentifier,
           paths,
+          locale: context.locale || null,
         });
         const username = os.userInfo().username || 'user';
         const childEnv = buildTransparentAppEnvironment({

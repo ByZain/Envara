@@ -23,6 +23,7 @@ import { NotionSOCKSReader } from '../native/macos-pf-routing/notion-socks-reade
 
 export const WINDOWS_TRANSPARENT_TUN_BACKEND = 'transparent-pf';
 const VSCODE_BASENAMES = new Set(['code.exe', 'code - insiders.exe']);
+const LAST_STATE_BY_APP_LIMIT = 64;
 
 const safeId = value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,160}$/.test(value);
 const validWindowsExecutablePath = value => typeof value === 'string' && path.isAbsolute(value) &&
@@ -598,6 +599,16 @@ export class WindowsTransparentTunRouting {
     return active.length ? Promise.allSettled(active) : null;
   }
 
+  rememberLastState(applicationId, state) {
+    this.lastStateByApp.delete(applicationId);
+    this.lastStateByApp.set(applicationId, state);
+    for (const key of this.lastStateByApp.keys()) {
+      if (this.lastStateByApp.size <= LAST_STATE_BY_APP_LIMIT) break;
+      if (key === applicationId || this.runs.has(key)) continue;
+      this.lastStateByApp.delete(key);
+    }
+  }
+
   activePidForRegistration(registrationId) {
     for (const run of this.runs.values()) {
       if (run.registrationId === registrationId && run.state.active && run.rootPid) return run.rootPid;
@@ -689,9 +700,13 @@ export class WindowsTransparentTunRouting {
   }
 
   controlledNotionTrialSnapshot({ applicationId } = {}) {
-    const state = applicationId
-      ? (this.runs.get(applicationId)?.state ?? this.lastStateByApp.get(applicationId) ?? null)
-      : this.primaryState();
+    const run = applicationId
+      ? (this.runs.get(applicationId) ?? null)
+      : (this.runs.values().next().value ?? null);
+    const state = run?.state
+      ?? (applicationId
+        ? (this.lastStateByApp.get(applicationId) ?? null)
+        : (this.latestApplicationId ? (this.lastStateByApp.get(this.latestApplicationId) ?? null) : null));
     if (!state) {
       return {
         applicationId: applicationId ?? null,
@@ -702,7 +717,12 @@ export class WindowsTransparentTunRouting {
         ready: false, protected: false, productionReady: false, genericApplicationRouting: false, udpSupported: false,
       };
     }
-    return structuredClone(state);
+    const snapshot = structuredClone(state);
+    if (!run) {
+      snapshot.active = false;
+      if (!this.daemon.isAlive()) snapshot.cleanupUncertain = false;
+    }
+    return snapshot;
   }
 
   emitEvent(state, stage, code = null) {
@@ -854,7 +874,7 @@ export class WindowsTransparentTunRouting {
       done: null,
     };
     this.runs.set(application.id, run);
-    this.lastStateByApp.set(application.id, state);
+    this.rememberLastState(application.id, state);
     this.latestApplicationId = application.id;
 
     const execute = async () => {

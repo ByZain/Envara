@@ -583,12 +583,19 @@ function WorkspaceApp() {
     message
   }), []);
   const applications = snapshot.applications || [];
-  const trialPollingIds = applications.filter(application => typeof application.identity === "string" && application.identity && (pending[`runNotionTrial:${application.id}`] || pending[`stopNotionTrial:${application.id}`] || application.notionTrial?.active === true)).map(application => application.id).sort().join("|");
+  const trialPollingApps = applications.filter(application => typeof application.identity === "string" && application.identity && (pending[`runNotionTrial:${application.id}`] || pending[`stopNotionTrial:${application.id}`] || application.notionTrial?.active === true));
+  const trialPollingIds = trialPollingApps.map(application => application.id).sort().join("|");
+  const trialPollingFast = trialPollingApps.some(application => pending[`runNotionTrial:${application.id}`] || pending[`stopNotionTrial:${application.id}`] || application.notionTrial?.phase !== "running");
   useEffect(() => {
     if (!api.isDesktop || !trialPollingIds) return;
     let closed = false;
     let timer;
+    const intervalMs = trialPollingFast ? 1500 : 10000;
     const poll = async () => {
+      if (document.hidden && !trialPollingFast) {
+        timer = setTimeout(poll, intervalMs);
+        return;
+      }
       const results = await Promise.allSettled(trialPollingIds.split("|").map(async id => {
         const value = await api.call("notionTrialSnapshot", { id });
         if (value?.applicationId !== id) return null;
@@ -601,11 +608,18 @@ function WorkspaceApp() {
         const update = updates.find(item => item.id === application.id);
         return update ? { ...application, notionTrial: update.notionTrial } : application;
       }) });
-      timer = setTimeout(poll, 1500);
+      timer = setTimeout(poll, intervalMs);
     };
+    const onVisibility = () => {
+      if (!closed && !document.hidden) {
+        clearTimeout(timer);
+        void poll();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
     void poll();
-    return () => { closed = true; clearTimeout(timer); };
-  }, [trialPollingIds, acceptSnapshot]);
+    return () => { closed = true; clearTimeout(timer); document.removeEventListener("visibilitychange", onVisibility); };
+  }, [trialPollingIds, trialPollingFast, acceptSnapshot]);
   const selectedWorkspace = terminalProfiles.find(item => item.profileId === selectedId);
   const contextualProfiles = profiles.map(profile => ({
     ...profile,

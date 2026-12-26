@@ -136,7 +136,7 @@ export class ApplicationService {
     validId(id); const item = this.applications.get(id);
     if (!item) throw fail('APPLICATION_NOT_FOUND', '未找到此附加软件。'); return item;
   }
-  activeSession(id) { const session = this.sessions.get(id); return session && (['starting', 'running', 'stopping'].includes(session.status) || session.sessionId || session.routeId) ? session : null; }
+  activeSession(id) { const session = this.sessions.get(id); return session && (['starting', 'running', 'stopping'].includes(session.status) || (session.status === 'error' && Boolean(session.sessionId || session.routeId))) ? session : null; }
   hasActiveProfile(profileId) { return [...this.applications.values()].some(item => item.profileId === profileId && !!this.activeSession(item.id)); }
   hasActiveProxy(proxyId) { return !!proxyId && [...this.sessions.values()].some(session => (session.proxyId === proxyId || (session.status === 'starting' && session.proxyId == null)) && (session.routeId || session.sessionId || ['starting', 'running', 'stopping'].includes(session.status))); }
   assertProfileIdle(profileId) { if (this.hasActiveProfile(profileId)) throw fail('APPLICATION_RUNNING', '请先停止此境舱的附加软件。'); }
@@ -310,8 +310,9 @@ export class ApplicationService {
               session.cleanupFailure ??= { ...session.lastError }; }
             this.notify(application); continue;
           }
-          if (native && ['stopped', 'exited', 'error'].includes(native.status)) {
-            try { await this.cleanupSession(session); session.status = native.status === 'error' ? 'error' : 'stopped'; session.exitCode = Number.isInteger(native.exitCode) ? native.exitCode : null; }
+          if (native && (native.active === false || ['stopped', 'exited', 'cleaned', 'error', 'cleanup-required'].includes(native.status))) {
+            const terminalStatus = native.status === 'error' || native.status === 'cleanup-required' || native.cleanupUncertain === true ? 'error' : 'stopped';
+            try { await this.cleanupSession(session); session.status = terminalStatus; session.exitCode = Number.isInteger(native.exitCode) ? native.exitCode : null; }
             catch { session.status = 'error'; session.lastError = { code: 'APPLICATION_CLEANUP_FAILED', message: '软件已退出，网络规则仍等待清理。' };
               session.cleanupFailure ??= { ...session.lastError }; }
             this.notify(application);
