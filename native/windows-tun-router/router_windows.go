@@ -163,6 +163,22 @@ func (h *jobSplitHandler) blockSession(sessionID string) error {
 	return nil
 }
 
+// attachPIDToSession joins a helper process (such as a short-lived protocol
+// callback relay) to an existing, unblocked session's Job Object so the helper
+// shares that session's routing and process-family cleanup.
+func (h *jobSplitHandler) attachPIDToSession(sessionID string, pid uint32, creationTime uint64) error {
+	h.routeMu.RLock()
+	policy, ok := h.sessions[sessionID]
+	h.routeMu.RUnlock()
+	if !ok {
+		return errors.New("session not found")
+	}
+	if policy.blocked {
+		return errors.New("session is blocked")
+	}
+	return h.jobs.attachPID(sessionID, pid, creationTime)
+}
+
 // stopSession blocks outbound traffic first, then terminates and closes the
 // session Job Object and forgets the route. It is idempotent so a repeated
 // cleanup after a route-conflict sweep still reports a clean result.
@@ -697,4 +713,3 @@ func (d *stdDialer) DialContext(ctx context.Context, network string, destination
 func (d *stdDialer) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
 	return nil, errors.New("udp socks unsupported")
 }
-

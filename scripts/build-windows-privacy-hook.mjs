@@ -19,6 +19,7 @@ const hookSources = [
   'fingerprint_hooks.cpp',
   'locale_identity_hooks.cpp',
   'dns_hooks.cpp',
+  'link_hooks.cpp',
   'wifi_tz_hooks.cpp',
   'geo_com_winrt.cpp',
   'dllmain.cpp',

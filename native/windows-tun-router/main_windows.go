@@ -579,6 +579,21 @@ func (d *daemonState) handlePipeRequest(conn *pipeConn, req pipeRequest) {
 		if d.onSessionAttached != nil {
 			d.onSessionAttached()
 		}
+	case "attach-pid":
+		if !validSessionID(req.SessionID) || req.PID == 0 || req.CreationTime == 0 {
+			_ = conn.reply(req, false, nil, "INVALID_REQUEST", "invalid session id, pid or creation time")
+			return
+		}
+		if err := d.handler.attachPIDToSession(req.SessionID, req.PID, uint64(req.CreationTime)); err != nil {
+			_ = conn.reply(req, false, nil, "ATTACH_FAILED", err.Error())
+			return
+		}
+		_ = conn.reply(req, true, map[string]any{
+			"ok":        true,
+			"sessionId": req.SessionID,
+			"pid":       req.PID,
+			"attached":  true,
+		}, "", "")
 	case "block-session":
 		if err := d.handler.blockSession(req.SessionID); err != nil {
 			_ = conn.reply(req, false, nil, "SESSION_NOT_FOUND", err.Error())

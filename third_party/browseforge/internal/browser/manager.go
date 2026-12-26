@@ -46,6 +46,7 @@ var ErrManagerClosing = errors.New("browser manager is closing")
 
 // Manager handles browser instances (multi-instance: one process per profile)
 type Manager struct {
+	protocolCallbacks protocolCallbackStore
 	cfg                     *config.Config
 	groupStore              *groups.Store
 	runtimes                *bfruntime.Registry
@@ -288,12 +289,15 @@ func (m *Manager) observeSession(session *Session) {
 	if session.Context == nil {
 		return
 	}
+
+	m.installProtocolCallbackContext(session)
 	session.Context.OnClose(func(playwright.BrowserContext) {
 		session.closed.Store(true)
 		// Never wait for a profile reservation on the Playwright event thread.
 		go m.removeClosedSession(session)
 	})
 	watchPage := func(page playwright.Page) {
+		m.attachProtocolCallbackPage(session, page)
 		page.OnClose(func(playwright.Page) {
 			go m.handlePageClose(session)
 		})

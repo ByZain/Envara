@@ -132,6 +132,35 @@ export function ApplicationDataPanel({ items, totalBytes, pending, onReload, onD
         : <WorkspaceEmpty icon={Desktop} title="没有应用数据" t={t} />}
   </div>;
 }
+function ApplicationCallbackPanel({
+  application,
+  onDeliverCallback,
+  onClose,
+  t
+}) {
+  const [url, setUrl] = useState("");
+  const [sending, setSending] = useState(false);
+  const submit = async event => {
+    event.preventDefault();
+    const value = url.trim();
+    if (!value || sending) return;
+    setSending(true);
+    const result = await Promise.resolve().then(() => onDeliverCallback(application, value)).catch(() => ({ ok: false }));
+    setSending(false);
+    if (result?.ok === false) return;
+    setUrl("");
+    onClose();
+  };
+  return <form className="application-callback-panel" id={`application-callback-${application.id}`} onSubmit={submit}>
+    <div className="application-callback-row">
+      <input type="text" name="callback-url" value={url} onChange={event => setUrl(event.target.value)} placeholder={t("粘贴 claude:// 或其他应用回调链接…")} aria-label={t("应用回调链接")} autoComplete="off" spellCheck={false} disabled={sending} />
+      <button type="submit" className="button primary" disabled={!url.trim() || sending} aria-busy={sending || undefined}>{t("发送到软件")}</button>
+      <button type="button" className="button" disabled={sending} onClick={onClose}>{t("取消")}</button>
+    </div>
+    <p className="application-callback-hint">{t("境舱内浏览器会自动接管登录回调；若在外部浏览器完成了登录，可在此粘贴回调链接直接送回当前运行实例。")}</p>
+  </form>;
+}
+
 export function ApplicationsWorkspace({
   profiles,
   proxies,
@@ -146,6 +175,7 @@ export function ApplicationsWorkspace({
   onRunNotionTrial,
   onStopNotionTrial,
   onShowApplicationWindow,
+  onDeliverCallback,
   onExportNotionDiagnostics,
   onExport,
   onCheckSignInData,
@@ -160,6 +190,7 @@ export function ApplicationsWorkspace({
   desktop
 }) {
   const [tab, setTab] = useState("environment");
+  const [callbackPanelId, setCallbackPanelId] = useState(null);
   const [data, setData] = useState(null);
   /* Sign-in data is only read when its tab is opened, and re-read after a
    * delete; the page never polls the disk on its own. */
@@ -214,6 +245,8 @@ export function ApplicationsWorkspace({
         const rowLive = inEnvironment ? live.has(rowStatus) : active;
         const cleanupRetryable = inEnvironment && controlled.trial?.cleanupRetryable === true;
         const rowStoppable = rowLive || cleanupRetryable;
+        const callbackAvailable = rowStatus === "running" && typeof onDeliverCallback === "function";
+        const callbackOpen = callbackAvailable && callbackPanelId === application.id;
         const supported = supportsAttachedApplication(application, systemPlatform);
         // Only a start that did not complete explains itself; a running row needs no text.
         const issue = inEnvironment && !rowLive && Boolean(controlled.trial?.errorCode || diagnostics?.initialFailure || diagnostics?.cleanupFailure);
@@ -235,8 +268,9 @@ export function ApplicationsWorkspace({
               stopping: "停止中",
               error: "异常"
             }[rowStatus] || rowStatus)}</span>
-            <div className="application-actions">{inEnvironment && rowStatus === "running" && typeof onShowApplicationWindow === "function" && <button className="icon-button" disabled={pending[`showApplicationWindow:${application.id}`]} onClick={() => onShowApplicationWindow(application)} aria-label={t("打开窗口")} title={t("打开窗口")}><ArrowSquareOut size={17} /></button>}<button className={`button ${rowStoppable ? "" : "primary"}`} disabled={!rowStoppable && !supported || (inEnvironment ? (rowStoppable ? !controlled.canStop : !owner || !controlled.canRun) : busy || (active ? application.status !== "running" : !ready || !owner))} onClick={() => inEnvironment ? (rowStoppable ? onStopNotionTrial(application) : onRunNotionTrial(application)) : active ? onStop(application) : onStart(application)}>{rowStoppable ? <Stop size={15} /> : <Play size={15} />}{t(cleanupRetryable ? "重试清理" : rowLive ? "停止" : "启动")}</button>{typeof onExport === "function" && <button className="icon-button" disabled={!desktop || !owner || rowLive || busy || controlled.trial?.cleanupUncertain === true} onClick={() => onExport(application)} aria-label={t("导出软件")} title={t("导出软件")}><DownloadSimple size={17} /></button>}<button className="icon-button" disabled={active || busy || controlled.trial?.cleanupUncertain === true} onClick={() => onDelete(application)} aria-label={t("移除软件")} title={t("移除软件")}><Trash size={17} /></button></div>
+            <div className="application-actions">{inEnvironment && rowStatus === "running" && typeof onShowApplicationWindow === "function" && <button className="icon-button" disabled={pending[`showApplicationWindow:${application.id}`]} onClick={() => onShowApplicationWindow(application)} aria-label={t("打开窗口")} title={t("打开窗口")}><ArrowSquareOut size={17} /></button>}{callbackAvailable && <button type="button" className="button application-callback-toggle" aria-expanded={callbackOpen} aria-controls={callbackOpen ? `application-callback-${application.id}` : undefined} onClick={() => setCallbackPanelId(current => current === application.id ? null : application.id)}>{t("回调登录")}</button>}<button className={`button ${rowStoppable ? "" : "primary"}`} disabled={!rowStoppable && !supported || (inEnvironment ? (rowStoppable ? !controlled.canStop : !owner || !controlled.canRun) : busy || (active ? application.status !== "running" : !ready || !owner))} onClick={() => inEnvironment ? (rowStoppable ? onStopNotionTrial(application) : onRunNotionTrial(application)) : active ? onStop(application) : onStart(application)}>{rowStoppable ? <Stop size={15} /> : <Play size={15} />}{t(cleanupRetryable ? "重试清理" : rowLive ? "停止" : "启动")}</button>{typeof onExport === "function" && <button className="icon-button" disabled={!desktop || !owner || rowLive || busy || controlled.trial?.cleanupUncertain === true} onClick={() => onExport(application)} aria-label={t("导出软件")} title={t("导出软件")}><DownloadSimple size={17} /></button>}<button className="icon-button" disabled={active || busy || controlled.trial?.cleanupUncertain === true} onClick={() => onDelete(application)} aria-label={t("移除软件")} title={t("移除软件")}><Trash size={17} /></button></div>
           </div>
+          {callbackOpen && <ApplicationCallbackPanel application={application} onDeliverCallback={onDeliverCallback} onClose={() => setCallbackPanelId(null)} t={t} />}
           {issue && <div className="application-issue" role="status">
             <div className="application-issue-head"><WarningCircle size={15} /><strong>{t(controlled.trial?.phase === "cleanup-required" ? "清理未确认" : historicalDiagnostics ? "上次附加" : "上次启动未完成")}</strong>{controlled.trial?.errorCode && <code>{controlled.trial.errorCode}</code>}</div>
             {diagnostics?.initialFailure && <p><span>{t("首次错误")} · </span><code>{notionTrialFailureLine(diagnostics.initialFailure)}</code></p>}

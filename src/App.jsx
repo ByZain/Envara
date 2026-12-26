@@ -674,6 +674,17 @@ function WorkspaceApp() {
     closeModal();
   };
   const showDirectHostsError = useCallback(message => setToast({ type: "error", message }), []);
+  const deliverApplicationCallback = async (application, url) => {
+    try {
+      await api.call("deliverApplicationCallback", { id: application.id, url });
+      setToast({ type: "success", message: t(`已将登录回调送回「${application.name}」`) });
+      return { ok: true };
+    } catch (failure) {
+      const message = failure.message || t("回调发送失败，请重试。");
+      setToast({ type: "error", message });
+      return { ok: false, message };
+    }
+  };
   const terminalContextProfiles = profiles.map(profile => {
     const proxy = proxies.find(item => item.id === profile.proxyId);
     const measured = profile.network?.ok ? profile.network : proxy?.network?.ok ? proxy.network : null;
@@ -840,7 +851,7 @@ function WorkspaceApp() {
         id: application.id,
         button: t("移除软件"),
         success: t("软件已移除")
-      })} onShowApplicationWindow={application => perform("showApplicationWindow", { id: application.id })} onInstall={() => perform("setupApplicationRouting", { activate: true })} pending={pending} t={t} desktop={api.isDesktop} />}
+      })} onShowApplicationWindow={application => perform("showApplicationWindow", { id: application.id })} onDeliverCallback={deliverApplicationCallback} onInstall={() => perform("setupApplicationRouting", { activate: true })} pending={pending} t={t} desktop={api.isDesktop} />}
       {page === "proxies" && <div className="page-content">{!api.isDesktop && <div className="section-note"><ShieldCheck size={18} /><span>{t("真实出口识别需要境舱桌面应用。")}</span></div>}{proxies.length ? <div className="proxy-table"><div className="proxy-grid table-head"><span>{t("网络出口")}</span><span>{t("服务器")}</span><span>{t("实际出口")}</span><span>{t("操作")}</span></div>{proxies.map(proxy => <div className="proxy-grid proxy-row" key={proxy.id}><div className="proxy-name"><div className="proxy-icon"><GlobeHemisphereWest size={20} /></div><div><strong>{proxy.name}</strong><small>{t("关联环境：{count}", { count: profiles.filter(profile => profile.proxyId === proxy.id).length })}{snapshot.groups?.some(group => group.proxyId === proxy.id) && t(" · 绑定分组：{count}", {
                     count: snapshot.groups.filter(group => group.proxyId === proxy.id).length
                   })}</small>{proxy.location?.confirmed && proxy.location.mode === "ip" && proxy.location.referenceLocation && <small title={t("仅供参考，可手动调整。")}>{t("附近地址")}: {proxy.location.referenceLocation.label}</small>}</div></div><div className="proxy-server"><span className="server-address">{proxy.host}:{proxy.port}</span><span className="protocol-tag">{protocolLabel(proxy.protocol)}</span></div><NetworkResult compact showDiagnostics={false} network={proxyTests[proxy.id]?.checking ? null : latestNetwork(proxyTests[proxy.id], proxy.network)} checking={proxyTests[proxy.id]?.checking} runtime={proxy.runtime} lastNetwork={proxy.lastNetwork} /><div className="row-actions"><Button onClick={() => checkProxy(proxy)} disabled={!api.isDesktop || proxyTests[proxy.id]?.checking} title={api.isDesktop ? t("识别实际网络出口") : t("出口识别需要桌面应用")}>{t("识别")}</Button><IconButton icon={PencilSimple} label={t("编辑网络出口")} onClick={() => setModal({

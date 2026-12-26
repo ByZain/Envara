@@ -104,6 +104,500 @@ bool EqualsIgnoreCaseA(const char* left, const char* right)
     return *left == *right;
 }
 
+enum class ProxyKeyKind {
+    None,
+    InternetSettings,
+    InternetSettingsConnections,
+};
+
+struct EnvaraWinHttpIEProxyConfig {
+    BOOL fAutoDetect;
+    LPWSTR lpszAutoConfigUrl;
+    LPWSTR lpszProxy;
+    LPWSTR lpszProxyBypass;
+};
+
+struct EnvaraWinHttpProxyInfo {
+    DWORD dwAccessType;
+    LPWSTR lpszProxy;
+    LPWSTR lpszProxyBypass;
+};
+
+struct EnvaraKeyNameInformation {
+    ULONG NameLength;
+    WCHAR Name[1];
+};
+
+using NtQueryKeyFn = LONG (NTAPI *)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+using WinHttpGetIEProxyConfigForCurrentUserFn =
+    BOOL (WINAPI *)(EnvaraWinHttpIEProxyConfig*);
+using WinHttpGetDefaultProxyConfigurationFn =
+    BOOL (WINAPI *)(EnvaraWinHttpProxyInfo*);
+
+void* g_ntQueryKey = nullptr;
+void* g_origWinHttpGetIEProxyConfigForCurrentUser = nullptr;
+void* g_origWinHttpGetDefaultProxyConfiguration = nullptr;
+
+const ULONG kKeyNameInformation = 3;
+const LONG kStatusBufferTooSmall = static_cast<LONG>(0xC0000023u);
+const LONG kStatusBufferOverflow = static_cast<LONG>(0x80000005u);
+const LONG kStatusInfoLengthMismatch = static_cast<LONG>(0xC0000004u);
+
+size_t WideStringLength(const wchar_t* value)
+{
+    if (!value) {
+        return 0;
+    }
+
+    size_t length = 0;
+    while (value[length] != L'\0') {
+        ++length;
+    }
+    return length;
+}
+
+size_t AnsiStringLength(const char* value)
+{
+    if (!value) {
+        return 0;
+    }
+
+    size_t length = 0;
+    while (value[length] != '\0') {
+        ++length;
+    }
+    return length;
+}
+
+wchar_t LowerAsciiW(wchar_t value)
+{
+    if (value >= L'A' && value <= L'Z') {
+        return static_cast<wchar_t>(value + (L'a' - L'A'));
+    }
+    return value;
+}
+
+wchar_t AnsiByteToWide(char value)
+{
+    const unsigned char byte = static_cast<unsigned char>(value);
+    if (byte <= 0x7F) {
+        return static_cast<wchar_t>(byte);
+    }
+    return static_cast<wchar_t>(0x100);
+}
+
+bool EndsWithIgnoreCaseJoinW(
+    const wchar_t* base,
+    size_t baseLength,
+    const wchar_t* subKey,
+    const wchar_t* suffix)
+{
+    const size_t safeBaseLength = base ? baseLength : 0;
+    const size_t subKeyLength = WideStringLength(subKey);
+    const size_t suffixLength = WideStringLength(suffix);
+    if (suffixLength == 0) {
+        return false;
+    }
+
+    const bool addSeparator =
+        base && safeBaseLength > 0 && subKey && subKeyLength > 0 && subKey[0] != L'\\';
+    const size_t totalLength =
+        safeBaseLength + (addSeparator ? 1 : 0) + subKeyLength;
+    if (totalLength < suffixLength) {
+        return false;
+    }
+
+    const size_t suffixStart = totalLength - suffixLength;
+    for (size_t index = 0; index < suffixLength; ++index) {
+        const size_t position = suffixStart + index;
+        wchar_t actual;
+        if (position < safeBaseLength) {
+            actual = base[position];
+        } else {
+            size_t remainder = position - safeBaseLength;
+            if (addSeparator) {
+                if (remainder == 0) {
+                    actual = L'\\';
+                } else {
+                    actual = subKey[remainder - 1];
+                }
+            } else {
+                actual = subKey[remainder];
+            }
+        }
+        if (LowerAsciiW(actual) != LowerAsciiW(suffix[index])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool EndsWithIgnoreCaseJoinWideBaseA(
+    const wchar_t* base,
+    size_t baseLength,
+    const char* subKey,
+    const wchar_t* suffix)
+{
+    const size_t safeBaseLength = base ? baseLength : 0;
+    const size_t subKeyLength = AnsiStringLength(subKey);
+    const size_t suffixLength = WideStringLength(suffix);
+    if (suffixLength == 0) {
+        return false;
+    }
+
+    const bool addSeparator =
+        base && safeBaseLength > 0 && subKey && subKeyLength > 0 && subKey[0] != '\\';
+    const size_t totalLength =
+        safeBaseLength + (addSeparator ? 1 : 0) + subKeyLength;
+    if (totalLength < suffixLength) {
+        return false;
+    }
+
+    const size_t suffixStart = totalLength - suffixLength;
+    for (size_t index = 0; index < suffixLength; ++index) {
+        const size_t position = suffixStart + index;
+        wchar_t actual;
+        if (position < safeBaseLength) {
+            actual = base[position];
+        } else {
+            size_t remainder = position - safeBaseLength;
+            if (addSeparator) {
+                if (remainder == 0) {
+                    actual = L'\\';
+                } else {
+                    actual = AnsiByteToWide(subKey[remainder - 1]);
+                }
+            } else {
+                actual = AnsiByteToWide(subKey[remainder]);
+            }
+        }
+        if (LowerAsciiW(actual) != LowerAsciiW(suffix[index])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+ProxyKeyKind ClassifyProxyPath(
+    const wchar_t* base,
+    size_t baseLength,
+    const wchar_t* subKeyW,
+    const char* subKeyA)
+{
+    const wchar_t* internetSettingsSuffix =
+        L"\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
+    const wchar_t* connectionsSuffix =
+        L"\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\\Connections";
+
+    const bool isConnections = subKeyA
+        ? EndsWithIgnoreCaseJoinWideBaseA(
+            base,
+            baseLength,
+            subKeyA,
+            connectionsSuffix)
+        : EndsWithIgnoreCaseJoinW(
+            base,
+            baseLength,
+            subKeyW,
+            connectionsSuffix);
+    if (isConnections) {
+        return ProxyKeyKind::InternetSettingsConnections;
+    }
+
+    const bool isInternetSettings = subKeyA
+        ? EndsWithIgnoreCaseJoinWideBaseA(
+            base,
+            baseLength,
+            subKeyA,
+            internetSettingsSuffix)
+        : EndsWithIgnoreCaseJoinW(
+            base,
+            baseLength,
+            subKeyW,
+            internetSettingsSuffix);
+    if (isInternetSettings) {
+        return ProxyKeyKind::InternetSettings;
+    }
+
+    return ProxyKeyKind::None;
+}
+
+const wchar_t* PredefinedRegistryRootName(HKEY key)
+{
+    if (key == HKEY_CLASSES_ROOT) {
+        return L"HKEY_CLASSES_ROOT";
+    }
+    if (key == HKEY_CURRENT_USER) {
+        return L"HKEY_CURRENT_USER";
+    }
+    if (key == HKEY_LOCAL_MACHINE) {
+        return L"HKEY_LOCAL_MACHINE";
+    }
+    if (key == HKEY_USERS) {
+        return L"HKEY_USERS";
+    }
+    if (key == HKEY_PERFORMANCE_DATA) {
+        return L"HKEY_PERFORMANCE_DATA";
+    }
+    if (key == HKEY_CURRENT_CONFIG) {
+        return L"HKEY_CURRENT_CONFIG";
+    }
+#ifdef HKEY_DYN_DATA
+    if (key == HKEY_DYN_DATA) {
+        return L"HKEY_DYN_DATA";
+    }
+#endif
+#ifdef HKEY_CURRENT_USER_LOCAL_SETTINGS
+    if (key == HKEY_CURRENT_USER_LOCAL_SETTINGS) {
+        return L"HKEY_CURRENT_USER_LOCAL_SETTINGS";
+    }
+#endif
+    return nullptr;
+}
+
+NtQueryKeyFn ResolveNtQueryKey()
+{
+    void* cached = InterlockedCompareExchangePointer(&g_ntQueryKey, nullptr, nullptr);
+    if (cached) {
+        return VoidToFunction<NtQueryKeyFn>(cached);
+    }
+
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    if (!ntdll) {
+        return nullptr;
+    }
+
+    FARPROC proc = GetProcAddress(ntdll, "NtQueryKey");
+    void* resolved = FunctionToVoid(proc);
+    if (!resolved) {
+        return nullptr;
+    }
+
+    InterlockedCompareExchangePointer(&g_ntQueryKey, resolved, nullptr);
+    return VoidToFunction<NtQueryKeyFn>(g_ntQueryKey);
+}
+
+ProxyKeyKind ClassifyOpenedRegistryKey(
+    HKEY key,
+    const wchar_t* subKeyW,
+    const char* subKeyA)
+{
+    NtQueryKeyFn ntQueryKey = ResolveNtQueryKey();
+    if (!ntQueryKey) {
+        return ProxyKeyKind::None;
+    }
+
+    ULONG stackStorage[(sizeof(ULONG) + 512 * sizeof(WCHAR)) / sizeof(ULONG)] = {};
+    BYTE* stackBuffer = reinterpret_cast<BYTE*>(stackStorage);
+    const ULONG stackBufferSize = static_cast<ULONG>(sizeof(stackStorage));
+
+    BYTE* buffer = stackBuffer;
+    ULONG bufferSize = stackBufferSize;
+    ULONG resultLength = 0;
+    LONG status = ntQueryKey(
+        reinterpret_cast<HANDLE>(key),
+        kKeyNameInformation,
+        buffer,
+        bufferSize,
+        &resultLength);
+
+    if ((status == kStatusBufferTooSmall ||
+         status == kStatusBufferOverflow ||
+         status == kStatusInfoLengthMismatch) &&
+        resultLength > bufferSize) {
+        BYTE* allocated = static_cast<BYTE*>(
+            HeapAlloc(GetProcessHeap(), 0, resultLength));
+        if (!allocated) {
+            return ProxyKeyKind::None;
+        }
+        buffer = allocated;
+        bufferSize = resultLength;
+        status = ntQueryKey(
+            reinterpret_cast<HANDLE>(key),
+            kKeyNameInformation,
+            buffer,
+            bufferSize,
+            &resultLength);
+    }
+
+    ProxyKeyKind result = ProxyKeyKind::None;
+    const bool hasResult =
+        status >= 0 ||
+        (status == kStatusBufferOverflow && resultLength <= bufferSize);
+    if (hasResult && bufferSize >= sizeof(ULONG)) {
+        const EnvaraKeyNameInformation* info =
+            reinterpret_cast<const EnvaraKeyNameInformation*>(buffer);
+        ULONG nameBytes = info->NameLength;
+        const ULONG availableBytes = bufferSize - sizeof(ULONG);
+        if (nameBytes > availableBytes) {
+            nameBytes = availableBytes;
+        }
+
+        size_t nameLength = nameBytes / sizeof(WCHAR);
+        while (nameLength > 0 && info->Name[nameLength - 1] == L'\0') {
+            --nameLength;
+        }
+        result = ClassifyProxyPath(info->Name, nameLength, subKeyW, subKeyA);
+    }
+
+    if (buffer != stackBuffer) {
+        HeapFree(GetProcessHeap(), 0, buffer);
+    }
+    return result;
+}
+
+ProxyKeyKind ClassifyProxyRegistryKey(
+    HKEY hKey,
+    const wchar_t* subKeyW,
+    const char* subKeyA)
+{
+    const wchar_t* rootName = PredefinedRegistryRootName(hKey);
+    if (rootName) {
+        return ClassifyProxyPath(
+            rootName,
+            WideStringLength(rootName),
+            subKeyW,
+            subKeyA);
+    }
+
+    if (!hKey) {
+        return ProxyKeyKind::None;
+    }
+    return ClassifyOpenedRegistryKey(hKey, subKeyW, subKeyA);
+}
+
+LSTATUS WriteProxyDwordZero(
+    LPDWORD typeOutput,
+    PVOID data,
+    LPDWORD dataSize)
+{
+    if (typeOutput) {
+        *typeOutput = REG_DWORD;
+    }
+
+    const DWORD zero = 0;
+    if (!data) {
+        if (dataSize) {
+            *dataSize = sizeof(DWORD);
+        }
+        return ERROR_SUCCESS;
+    }
+    if (!dataSize) {
+        return ERROR_INVALID_PARAMETER;
+    }
+    if (*dataSize < sizeof(DWORD)) {
+        *dataSize = sizeof(DWORD);
+        return ERROR_MORE_DATA;
+    }
+
+    memcpy(data, &zero, sizeof(DWORD));
+    *dataSize = sizeof(DWORD);
+    return ERROR_SUCCESS;
+}
+
+bool ApplyProxyRegistryPolicyW(
+    ProxyKeyKind kind,
+    LPCWSTR valueName,
+    LPDWORD typeOutput,
+    PVOID data,
+    LPDWORD dataSize,
+    LSTATUS* result)
+{
+    if (!result || !valueName || kind == ProxyKeyKind::None) {
+        return false;
+    }
+
+    if (kind == ProxyKeyKind::InternetSettings) {
+        if (EqualsIgnoreCaseW(valueName, L"ProxyEnable") ||
+            EqualsIgnoreCaseW(valueName, L"AutoDetect")) {
+            *result = WriteProxyDwordZero(typeOutput, data, dataSize);
+            return true;
+        }
+        if (EqualsIgnoreCaseW(valueName, L"ProxyServer") ||
+            EqualsIgnoreCaseW(valueName, L"AutoConfigURL") ||
+            EqualsIgnoreCaseW(valueName, L"ProxyOverride")) {
+            *result = ERROR_FILE_NOT_FOUND;
+            return true;
+        }
+        return false;
+    }
+
+    if (kind == ProxyKeyKind::InternetSettingsConnections &&
+        (EqualsIgnoreCaseW(valueName, L"DefaultConnectionSettings") ||
+         EqualsIgnoreCaseW(valueName, L"SavedLegacySettings"))) {
+        *result = ERROR_FILE_NOT_FOUND;
+        return true;
+    }
+
+    return false;
+}
+
+bool ApplyProxyRegistryPolicyA(
+    ProxyKeyKind kind,
+    LPCSTR valueName,
+    LPDWORD typeOutput,
+    PVOID data,
+    LPDWORD dataSize,
+    LSTATUS* result)
+{
+    if (!result || !valueName || kind == ProxyKeyKind::None) {
+        return false;
+    }
+
+    if (kind == ProxyKeyKind::InternetSettings) {
+        if (EqualsIgnoreCaseA(valueName, "ProxyEnable") ||
+            EqualsIgnoreCaseA(valueName, "AutoDetect")) {
+            *result = WriteProxyDwordZero(typeOutput, data, dataSize);
+            return true;
+        }
+        if (EqualsIgnoreCaseA(valueName, "ProxyServer") ||
+            EqualsIgnoreCaseA(valueName, "AutoConfigURL") ||
+            EqualsIgnoreCaseA(valueName, "ProxyOverride")) {
+            *result = ERROR_FILE_NOT_FOUND;
+            return true;
+        }
+        return false;
+    }
+
+    if (kind == ProxyKeyKind::InternetSettingsConnections &&
+        (EqualsIgnoreCaseA(valueName, "DefaultConnectionSettings") ||
+         EqualsIgnoreCaseA(valueName, "SavedLegacySettings"))) {
+        *result = ERROR_FILE_NOT_FOUND;
+        return true;
+    }
+
+    return false;
+}
+
+BOOL WINAPI HookWinHttpGetIEProxyConfigForCurrentUser(
+    EnvaraWinHttpIEProxyConfig* proxyConfig)
+{
+    if (!proxyConfig) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+
+    proxyConfig->fAutoDetect = FALSE;
+    proxyConfig->lpszAutoConfigUrl = nullptr;
+    proxyConfig->lpszProxy = nullptr;
+    proxyConfig->lpszProxyBypass = nullptr;
+    return TRUE;
+}
+
+BOOL WINAPI HookWinHttpGetDefaultProxyConfiguration(
+    EnvaraWinHttpProxyInfo* proxyInfo)
+{
+    if (!proxyInfo) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+
+    proxyInfo->dwAccessType = 1;
+    proxyInfo->lpszProxy = nullptr;
+    proxyInfo->lpszProxyBypass = nullptr;
+    return TRUE;
+}
+
 size_t MachineGuidLength(const EnvaraPrivacyConfig& config)
 {
     const size_t capacity = sizeof(config.machineGuid) / sizeof(config.machineGuid[0]);
@@ -225,6 +719,19 @@ LSTATUS WINAPI HookRegQueryValueExW(
         return WriteMachineGuidW(config, typeOutput, data, dataSize);
     }
 
+    if (GetEnvaraPrivacyConfig().enabled) {
+        LSTATUS proxyResult = ERROR_SUCCESS;
+        if (ApplyProxyRegistryPolicyW(
+                ClassifyProxyRegistryKey(key, nullptr, nullptr),
+                valueName,
+                typeOutput,
+                data,
+                dataSize,
+                &proxyResult)) {
+            return proxyResult;
+        }
+    }
+
     RegQueryValueExWFn original = VoidToFunction<RegQueryValueExWFn>(g_origRegQueryValueExW);
     if (!original) {
         return ERROR_PROC_NOT_FOUND;
@@ -244,6 +751,19 @@ LSTATUS WINAPI HookRegQueryValueExA(
     if (valueName && config.machineGuid[0] != L'\0' &&
         EqualsIgnoreCaseA(valueName, "MachineGuid")) {
         return WriteMachineGuidA(config, typeOutput, data, dataSize);
+    }
+
+    if (GetEnvaraPrivacyConfig().enabled) {
+        LSTATUS proxyResult = ERROR_SUCCESS;
+        if (ApplyProxyRegistryPolicyA(
+                ClassifyProxyRegistryKey(key, nullptr, nullptr),
+                valueName,
+                typeOutput,
+                data,
+                dataSize,
+                &proxyResult)) {
+            return proxyResult;
+        }
     }
 
     RegQueryValueExAFn original = VoidToFunction<RegQueryValueExAFn>(g_origRegQueryValueExA);
@@ -268,6 +788,19 @@ LSTATUS WINAPI HookRegGetValueW(
         return WriteMachineGuidW(config, typeOutput, data, dataSize);
     }
 
+    if (GetEnvaraPrivacyConfig().enabled) {
+        LSTATUS proxyResult = ERROR_SUCCESS;
+        if (ApplyProxyRegistryPolicyW(
+                ClassifyProxyRegistryKey(key, subKey, nullptr),
+                valueName,
+                typeOutput,
+                data,
+                dataSize,
+                &proxyResult)) {
+            return proxyResult;
+        }
+    }
+
     RegGetValueWFn original = VoidToFunction<RegGetValueWFn>(g_origRegGetValueW);
     if (!original) {
         return ERROR_PROC_NOT_FOUND;
@@ -288,6 +821,19 @@ LSTATUS WINAPI HookRegGetValueA(
     if (valueName && config.machineGuid[0] != L'\0' &&
         EqualsIgnoreCaseA(valueName, "MachineGuid")) {
         return WriteMachineGuidA(config, typeOutput, data, dataSize);
+    }
+
+    if (GetEnvaraPrivacyConfig().enabled) {
+        LSTATUS proxyResult = ERROR_SUCCESS;
+        if (ApplyProxyRegistryPolicyA(
+                ClassifyProxyRegistryKey(key, nullptr, subKey),
+                valueName,
+                typeOutput,
+                data,
+                dataSize,
+                &proxyResult)) {
+            return proxyResult;
+        }
     }
 
     RegGetValueAFn original = VoidToFunction<RegGetValueAFn>(g_origRegGetValueA);
@@ -417,4 +963,15 @@ void RegisterFingerprintHooks()
         "GetAdaptersInfo",
         FunctionToVoid(&HookGetAdaptersInfo),
         &g_origGetAdaptersInfo);
+
+    RegisterApiHook(
+        "winhttp.dll",
+        "WinHttpGetIEProxyConfigForCurrentUser",
+        FunctionToVoid(&HookWinHttpGetIEProxyConfigForCurrentUser),
+        &g_origWinHttpGetIEProxyConfigForCurrentUser);
+    RegisterApiHook(
+        "winhttp.dll",
+        "WinHttpGetDefaultProxyConfiguration",
+        FunctionToVoid(&HookWinHttpGetDefaultProxyConfiguration),
+        &g_origWinHttpGetDefaultProxyConfiguration);
 }

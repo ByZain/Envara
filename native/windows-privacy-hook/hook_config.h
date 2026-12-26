@@ -18,6 +18,10 @@ struct EnvaraPrivacyConfig {
     wchar_t dnsPipe[256];
     char dnsToken[128];
     char dnsSessionId[160];
+    wchar_t linkPipe[256];
+    char linkToken[128];
+    char profileId[160];
+    char applicationId[160];
 };
 const EnvaraPrivacyConfig& GetEnvaraPrivacyConfig();
 void InitEnvaraPrivacyConfig(HMODULE selfModule);

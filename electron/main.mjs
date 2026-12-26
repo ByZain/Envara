@@ -34,6 +34,7 @@ import { MacOSPFApplicationRouting } from './macos-pf-application-routing.mjs';
 import { MacOSSeatbeltApplicationRouting } from './macos-seatbelt-application-routing.mjs';
 import { MacOSTransparentPFRouting } from './macos-transparent-pf-routing.mjs';
 import { WindowsTransparentTunRouting } from './windows-transparent-tun-routing.mjs';
+import { WindowsAppLinkPipe } from './windows-app-link-pipe.mjs';
 import { ChinaDirectRulesManager } from './china-direct-rules.mjs';
 import { exportPFNotionTrialDiagnostics } from './macos-pf-notion-trial.mjs';
 import { bundledPFRoutingPaths } from './macos-pf-resources.mjs';
@@ -100,6 +101,10 @@ let notionTrialAvailabilityPending = null;
 let notionTrialReserved = false;
 let notionDiagnostics;
 let attachedAppDataRoot = null;
+let windowsAppLinkPipe = null;
+let protocolCallbackTimer = null;
+let lastProtocolCallbackSeq = 0;
+let protocolCallbackInFlight = false;
 const localApplications = new LocalApplicationCatalog();
 const pickedApplicationPaths = new Set();
 const applicationIcon = createApplicationIcons({ render: electronApplicationIcon({ app, nativeImage }),
@@ -238,11 +243,14 @@ const applicationUpdates = createDesktopApplicationUpdateController({
 });
 const shutdownOwnedServices = async ({ strict = false } = {}) => {
   if (typeof refreshTimer !== 'undefined' && refreshTimer) { clearInterval(refreshTimer); refreshTimer = null; }
+  clearInterval(protocolCallbackTimer); protocolCallbackTimer = null;
   networkRecovery?.cancelStartupEgress();
   proxyCore?.setRecoveryPaused(true);
   chinaDirectRules?.close();
   await applicationUpdates.close();
   await workspaceTools.close();
+  await windowsAppLinkPipe?.close().catch(() => {});
+  windowsAppLinkPipe = null;
   return shutdownDesktopServices({ applications, diagnostics: notionDiagnostics,
     terminal, terminalBrowserBroker, linkChannel, routerChannel, service, sidecar, proxyCore, networkRecovery, runtimeDiagnostics, strict });
 };
@@ -283,6 +291,7 @@ for (const method of [...applicationMethods, 'pickApplication', 'listLocalApplic
   'previewProxyNetwork', 'searchNetworkAddress', 'checkEnvironmentNetwork', 'openNetworkLocationMap']) allowedMethods.add(method);
 for (const method of ['runNotionTrial', 'stopNotionTrial', 'notionTrialSnapshot', 'exportNotionDiagnostics', 'applicationStorage', 'reclaimApplicationStorage']) allowedMethods.add(method);
 allowedMethods.add('exportEnvironment');
+allowedMethods.add('deliverApplicationCallback');
 
 async function protectApplicationMutation(method, args, operation) {
   if (!applications) return operation();
@@ -533,6 +542,12 @@ async function handleCall(method, args = {}, caller = window) {
     return service.previewProxyNetwork(args);
   }
   if (method === 'searchNetworkAddress') return service.searchNetworkAddress(args);
+  if (method === 'deliverApplicationCallback') {
+    if (typeof applications?.routing?.deliverProtocolCallback !== 'function') throw Object.assign(new Error('当前桌面版本不支持登录回调。'), { code: 'PROTOCOL_CALLBACK_UNAVAILABLE' });
+    const res = await applications.routing.deliverProtocolCallback({ applicationId: args?.id ?? null, url: args?.url });
+    if (res?.registrationId) void showManagedApplicationWindow({ registrationId: res.registrationId, pid: res.rootPid }).catch(() => {});
+    return res;
+  }
   if (applicationMethods.has(method)) {
     if (!applications) throw new Error('附加软件需要完整桌面应用。');
     if (['saveApplication', 'deleteApplication', 'setupApplicationRouting'].includes(method)) assertNotionTrialContextIdle();
@@ -847,6 +862,38 @@ app.on('before-quit', event => {
   if (applicationUpdates.quitAuthorized) return;
   void ownedQuit.handle(event).catch(error => console.error('Unable to complete shutdown:', error.message));
 });
+// Poll the Windows backend for browser sign-in callbacks, and hand each one
+// back to the attached application that is still running inside its environment.
+function syncProtocolCallbackPolling() {
+  const active = process.platform === 'win32' && !quitting && (applications?.routing?.runs?.size ?? 0) > 0;
+  if (!active) {
+    if (protocolCallbackTimer) { clearInterval(protocolCallbackTimer); protocolCallbackTimer = null; }
+    return;
+  }
+  if (protocolCallbackTimer) return;
+  protocolCallbackTimer = setInterval(() => {
+    syncProtocolCallbackPolling();
+    if (protocolCallbackInFlight || quitting || !sidecar?.client || !applications?.routing?.runs?.size) return;
+    if (typeof applications?.routing?.deliverProtocolCallback !== 'function') return;
+    protocolCallbackInFlight = true;
+    void (async () => {
+      try {
+        const res = await sidecar.client.request('GET', `/api/protocol-callbacks?after=${lastProtocolCallbackSeq}`).catch(() => null);
+        const callbacks = res?.data?.callbacks ?? res?.callbacks ?? [];
+        for (const evt of callbacks) {
+          lastProtocolCallbackSeq = Math.max(lastProtocolCallbackSeq, Number(evt?.seq) || 0);
+          const delivered = await applications.routing.deliverProtocolCallback({ url: evt?.url }).catch(() => null);
+          if (!delivered?.delivered) continue;
+          void showManagedApplicationWindow({ registrationId: delivered.registrationId, pid: delivered.rootPid }).catch(() => {});
+          for (const { window: view, kind } of views.values()) if (!view.isDestroyed() && kind === 'workspace') {
+            view.webContents.send('envara:link-event', { type: 'link', message: '已自动将登录回调送回运行中的附加软件' });
+          }
+        }
+      } catch {} finally { protocolCallbackInFlight = false; }
+    })();
+  }, 1200);
+  protocolCallbackTimer.unref?.();
+}
 async function initializeDesktopServices({ checkOpen }) {
   const initializeStep = async (name, operation) => {
     checkOpen();
@@ -993,6 +1040,21 @@ async function initializeDesktopServices({ checkOpen }) {
       const installedPF = await initializeStep('pf-installation-verify', verifyPFInstallation);
       if (installedPF.verified === true && installedPF.manifestVerified === true) pfHelperPath = installedPFHelper;
     }
+    if (process.platform === 'win32') {
+      windowsAppLinkPipe = new WindowsAppLinkPipe({
+        resolveApplication: async ({ applicationId }) => {
+          if (!applications?.routing?.runs?.has(applicationId)) return null;
+          const snap = await applications.snapshot();
+          return snap.applications.find(item => item.id === applicationId) ?? null;
+        },
+        onLink: ({ application, url }) => linkRouter.openFromApplication({ application, url }),
+        log: msg => console.info('Envara app link pipe:', msg),
+      });
+      await initializeStep('windows-app-link-pipe', () => windowsAppLinkPipe.listen().catch(error => {
+        console.error('Envara app link pipe unavailable:', error.message);
+        windowsAppLinkPipe = null;
+      }));
+    }
     attachedAppDataRoot = (process.platform === 'darwin' && ['transparent-pf', 'seatbelt'].includes(macBackend)) || process.platform === 'win32'
       ? path.join(dataDir, 'attached-app-data')
       : null;
@@ -1057,7 +1119,8 @@ async function initializeDesktopServices({ checkOpen }) {
           tunRouterPath: path.join(routingRoot, 'win32', process.arch, 'EnvaraWinTunRouter.exe'),
           privacyHookDllPath,
           getDirectRulesConfig,
-          onNotionTrialEvent: event => { console.info('Envara attached application', JSON.stringify(event)); void publish(); },
+          getLinkPipeConfig: () => windowsAppLinkPipe?.config() ?? null,
+          onNotionTrialEvent: event => { console.info('Envara attached application', JSON.stringify(event)); syncProtocolCallbackPolling(); void publish(); },
           onNotionTrialDiagnostics: report => notionDiagnostics.save(report),
           onApplicationHousekeeping,
         })

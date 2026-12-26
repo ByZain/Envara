@@ -758,6 +758,12 @@ body:has(.terminal-window-shell) { min-width: 640px; }
 .application-main > .status { min-width: 64px; justify-content: flex-end; }
 .application-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .application-actions .button { min-width: 76px; }
+.application-callback-toggle[aria-expanded="true"] { background: var(--bg-inset); border-color: var(--border-strong); }
+.application-callback-panel { display: grid; gap: 8px; margin: 11px 0 1px 56px; padding: 11px 12px; border: 1px solid var(--border); border-radius: var(--radius-control); background: var(--bg-inset); }
+.application-callback-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.application-callback-row input { flex: 1 1 280px; min-width: 0; min-height: var(--control-height-sm); padding: 6px 10px; border: 1px solid var(--input-border); border-radius: var(--radius-control); background: var(--input-bg); font-size: var(--font-size-sm); }
+.application-callback-row .button { min-height: var(--control-height-sm); padding: 6px 11px; font-size: var(--font-size-xs); }
+.application-callback-hint { margin: 0; color: var(--text-muted); font-size: var(--font-size-xs); line-height: 1.55; }
 .application-issue { display: flex; flex-direction: column; gap: 6px; margin: 11px 0 1px 56px; padding: 10px 12px; border: 1px solid var(--danger-border); background: var(--bg-surface); border-radius: 8px; font-size: var(--font-size-xs); color: var(--danger); }
 .application-issue p { margin: 0; line-height: 1.55; overflow-wrap: anywhere; }
 .application-issue p > span { color: var(--danger); }

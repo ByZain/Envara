@@ -90,6 +90,26 @@ export async function prepareWindowsAttachedAppDataPaths({ dataRoot, environment
   };
 }
 
+const PROTOCOL_CALLBACK_SCHEMES = new Set(['claude', 'vscode', 'vscode-insiders', 'cursor', 'notion', 'obsidian']);
+const PROTOCOL_CALLBACK_URL_PATTERN = /^[a-z][a-z0-9+.-]{1,31}:\/\/[^\s\0\r\n"']{1,4000}$/i;
+const PROTOCOL_CALLBACK_SCHEME_MATCHERS = {
+  claude: /claude/i,
+  vscode: /code/i,
+  'vscode-insiders': /code/i,
+  cursor: /cursor/i,
+  notion: /notion/i,
+  obsidian: /obsidian/i,
+};
+
+export function validateProtocolCallbackUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || !PROTOCOL_CALLBACK_URL_PATTERN.test(rawUrl)) return null;
+  const colon = rawUrl.indexOf(':');
+  if (colon <= 0) return null;
+  const scheme = rawUrl.slice(0, colon).toLowerCase();
+  if (!PROTOCOL_CALLBACK_SCHEMES.has(scheme)) return null;
+  return { url: rawUrl, scheme };
+}
+
 export function buildWindowsTransparentAppArgs({ executablePath, paths, privacyHookActive = false }) {
   const baseName = path.basename(executablePath).toLowerCase();
   const isVSCode = VSCODE_BASENAMES.has(baseName);
@@ -126,6 +146,8 @@ export function buildWindowsTransparentAppEnv({
   dnsPipe = null,
   dnsToken = null,
   dnsSessionId = null,
+  linkPipe = null,
+  linkToken = null,
   profileId,
   applicationId,
   baseEnv = process.env,
@@ -184,6 +206,8 @@ export function buildWindowsTransparentAppEnv({
     env.ENVARA_DNS_TOKEN = dnsToken;
     env.ENVARA_DNS_SESSION = dnsSessionId;
   }
+  if (typeof linkPipe === 'string' && linkPipe) env.ENVARA_LINK_PIPE = linkPipe;
+  if (typeof linkToken === 'string' && linkToken) env.ENVARA_LINK_TOKEN = linkToken;
   // Explicitly omit HTTP_PROXY / HTTPS_PROXY / ALL_PROXY so apps stay proxy-unaware.
   return env;
 }
@@ -506,11 +530,13 @@ export class WindowsTransparentTunRouting {
     daemonClient = null,
     getDirectRulesConfig = null,
     privacyHookDllPath = null,
+    getLinkPipeConfig = null,
   } = {}) {
     if (typeof dataRoot !== 'string' || !path.isAbsolute(dataRoot)) throw fail('APPLICATION_ROUTING_UNAVAILABLE');
     this.dataRoot = dataRoot;
     this.tunRouterPath = tunRouterPath;
     this.privacyHookDllPath = typeof privacyHookDllPath === 'string' && privacyHookDllPath.trim() ? privacyHookDllPath : null;
+    this.getLinkPipeConfig = typeof getLinkPipeConfig === 'function' ? getLinkPipeConfig : null;
     this.inspectApplication = inspectApplication;
     this.inspectCompatibility = inspectCompatibility;
     this.onEvent = onNotionTrialEvent;
@@ -937,6 +963,7 @@ export class WindowsTransparentTunRouting {
             ?? normalizeCountryCode(context.network?.country)
             ?? inferCountryCodeFromLocale(context.locale))
           : null;
+        const linkPipeCfg = typeof this.getLinkPipeConfig === 'function' ? this.getLinkPipeConfig() : null;
         const launchArgs = buildWindowsTransparentAppArgs({ executablePath: local.executablePath, paths, privacyHookActive });
         const childEnv = buildWindowsTransparentAppEnv({
           paths,
@@ -945,6 +972,8 @@ export class WindowsTransparentTunRouting {
           geolocation: context.geolocation ?? null,
           countryCode,
           privacyHookDllPath: privacyHookActive ? this.privacyHookDllPath : null,
+          linkPipe: linkPipeCfg?.pipePath ?? null,
+          linkToken: linkPipeCfg?.token ?? null,
           ...(privacyHookActive ? {
             dnsPipe: this.daemon.dnsPipe,
             dnsToken: this.daemon.token,
@@ -953,6 +982,12 @@ export class WindowsTransparentTunRouting {
           profileId: application.profileId,
           applicationId: application.id,
         });
+        run.paths = paths;
+        run.launchArgs = launchArgs;
+        run.childEnv = childEnv;
+        run.runId = runId;
+        run.privacyHookActive = privacyHookActive;
+        run.identity = application.identity;
 
         // 1. Spawn the attached app SUSPENDED under the normal interactive user token.
         spawner = this.spawnSuspendedProcess({
@@ -1080,6 +1115,71 @@ export class WindowsTransparentTunRouting {
     this.housekeeping = task;
     task.finally(() => { if (this.housekeeping === task) this.housekeeping = null; }).catch(() => {});
     return task;
+  }
+
+  async deliverProtocolCallback({ applicationId = null, url } = {}) {
+    const parsed = validateProtocolCallbackUrl(url);
+    if (!parsed) throw fail('APPLICATION_CALLBACK_INVALID', '回调链接格式无效或不受支持。');
+    const matcher = PROTOCOL_CALLBACK_SCHEME_MATCHERS[parsed.scheme];
+    let run = null;
+    if (applicationId) {
+      run = this.runs.get(applicationId) ?? null;
+    } else {
+      for (const candidate of this.runs.values()) {
+        const identityText = typeof candidate.identity === 'string'
+          ? candidate.identity
+          : candidate.identity ? JSON.stringify(candidate.identity) : '';
+        const executableText = typeof candidate.executablePath === 'string' ? candidate.executablePath : '';
+        if (matcher.test(identityText) || matcher.test(executableText)) {
+          run = candidate;
+          break;
+        }
+      }
+    }
+    if (!run || !run.paths || !this.daemon.isAlive()) {
+      throw fail('APPLICATION_NOT_RUNNING', '对应的附加软件当前未在境舱中运行。');
+    }
+    const userDataDir = VSCODE_BASENAMES.has(path.basename(run.executablePath).toLowerCase())
+      ? (run.paths.userDataAlias ?? run.paths.userData)
+      : run.paths.userData;
+    const relayArgs = [
+      `--user-data-dir=${userDataDir}`,
+      '--no-proxy-server',
+      '--disable-features=AsyncDns',
+      '--no-sandbox',
+      parsed.url,
+    ];
+    const spawner = this.spawnSuspendedProcess({
+      executablePath: run.executablePath,
+      args: relayArgs,
+      cwd: run.paths.home,
+      env: run.childEnv,
+      ...(run.privacyHookActive ? { privacyHookDll: this.privacyHookDllPath } : {}),
+    });
+    try {
+      const { pid, creationTime } = await spawner.spawned;
+      await this.daemon.request({ op: 'attach-pid', sessionId: run.runId, pid, creationTime }, 8000);
+      await spawner.resume();
+      await Promise.race([
+        spawner.exited ? spawner.exited.catch(() => ({})) : Promise.resolve({}),
+        new Promise(resolve => {
+          const timer = setTimeout(resolve, 4000);
+          if (typeof timer.unref === 'function') timer.unref();
+        }),
+      ]);
+    } catch (failure) {
+      try { spawner.kill?.(); } catch {}
+      throw failure;
+    } finally {
+      try { spawner.close?.(); } catch {}
+    }
+    return {
+      delivered: true,
+      applicationId: run.applicationId,
+      registrationId: run.registrationId,
+      rootPid: run.rootPid,
+      scheme: parsed.scheme,
+    };
   }
 
   async stopControlledNotionTrial({ applicationId } = {}) {

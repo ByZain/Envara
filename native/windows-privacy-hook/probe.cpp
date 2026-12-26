@@ -22,6 +22,8 @@
 #include <winnls.h>
 #include <winreg.h>
 #include <winuser.h>
+#include <shellapi.h>
+#include <winhttp.h>
 #include <windows.foundation.h>
 #include <windows.devices.geolocation.h>
 
@@ -62,6 +64,8 @@ struct ProbeOptions {
     bool help = false;
     std::wstring loadDllPath;
     std::wstring dnsHost;
+    bool hasLinkUrl = false;
+    std::wstring linkUrl;
 };
 
 std::wstring QuoteWindowsArgument(const std::wstring& value) {
@@ -107,15 +111,24 @@ bool ParseProbeOptions(int argc, wchar_t** argv, ProbeOptions* options) {
             options->child = true;
         } else if (arg == L"--help" || arg == L"-h" || arg == L"/?") {
             options->help = true;
-        } else if (arg == L"--load" || arg == L"--dns-host") {
+        } else if (arg == L"--load" || arg == L"--dns-host" || arg == L"--link-url") {
             if (index + 1 >= argc) return false;
             const std::wstring value = argv[++index];
-            if (arg == L"--load") options->loadDllPath = value;
-            else options->dnsHost = value;
+            if (arg == L"--load") {
+                options->loadDllPath = value;
+            } else if (arg == L"--dns-host") {
+                options->dnsHost = value;
+            } else {
+                options->hasLinkUrl = true;
+                options->linkUrl = value;
+            }
         } else if (arg.rfind(L"--load=", 0) == 0) {
             options->loadDllPath = arg.substr(7);
         } else if (arg.rfind(L"--dns-host=", 0) == 0) {
             options->dnsHost = arg.substr(11);
+        } else if (arg.rfind(L"--link-url=", 0) == 0) {
+            options->hasLinkUrl = true;
+            options->linkUrl = arg.substr(11);
         }
     }
     return true;
@@ -135,6 +148,152 @@ std::wstring ReadEnvironmentVariable(const wchar_t* name) {
 std::wstring ResolveDnsHost(const ProbeOptions& options) {
     if (!options.dnsHost.empty()) return options.dnsHost;
     return ReadEnvironmentVariable(L"ENVARA_PROBE_DNS_HOST");
+}
+
+void CheckProxyHiding() {
+    DWORD proxyEnable = 0;
+    bool hasProxyEnable = false;
+    bool hasProxyServer = false;
+    std::string proxyServer;
+
+    HKEY settingsKey = nullptr;
+    LONG openResult = RegOpenKeyExW(
+        HKEY_CURRENT_USER,
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings",
+        0,
+        KEY_QUERY_VALUE,
+        &settingsKey);
+    if (openResult == ERROR_SUCCESS && settingsKey) {
+        DWORD proxyEnableType = 0;
+        DWORD proxyEnableSize = sizeof(proxyEnable);
+        LONG proxyEnableResult = RegQueryValueExW(
+            settingsKey,
+            L"ProxyEnable",
+            nullptr,
+            &proxyEnableType,
+            reinterpret_cast<LPBYTE>(&proxyEnable),
+            &proxyEnableSize);
+        if (proxyEnableResult == ERROR_SUCCESS &&
+            proxyEnableType == REG_DWORD &&
+            proxyEnableSize == sizeof(DWORD)) {
+            hasProxyEnable = true;
+        }
+
+        DWORD proxyServerType = 0;
+        DWORD proxyServerSize = 0;
+        LONG proxyServerSizeResult = RegQueryValueExW(
+            settingsKey,
+            L"ProxyServer",
+            nullptr,
+            &proxyServerType,
+            nullptr,
+            &proxyServerSize);
+        if (proxyServerSizeResult == ERROR_SUCCESS &&
+            (proxyServerType == REG_SZ || proxyServerType == REG_EXPAND_SZ)) {
+            std::vector<wchar_t> proxyServerBuffer(
+                proxyServerSize / sizeof(wchar_t) + 2,
+                L'\0');
+            DWORD proxyServerDataSize = proxyServerSize;
+            LONG proxyServerResult = RegQueryValueExW(
+                settingsKey,
+                L"ProxyServer",
+                nullptr,
+                &proxyServerType,
+                reinterpret_cast<LPBYTE>(proxyServerBuffer.data()),
+                &proxyServerDataSize);
+            if (proxyServerResult == ERROR_SUCCESS) {
+                proxyServerBuffer.back() = L'\0';
+                hasProxyServer = true;
+                proxyServer = Narrow(proxyServerBuffer.data());
+            }
+        }
+        RegCloseKey(settingsKey);
+    }
+
+    if (hasProxyEnable) {
+        std::printf("proxy_enable=%lu\n", static_cast<unsigned long>(proxyEnable));
+    } else {
+        std::printf("proxy_enable=missing\n");
+    }
+    if (hasProxyServer) {
+        std::printf("proxy_server=%s\n", proxyServer.c_str());
+    } else {
+        std::printf("proxy_server=missing\n");
+    }
+
+    std::string winhttpProxy = "none";
+    int autoDetect = 0;
+    HMODULE winhttp = LoadLibraryW(L"winhttp.dll");
+    if (winhttp) {
+        using WinHttpGetIEProxyConfigForCurrentUserFn =
+            BOOL (WINAPI *)(WINHTTP_CURRENT_USER_IE_PROXY_CONFIG*);
+        SetLastError(0);
+        WinHttpGetIEProxyConfigForCurrentUserFn getIEProxyConfig =
+            reinterpret_cast<WinHttpGetIEProxyConfigForCurrentUserFn>(
+                reinterpret_cast<void*>(
+                    GetProcAddress(winhttp, "WinHttpGetIEProxyConfigForCurrentUser")));
+        if (getIEProxyConfig) {
+            WINHTTP_CURRENT_USER_IE_PROXY_CONFIG config{};
+            BOOL gotConfig = getIEProxyConfig(&config);
+            if (gotConfig) {
+                autoDetect = config.fAutoDetect ? 1 : 0;
+                if (config.lpszProxy && config.lpszProxy[0]) {
+                    winhttpProxy = Narrow(config.lpszProxy);
+                }
+            }
+            if (config.lpszProxy) GlobalFree(config.lpszProxy);
+            if (config.lpszProxyBypass) GlobalFree(config.lpszProxyBypass);
+            if (config.lpszAutoConfigUrl) GlobalFree(config.lpszAutoConfigUrl);
+        }
+        FreeLibrary(winhttp);
+    }
+    std::printf("winhttp_ie_proxy=%s auto=%d\n", winhttpProxy.c_str(), autoDetect);
+}
+
+void CheckLinkUrl(const ProbeOptions& options) {
+    bool executed = false;
+    int instance = 0;
+    DWORD linkError = 0;
+
+    HMODULE shell32 = LoadLibraryW(L"shell32.dll");
+    if (!shell32) {
+        linkError = GetLastError();
+    } else {
+        using ShellExecuteExWFn = BOOL (WINAPI *)(SHELLEXECUTEINFOW*);
+        SetLastError(0);
+        ShellExecuteExWFn shellExecuteExW =
+            reinterpret_cast<ShellExecuteExWFn>(
+                reinterpret_cast<void*>(GetProcAddress(shell32, "ShellExecuteExW")));
+        if (!shellExecuteExW) {
+            linkError = GetLastError();
+            if (linkError == 0) linkError = ERROR_PROC_NOT_FOUND;
+        } else {
+            SHELLEXECUTEINFOW execInfo{};
+            execInfo.cbSize = sizeof(execInfo);
+            execInfo.fMask = SEE_MASK_NOASYNC;
+            execInfo.hwnd = nullptr;
+            execInfo.lpVerb = L"open";
+            execInfo.lpFile = options.linkUrl.c_str();
+            execInfo.nShow = SW_SHOWNORMAL;
+            SetLastError(0);
+            BOOL result = shellExecuteExW(&execInfo);
+            instance = static_cast<int>(
+                reinterpret_cast<INT_PTR>(execInfo.hInstApp));
+            if (result) {
+                executed = true;
+                linkError = 0;
+            } else {
+                linkError = GetLastError();
+            }
+        }
+        FreeLibrary(shell32);
+    }
+
+    std::printf(
+        "link_exec_ok=%d link_inst=%d link_err=%lu\n",
+        executed ? 1 : 0,
+        instance,
+        static_cast<unsigned long>(linkError));
 }
 
 template <typename TResult>
@@ -621,11 +780,13 @@ int RunChild(const ProbeOptions& options) {
     }
     CheckIdentity();
     CheckDns(ResolveDnsHost(options));
+    CheckProxyHiding();
     CheckWlan();
     CheckTimeZone();
     CheckGeoId();
     CheckComLocation();
     CheckWinRt();
+    if (options.hasLinkUrl) CheckLinkUrl(options);
     std::fflush(stdout);
     if (SUCCEEDED(initHr)) RoUninitialize();
     return 0;
@@ -634,6 +795,7 @@ int RunChild(const ProbeOptions& options) {
 int RunParent(const ProbeOptions& options) {
     CheckIdentity();
     CheckDns(ResolveDnsHost(options));
+    CheckProxyHiding();
     std::fflush(stdout);
 
     wchar_t exePath[MAX_PATH] = {};
@@ -652,6 +814,10 @@ int RunParent(const ProbeOptions& options) {
     if (!options.dnsHost.empty()) {
         commandLine += L" --dns-host ";
         commandLine += QuoteWindowsArgument(options.dnsHost);
+    }
+    if (options.hasLinkUrl) {
+        commandLine += L" --link-url ";
+        commandLine += QuoteWindowsArgument(options.linkUrl);
     }
 
     SECURITY_ATTRIBUTES attributes{};
@@ -717,11 +883,11 @@ int RunParent(const ProbeOptions& options) {
 int wmain(int argc, wchar_t** argv) {
     ProbeOptions options;
     if (!ParseProbeOptions(argc, argv, &options)) {
-        std::printf("usage: probe [--child] [--load <dllPath>] [--dns-host <domain>]\n");
+        std::printf("usage: probe [--child] [--load <dllPath>] [--dns-host <domain>] [--link-url <url>]\n");
         return 2;
     }
     if (options.help) {
-        std::printf("usage: probe [--child] [--load <dllPath>] [--dns-host <domain>]\n");
+        std::printf("usage: probe [--child] [--load <dllPath>] [--dns-host <domain>] [--link-url <url>]\n");
         return 0;
     }
     if (!options.loadDllPath.empty()) {
