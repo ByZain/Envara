@@ -14,7 +14,7 @@
 
 namespace {
 
-constexpr int kMaxHooks = 128;
+constexpr int kMaxHooks = 256;
 constexpr size_t kMaxModuleName = 128;
 constexpr size_t kMaxFuncName = 128;
 constexpr int kMaxLoadedModuleHandles = 4096;
@@ -59,6 +59,17 @@ struct EnvaraUnicodeString {
     USHORT Length;
     USHORT MaximumLength;
     PWSTR Buffer;
+};
+
+struct EnvaraDelayLoadDescriptor {
+    DWORD AllAttributes;
+    DWORD DllNameRVA;
+    DWORD ModuleHandleRVA;
+    DWORD ImportAddressTableRVA;
+    DWORD ImportNameTableRVA;
+    DWORD BoundImportAddressTableRVA;
+    DWORD UnloadInformationTableRVA;
+    DWORD TimeDateStamp;
 };
 
 ApiHookEntry g_hooks[kMaxHooks];
@@ -873,126 +884,253 @@ void PatchModuleIatUnsafe(HMODULE module, ImportHook* localHooks)
 
     const IMAGE_DATA_DIRECTORY& importDirectory =
         ntHeaders->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
-    if (importDirectory.VirtualAddress == 0 ||
-        importDirectory.VirtualAddress >= imageSize) {
-        return;
-    }
-
-    const IMAGE_IMPORT_DESCRIPTOR* descriptor =
-        reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(base + importDirectory.VirtualAddress);
-    for (DWORD descriptorIndex = 0; descriptorIndex < 4096; ++descriptorIndex, ++descriptor) {
-        size_t descriptorOffset = reinterpret_cast<const BYTE*>(descriptor) - base;
-        if (descriptorOffset + sizeof(IMAGE_IMPORT_DESCRIPTOR) > imageSize) {
-            break;
-        }
-        if (descriptor->Name == 0) {
-            break;
-        }
-        if (descriptor->Name >= imageSize ||
-            descriptor->OriginalFirstThunk >= imageSize || descriptor->FirstThunk == 0 ||
-            descriptor->FirstThunk >= imageSize) {
-            continue;
-        }
-
-        const char* importedDllName = reinterpret_cast<const char*>(base + descriptor->Name);
-        size_t dllNameLimit = static_cast<size_t>(imageSize) - descriptor->Name;
-        size_t dllNameLength = 0;
-        while (dllNameLength < dllNameLimit && importedDllName[dllNameLength] != '\0') {
-            ++dllNameLength;
-        }
-        if (dllNameLength == 0 || dllNameLength == dllNameLimit) {
-            continue;
-        }
-
-        char normalizedDllName[kMaxModuleName];
-        NormalizeModuleNameA(importedDllName, dllNameLength, normalizedDllName, sizeof(normalizedDllName));
-        if (!normalizedDllName[0]) {
-            continue;
-        }
-
-        int localHookCount = SnapshotImportHooks(normalizedDllName, localHooks, kMaxHooks);
-        if (localHookCount == 0) {
-            continue;
-        }
-
-        DWORD lookupRva = descriptor->OriginalFirstThunk != 0
-            ? descriptor->OriginalFirstThunk
-            : descriptor->FirstThunk;
-        const IMAGE_THUNK_DATA* lookupThunk =
-            reinterpret_cast<const IMAGE_THUNK_DATA*>(base + lookupRva);
-        IMAGE_THUNK_DATA* iatThunk =
-            reinterpret_cast<IMAGE_THUNK_DATA*>(const_cast<BYTE*>(base + descriptor->FirstThunk));
-
-        for (DWORD thunkIndex = 0; thunkIndex < 65536; ++thunkIndex) {
-            const BYTE* lookupPointer = reinterpret_cast<const BYTE*>(&lookupThunk[thunkIndex]);
-            BYTE* iatPointer = reinterpret_cast<BYTE*>(&iatThunk[thunkIndex]);
-            size_t lookupOffset = static_cast<size_t>(lookupPointer - base);
-            size_t iatOffset = static_cast<size_t>(iatPointer - base);
-            if (lookupOffset + sizeof(IMAGE_THUNK_DATA) > imageSize ||
-                iatOffset + sizeof(IMAGE_THUNK_DATA) > imageSize) {
+    if (importDirectory.VirtualAddress != 0 && importDirectory.VirtualAddress < imageSize) {
+        const IMAGE_IMPORT_DESCRIPTOR* descriptor =
+            reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(base + importDirectory.VirtualAddress);
+        for (DWORD descriptorIndex = 0; descriptorIndex < 4096; ++descriptorIndex, ++descriptor) {
+            size_t descriptorOffset = reinterpret_cast<const BYTE*>(descriptor) - base;
+            if (descriptorOffset + sizeof(IMAGE_IMPORT_DESCRIPTOR) > imageSize) {
                 break;
             }
-
-            ULONG_PTR lookupValue = lookupThunk[thunkIndex].u1.AddressOfData;
-            if (lookupValue == 0) {
+            if (descriptor->Name == 0) {
                 break;
             }
-            if (IMAGE_SNAP_BY_ORDINAL(lookupValue)) {
-                continue;
-            }
-            if (lookupValue >= static_cast<ULONG_PTR>(imageSize)) {
-                continue;
-            }
-
-            const size_t importNameOffset = offsetof(IMAGE_IMPORT_BY_NAME, Name);
-            size_t importValue = static_cast<size_t>(lookupValue);
-            if (imageSize - importValue <= importNameOffset) {
+            if (descriptor->Name >= imageSize ||
+                descriptor->OriginalFirstThunk >= imageSize || descriptor->FirstThunk == 0 ||
+                descriptor->FirstThunk >= imageSize) {
                 continue;
             }
 
-            const IMAGE_IMPORT_BY_NAME* importByName =
-                reinterpret_cast<const IMAGE_IMPORT_BY_NAME*>(base + importValue);
-            const char* funcName = reinterpret_cast<const char*>(importByName->Name);
-            size_t funcNameLimit = static_cast<size_t>(imageSize) - importValue - importNameOffset;
-            size_t funcNameLength = 0;
-            while (funcNameLength < funcNameLimit && funcName[funcNameLength] != '\0') {
-                ++funcNameLength;
+            const char* importedDllName = reinterpret_cast<const char*>(base + descriptor->Name);
+            size_t dllNameLimit = static_cast<size_t>(imageSize) - descriptor->Name;
+            size_t dllNameLength = 0;
+            while (dllNameLength < dllNameLimit && importedDllName[dllNameLength] != '\0') {
+                ++dllNameLength;
             }
-            if (funcNameLength == 0 || funcNameLength == funcNameLimit) {
+            if (dllNameLength == 0 || dllNameLength == dllNameLimit) {
                 continue;
             }
 
-            ImportHook* chosen = nullptr;
-            for (int hookIndex = localHookCount - 1; hookIndex >= 0; --hookIndex) {
-                const char* candidate = localHooks[hookIndex].funcName;
-                if (strlen(candidate) == funcNameLength &&
-                    memcmp(candidate, funcName, funcNameLength) == 0) {
-                    chosen = &localHooks[hookIndex];
+            char normalizedDllName[kMaxModuleName];
+            NormalizeModuleNameA(importedDllName, dllNameLength, normalizedDllName, sizeof(normalizedDllName));
+            if (!normalizedDllName[0]) {
+                continue;
+            }
+
+            int localHookCount = SnapshotImportHooks(normalizedDllName, localHooks, kMaxHooks);
+            if (localHookCount == 0) {
+                continue;
+            }
+
+            DWORD lookupRva = descriptor->OriginalFirstThunk != 0
+                ? descriptor->OriginalFirstThunk
+                : descriptor->FirstThunk;
+            const IMAGE_THUNK_DATA* lookupThunk =
+                reinterpret_cast<const IMAGE_THUNK_DATA*>(base + lookupRva);
+            IMAGE_THUNK_DATA* iatThunk =
+                reinterpret_cast<IMAGE_THUNK_DATA*>(const_cast<BYTE*>(base + descriptor->FirstThunk));
+
+            for (DWORD thunkIndex = 0; thunkIndex < 65536; ++thunkIndex) {
+                const BYTE* lookupPointer = reinterpret_cast<const BYTE*>(&lookupThunk[thunkIndex]);
+                BYTE* iatPointer = reinterpret_cast<BYTE*>(&iatThunk[thunkIndex]);
+                size_t lookupOffset = static_cast<size_t>(lookupPointer - base);
+                size_t iatOffset = static_cast<size_t>(iatPointer - base);
+                if (lookupOffset + sizeof(IMAGE_THUNK_DATA) > imageSize ||
+                    iatOffset + sizeof(IMAGE_THUNK_DATA) > imageSize) {
                     break;
                 }
+
+                ULONG_PTR lookupValue = lookupThunk[thunkIndex].u1.AddressOfData;
+                if (lookupValue == 0) {
+                    break;
+                }
+                if (IMAGE_SNAP_BY_ORDINAL(lookupValue)) {
+                    continue;
+                }
+                if (lookupValue >= static_cast<ULONG_PTR>(imageSize)) {
+                    continue;
+                }
+
+                const size_t importNameOffset = offsetof(IMAGE_IMPORT_BY_NAME, Name);
+                size_t importValue = static_cast<size_t>(lookupValue);
+                if (imageSize - importValue <= importNameOffset) {
+                    continue;
+                }
+
+                const IMAGE_IMPORT_BY_NAME* importByName =
+                    reinterpret_cast<const IMAGE_IMPORT_BY_NAME*>(base + importValue);
+                const char* funcName = reinterpret_cast<const char*>(importByName->Name);
+                size_t funcNameLimit = static_cast<size_t>(imageSize) - importValue - importNameOffset;
+                size_t funcNameLength = 0;
+                while (funcNameLength < funcNameLimit && funcName[funcNameLength] != '\0') {
+                    ++funcNameLength;
+                }
+                if (funcNameLength == 0 || funcNameLength == funcNameLimit) {
+                    continue;
+                }
+
+                ImportHook* chosen = nullptr;
+                for (int hookIndex = localHookCount - 1; hookIndex >= 0; --hookIndex) {
+                    const char* candidate = localHooks[hookIndex].funcName;
+                    if (strlen(candidate) == funcNameLength &&
+                        memcmp(candidate, funcName, funcNameLength) == 0) {
+                        chosen = &localHooks[hookIndex];
+                        break;
+                    }
+                }
+                if (!chosen || !chosen->detour) {
+                    continue;
+                }
+
+                void** slot = reinterpret_cast<void**>(&iatThunk[thunkIndex].u1.Function);
+                void* existing = *slot;
+                if (existing == chosen->detour) {
+                    continue;
+                }
+                if (chosen->originalOut && *chosen->originalOut == nullptr && existing) {
+                    InterlockedCompareExchangePointer(
+                        reinterpret_cast<PVOID volatile*>(chosen->originalOut), existing, nullptr);
+                }
+
+                DWORD oldProtect = 0;
+                if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &oldProtect)) {
+                    continue;
+                }
+                InterlockedExchangePointer(
+                    reinterpret_cast<PVOID volatile*>(slot), chosen->detour);
+                DWORD restoredProtect = 0;
+                VirtualProtect(slot, sizeof(void*), oldProtect, &restoredProtect);
             }
-            if (!chosen || !chosen->detour) {
+        }
+    }
+
+    const IMAGE_DATA_DIRECTORY& delayImportDirectory =
+        ntHeaders->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT];
+    if (delayImportDirectory.VirtualAddress != 0 && delayImportDirectory.VirtualAddress < imageSize) {
+        const uintptr_t moduleBaseAddress = reinterpret_cast<uintptr_t>(base);
+        const uintptr_t moduleEndAddress = moduleBaseAddress + imageSize;
+        const EnvaraDelayLoadDescriptor* delayDescriptor =
+            reinterpret_cast<const EnvaraDelayLoadDescriptor*>(
+                base + delayImportDirectory.VirtualAddress);
+        for (DWORD descriptorIndex = 0; descriptorIndex < 4096; ++descriptorIndex, ++delayDescriptor) {
+            size_t descriptorOffset = reinterpret_cast<const BYTE*>(delayDescriptor) - base;
+            if (descriptorOffset + sizeof(EnvaraDelayLoadDescriptor) > imageSize) {
+                break;
+            }
+            if (delayDescriptor->DllNameRVA == 0) {
+                break;
+            }
+            if ((delayDescriptor->AllAttributes & 1) == 0) {
+                continue;
+            }
+            if (delayDescriptor->DllNameRVA >= imageSize ||
+                delayDescriptor->ImportAddressTableRVA == 0 ||
+                delayDescriptor->ImportAddressTableRVA >= imageSize ||
+                delayDescriptor->ImportNameTableRVA == 0 ||
+                delayDescriptor->ImportNameTableRVA >= imageSize) {
                 continue;
             }
 
-            void** slot = reinterpret_cast<void**>(&iatThunk[thunkIndex].u1.Function);
-            void* existing = *slot;
-            if (existing == chosen->detour) {
-                continue;
+            const char* importedDllName =
+                reinterpret_cast<const char*>(base + delayDescriptor->DllNameRVA);
+            size_t dllNameLimit = static_cast<size_t>(imageSize) - delayDescriptor->DllNameRVA;
+            size_t dllNameLength = 0;
+            while (dllNameLength < dllNameLimit && importedDllName[dllNameLength] != '\0') {
+                ++dllNameLength;
             }
-            if (chosen->originalOut && *chosen->originalOut == nullptr && existing) {
-                InterlockedCompareExchangePointer(
-                    reinterpret_cast<PVOID volatile*>(chosen->originalOut), existing, nullptr);
+            if (dllNameLength == 0 || dllNameLength == dllNameLimit) {
+                continue;
             }
 
-            DWORD oldProtect = 0;
-            if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &oldProtect)) {
+            char normalizedDllName[kMaxModuleName];
+            NormalizeModuleNameA(importedDllName, dllNameLength, normalizedDllName, sizeof(normalizedDllName));
+            if (!normalizedDllName[0]) {
                 continue;
             }
-            InterlockedExchangePointer(
-                reinterpret_cast<PVOID volatile*>(slot), chosen->detour);
-            DWORD restoredProtect = 0;
-            VirtualProtect(slot, sizeof(void*), oldProtect, &restoredProtect);
+
+            int localHookCount = SnapshotImportHooks(normalizedDllName, localHooks, kMaxHooks);
+            if (localHookCount == 0) {
+                continue;
+            }
+
+            const IMAGE_THUNK_DATA* lookupThunk = reinterpret_cast<const IMAGE_THUNK_DATA*>(
+                base + delayDescriptor->ImportNameTableRVA);
+            IMAGE_THUNK_DATA* iatThunk = reinterpret_cast<IMAGE_THUNK_DATA*>(
+                const_cast<BYTE*>(base + delayDescriptor->ImportAddressTableRVA));
+
+            for (DWORD thunkIndex = 0; thunkIndex < 65536; ++thunkIndex) {
+                const BYTE* lookupPointer = reinterpret_cast<const BYTE*>(&lookupThunk[thunkIndex]);
+                BYTE* iatPointer = reinterpret_cast<BYTE*>(&iatThunk[thunkIndex]);
+                size_t lookupOffset = static_cast<size_t>(lookupPointer - base);
+                size_t iatOffset = static_cast<size_t>(iatPointer - base);
+                if (lookupOffset + sizeof(IMAGE_THUNK_DATA) > imageSize ||
+                    iatOffset + sizeof(IMAGE_THUNK_DATA) > imageSize) {
+                    break;
+                }
+
+                ULONG_PTR lookupValue = lookupThunk[thunkIndex].u1.AddressOfData;
+                if (lookupValue == 0) {
+                    break;
+                }
+                if (IMAGE_SNAP_BY_ORDINAL(lookupValue)) {
+                    continue;
+                }
+                if (lookupValue >= static_cast<ULONG_PTR>(imageSize)) {
+                    continue;
+                }
+
+                const size_t importNameOffset = offsetof(IMAGE_IMPORT_BY_NAME, Name);
+                size_t importValue = static_cast<size_t>(lookupValue);
+                if (imageSize - importValue <= importNameOffset) {
+                    continue;
+                }
+
+                const IMAGE_IMPORT_BY_NAME* importByName =
+                    reinterpret_cast<const IMAGE_IMPORT_BY_NAME*>(base + importValue);
+                const char* funcName = reinterpret_cast<const char*>(importByName->Name);
+                size_t funcNameLimit = static_cast<size_t>(imageSize) - importValue - importNameOffset;
+                size_t funcNameLength = 0;
+                while (funcNameLength < funcNameLimit && funcName[funcNameLength] != '\0') {
+                    ++funcNameLength;
+                }
+                if (funcNameLength == 0 || funcNameLength == funcNameLimit) {
+                    continue;
+                }
+
+                ImportHook* chosen = nullptr;
+                for (int hookIndex = localHookCount - 1; hookIndex >= 0; --hookIndex) {
+                    const char* candidate = localHooks[hookIndex].funcName;
+                    if (strlen(candidate) == funcNameLength &&
+                        memcmp(candidate, funcName, funcNameLength) == 0) {
+                        chosen = &localHooks[hookIndex];
+                        break;
+                    }
+                }
+                if (!chosen || !chosen->detour) {
+                    continue;
+                }
+
+                void** slot = reinterpret_cast<void**>(&iatThunk[thunkIndex].u1.Function);
+                void* existing = *slot;
+                if (existing == chosen->detour) {
+                    continue;
+                }
+                const uintptr_t existingAddress = reinterpret_cast<uintptr_t>(existing);
+                if (chosen->originalOut && *chosen->originalOut == nullptr && existing &&
+                    (existingAddress < moduleBaseAddress || existingAddress >= moduleEndAddress)) {
+                    InterlockedCompareExchangePointer(
+                        reinterpret_cast<PVOID volatile*>(chosen->originalOut), existing, nullptr);
+                }
+
+                DWORD oldProtect = 0;
+                if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &oldProtect)) {
+                    continue;
+                }
+                InterlockedExchangePointer(
+                    reinterpret_cast<PVOID volatile*>(slot), chosen->detour);
+                DWORD restoredProtect = 0;
+                VirtualProtect(slot, sizeof(void*), oldProtect, &restoredProtect);
+            }
         }
     }
 }
@@ -1170,6 +1308,15 @@ void CALLBACK DllNotificationCallback(
 
     CaptureOriginalsForLoadedModule(module, moduleName);
     PatchModuleIat(module);
+
+    ImportHook moduleHooks[1];
+    const bool moduleHasHooks = SnapshotImportHooks(moduleName, moduleHooks, 1) > 0;
+    HMODULE mainExe = GetModuleHandleW(nullptr);
+    if (moduleHasHooks || (mainExe && mainExe != module)) {
+        if (mainExe) {
+            PatchModuleIat(mainExe);
+        }
+    }
 }
 
 void EnsureDllNotificationRegistered()
@@ -1203,6 +1350,29 @@ void EnsureDllNotificationRegistered()
 void RegisterApiHook(const char* moduleName, const char* funcName, void* detour, void** originalOut)
 {
     RegisterHookInternal(moduleName, funcName, detour, originalOut);
+}
+
+void* ResolveRealApiProc(const char* moduleName, const char* funcName)
+{
+    if (!moduleName || !funcName) {
+        return nullptr;
+    }
+
+    EnvaraGetProcAddressFn raw = GetRawGetProcAddress();
+    if (!raw) {
+        return nullptr;
+    }
+
+    HMODULE mod = GetModuleHandleA(moduleName);
+    if (!mod) {
+        mod = LoadLibraryA(moduleName);
+    }
+    if (!mod) {
+        return nullptr;
+    }
+
+    FARPROC proc = raw(mod, funcName);
+    return proc ? FunctionToVoid(proc) : nullptr;
 }
 
 void InstallAllApiHooks()

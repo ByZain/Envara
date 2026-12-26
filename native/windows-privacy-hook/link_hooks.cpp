@@ -22,6 +22,13 @@ namespace {
 constexpr size_t kMaxLinkUrlLength = 4096;
 constexpr size_t kMaxLinkReplyBytes = 4096;
 
+using ShellExecuteAFn = HINSTANCE (WINAPI *)(
+    HWND,
+    LPCSTR,
+    LPCSTR,
+    LPCSTR,
+    LPCSTR,
+    INT);
 using ShellExecuteWFn = HINSTANCE (WINAPI *)(
     HWND,
     LPCWSTR,
@@ -29,9 +36,12 @@ using ShellExecuteWFn = HINSTANCE (WINAPI *)(
     LPCWSTR,
     LPCWSTR,
     INT);
+using ShellExecuteExAFn = BOOL (WINAPI *)(LPSHELLEXECUTEINFOA);
 using ShellExecuteExWFn = BOOL (WINAPI *)(LPSHELLEXECUTEINFOW);
 
+void* g_origShellExecuteA = nullptr;
 void* g_origShellExecuteW = nullptr;
+void* g_origShellExecuteExA = nullptr;
 void* g_origShellExecuteExW = nullptr;
 
 thread_local bool inLinkHook = false;
@@ -293,6 +303,32 @@ bool WideToUtf8(const wchar_t* value, std::string& output)
     }
 
     if (!output.empty() && output.back() == '\0') {
+        output.pop_back();
+    }
+    return true;
+}
+
+bool AcpToWide(const char* value, std::wstring& output)
+{
+    output.clear();
+    if (!value || value[0] == '\0') {
+        return true;
+    }
+
+    const int required = MultiByteToWideChar(CP_ACP, 0, value, -1, nullptr, 0);
+    if (required <= 0) {
+        return false;
+    }
+
+    output.resize(static_cast<size_t>(required));
+    const int written = MultiByteToWideChar(
+        CP_ACP, 0, value, -1, output.data(), required);
+    if (written != required) {
+        output.clear();
+        return false;
+    }
+
+    if (!output.empty() && output.back() == L'\0') {
         output.pop_back();
     }
     return true;
@@ -757,6 +793,37 @@ LinkDecision EvaluateLink(const wchar_t* verb, const wchar_t* file)
     }
 }
 
+HINSTANCE CallOriginalShellExecuteA(
+    HWND hwnd,
+    LPCSTR lpOperation,
+    LPCSTR lpFile,
+    LPCSTR lpParameters,
+    LPCSTR lpDirectory,
+    INT nShowCmd)
+{
+    void* originalPointer = InterlockedCompareExchangePointer(
+        reinterpret_cast<PVOID volatile*>(&g_origShellExecuteA), nullptr, nullptr);
+    if (!originalPointer) {
+        originalPointer = ResolveRealApiProc("shell32.dll", "ShellExecuteA");
+        if (originalPointer) {
+            void* existing = InterlockedCompareExchangePointer(
+                reinterpret_cast<PVOID volatile*>(&g_origShellExecuteA),
+                originalPointer,
+                nullptr);
+            if (existing) {
+                originalPointer = existing;
+            }
+        }
+    }
+
+    const ShellExecuteAFn original = VoidToFunction<ShellExecuteAFn>(originalPointer);
+    if (!original) {
+        SetLastError(ERROR_PROC_NOT_FOUND);
+        return nullptr;
+    }
+    return original(hwnd, lpOperation, lpFile, lpParameters, lpDirectory, nShowCmd);
+}
+
 HINSTANCE CallOriginalShellExecuteW(
     HWND hwnd,
     LPCWSTR lpOperation,
@@ -765,7 +832,22 @@ HINSTANCE CallOriginalShellExecuteW(
     LPCWSTR lpDirectory,
     INT nShowCmd)
 {
-    const ShellExecuteWFn original = VoidToFunction<ShellExecuteWFn>(g_origShellExecuteW);
+    void* originalPointer = InterlockedCompareExchangePointer(
+        reinterpret_cast<PVOID volatile*>(&g_origShellExecuteW), nullptr, nullptr);
+    if (!originalPointer) {
+        originalPointer = ResolveRealApiProc("shell32.dll", "ShellExecuteW");
+        if (originalPointer) {
+            void* existing = InterlockedCompareExchangePointer(
+                reinterpret_cast<PVOID volatile*>(&g_origShellExecuteW),
+                originalPointer,
+                nullptr);
+            if (existing) {
+                originalPointer = existing;
+            }
+        }
+    }
+
+    const ShellExecuteWFn original = VoidToFunction<ShellExecuteWFn>(originalPointer);
     if (!original) {
         SetLastError(ERROR_PROC_NOT_FOUND);
         return nullptr;
@@ -773,15 +855,99 @@ HINSTANCE CallOriginalShellExecuteW(
     return original(hwnd, lpOperation, lpFile, lpParameters, lpDirectory, nShowCmd);
 }
 
-BOOL CallOriginalShellExecuteExW(LPSHELLEXECUTEINFOW pExecInfo)
+BOOL CallOriginalShellExecuteExA(LPSHELLEXECUTEINFOA pExecInfo)
 {
-    const ShellExecuteExWFn original =
-        VoidToFunction<ShellExecuteExWFn>(g_origShellExecuteExW);
+    void* originalPointer = InterlockedCompareExchangePointer(
+        reinterpret_cast<PVOID volatile*>(&g_origShellExecuteExA), nullptr, nullptr);
+    if (!originalPointer) {
+        originalPointer = ResolveRealApiProc("shell32.dll", "ShellExecuteExA");
+        if (originalPointer) {
+            void* existing = InterlockedCompareExchangePointer(
+                reinterpret_cast<PVOID volatile*>(&g_origShellExecuteExA),
+                originalPointer,
+                nullptr);
+            if (existing) {
+                originalPointer = existing;
+            }
+        }
+    }
+
+    const ShellExecuteExAFn original =
+        VoidToFunction<ShellExecuteExAFn>(originalPointer);
     if (!original) {
         SetLastError(ERROR_PROC_NOT_FOUND);
         return FALSE;
     }
     return original(pExecInfo);
+}
+
+BOOL CallOriginalShellExecuteExW(LPSHELLEXECUTEINFOW pExecInfo)
+{
+    void* originalPointer = InterlockedCompareExchangePointer(
+        reinterpret_cast<PVOID volatile*>(&g_origShellExecuteExW), nullptr, nullptr);
+    if (!originalPointer) {
+        originalPointer = ResolveRealApiProc("shell32.dll", "ShellExecuteExW");
+        if (originalPointer) {
+            void* existing = InterlockedCompareExchangePointer(
+                reinterpret_cast<PVOID volatile*>(&g_origShellExecuteExW),
+                originalPointer,
+                nullptr);
+            if (existing) {
+                originalPointer = existing;
+            }
+        }
+    }
+
+    const ShellExecuteExWFn original =
+        VoidToFunction<ShellExecuteExWFn>(originalPointer);
+    if (!original) {
+        SetLastError(ERROR_PROC_NOT_FOUND);
+        return FALSE;
+    }
+    return original(pExecInfo);
+}
+
+HINSTANCE WINAPI HookShellExecuteA(
+    HWND hwnd,
+    LPCSTR lpOperation,
+    LPCSTR lpFile,
+    LPCSTR lpParameters,
+    LPCSTR lpDirectory,
+    INT nShowCmd)
+{
+    if (inLinkHook) {
+        return CallOriginalShellExecuteA(
+            hwnd,
+            lpOperation,
+            lpFile,
+            lpParameters,
+            lpDirectory,
+            nShowCmd);
+    }
+
+    LinkHookScope scope;
+    std::wstring operation;
+    std::wstring file;
+    if (!AcpToWide(lpOperation, operation) || !AcpToWide(lpFile, file)) {
+        SetLastError(ERROR_NO_UNICODE_TRANSLATION);
+        return reinterpret_cast<HINSTANCE>(5);
+    }
+
+    const LinkDecision decision = EvaluateLink(operation.c_str(), file.c_str());
+    if (decision == LinkDecision::Handled) {
+        return reinterpret_cast<HINSTANCE>(42);
+    }
+    if (decision == LinkDecision::FailClosed) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return reinterpret_cast<HINSTANCE>(5);
+    }
+    return CallOriginalShellExecuteA(
+        hwnd,
+        lpOperation,
+        lpFile,
+        lpParameters,
+        lpDirectory,
+        nShowCmd);
 }
 
 HINSTANCE WINAPI HookShellExecuteW(
@@ -820,16 +986,52 @@ HINSTANCE WINAPI HookShellExecuteW(
         nShowCmd);
 }
 
+BOOL WINAPI HookShellExecuteExA(LPSHELLEXECUTEINFOA pExecInfo)
+{
+    if (!pExecInfo) {
+        return CallOriginalShellExecuteExA(pExecInfo);
+    }
+    if (inLinkHook) {
+        return CallOriginalShellExecuteExA(pExecInfo);
+    }
+
+    LinkHookScope scope;
+    std::wstring operation;
+    std::wstring file;
+    if (!AcpToWide(pExecInfo->lpVerb, operation) ||
+        !AcpToWide(pExecInfo->lpFile, file)) {
+        SetLastError(ERROR_NO_UNICODE_TRANSLATION);
+        pExecInfo->hInstApp = reinterpret_cast<HINSTANCE>(5);
+        pExecInfo->hProcess = nullptr;
+        return FALSE;
+    }
+
+    const LinkDecision decision = EvaluateLink(operation.c_str(), file.c_str());
+    if (decision == LinkDecision::Handled) {
+        pExecInfo->hInstApp = reinterpret_cast<HINSTANCE>(42);
+        pExecInfo->hProcess = nullptr;
+        return TRUE;
+    }
+    if (decision == LinkDecision::FailClosed) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        pExecInfo->hInstApp = reinterpret_cast<HINSTANCE>(5);
+        pExecInfo->hProcess = nullptr;
+        return FALSE;
+    }
+    return CallOriginalShellExecuteExA(pExecInfo);
+}
+
 BOOL WINAPI HookShellExecuteExW(LPSHELLEXECUTEINFOW pExecInfo)
 {
+    if (!pExecInfo) {
+        return CallOriginalShellExecuteExW(pExecInfo);
+    }
     if (inLinkHook) {
         return CallOriginalShellExecuteExW(pExecInfo);
     }
 
     LinkHookScope scope;
-    const wchar_t* verb = pExecInfo ? pExecInfo->lpVerb : nullptr;
-    const wchar_t* file = pExecInfo ? pExecInfo->lpFile : nullptr;
-    const LinkDecision decision = EvaluateLink(verb, file);
+    const LinkDecision decision = EvaluateLink(pExecInfo->lpVerb, pExecInfo->lpFile);
 
     if (decision == LinkDecision::Handled) {
         pExecInfo->hInstApp = reinterpret_cast<HINSTANCE>(42);
@@ -851,9 +1053,19 @@ void RegisterLinkHooks()
 {
     RegisterApiHook(
         "shell32.dll",
+        "ShellExecuteA",
+        FunctionToVoid(&HookShellExecuteA),
+        &g_origShellExecuteA);
+    RegisterApiHook(
+        "shell32.dll",
         "ShellExecuteW",
         FunctionToVoid(&HookShellExecuteW),
         &g_origShellExecuteW);
+    RegisterApiHook(
+        "shell32.dll",
+        "ShellExecuteExA",
+        FunctionToVoid(&HookShellExecuteExA),
+        &g_origShellExecuteExA);
     RegisterApiHook(
         "shell32.dll",
         "ShellExecuteExW",

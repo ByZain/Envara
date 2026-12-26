@@ -137,6 +137,9 @@ try {
       ...commonFlags,
       path.join(sourceDir, 'probe.cpp'),
       `/Fe${probePath}`,
+      '/link',
+      '/DELAYLOAD:shell32.dll',
+      'shell32.lib', 'delayimp.lib',
       'ole32.lib', 'oleaut32.lib', 'runtimeobject.lib', 'wlanapi.lib', 'locationapi.lib',
       'ws2_32.lib', 'iphlpapi.lib', 'user32.lib', 'advapi32.lib',
     ], objectsDir);

@@ -251,49 +251,41 @@ void CheckProxyHiding() {
 }
 
 void CheckLinkUrl(const ProbeOptions& options) {
-    bool executed = false;
-    int instance = 0;
-    DWORD linkError = 0;
-
-    HMODULE shell32 = LoadLibraryW(L"shell32.dll");
-    if (!shell32) {
-        linkError = GetLastError();
-    } else {
-        using ShellExecuteExWFn = BOOL (WINAPI *)(SHELLEXECUTEINFOW*);
-        SetLastError(0);
-        ShellExecuteExWFn shellExecuteExW =
-            reinterpret_cast<ShellExecuteExWFn>(
-                reinterpret_cast<void*>(GetProcAddress(shell32, "ShellExecuteExW")));
-        if (!shellExecuteExW) {
-            linkError = GetLastError();
-            if (linkError == 0) linkError = ERROR_PROC_NOT_FOUND;
-        } else {
-            SHELLEXECUTEINFOW execInfo{};
-            execInfo.cbSize = sizeof(execInfo);
-            execInfo.fMask = SEE_MASK_NOASYNC;
-            execInfo.hwnd = nullptr;
-            execInfo.lpVerb = L"open";
-            execInfo.lpFile = options.linkUrl.c_str();
-            execInfo.nShow = SW_SHOWNORMAL;
-            SetLastError(0);
-            BOOL result = shellExecuteExW(&execInfo);
-            instance = static_cast<int>(
-                reinterpret_cast<INT_PTR>(execInfo.hInstApp));
-            if (result) {
-                executed = true;
-                linkError = 0;
-            } else {
-                linkError = GetLastError();
-            }
-        }
-        FreeLibrary(shell32);
-    }
-
+    SetLastError(0);
+    HINSTANCE shellExecuteResult = ShellExecuteW(
+        nullptr,
+        L"open",
+        options.linkUrl.c_str(),
+        nullptr,
+        nullptr,
+        SW_SHOWNORMAL);
+    const INT_PTR shellExecuteValue = reinterpret_cast<INT_PTR>(shellExecuteResult);
+    const bool shellExecuteOk = shellExecuteValue > 32;
+    const DWORD shellExecuteError = shellExecuteOk ? 0 : GetLastError();
     std::printf(
         "link_exec_ok=%d link_inst=%d link_err=%lu\n",
-        executed ? 1 : 0,
-        instance,
-        static_cast<unsigned long>(linkError));
+        shellExecuteOk ? 1 : 0,
+        static_cast<int>(shellExecuteValue),
+        static_cast<unsigned long>(shellExecuteError));
+
+    SHELLEXECUTEINFOW execInfo{};
+    execInfo.cbSize = sizeof(execInfo);
+    execInfo.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+    execInfo.hwnd = nullptr;
+    execInfo.lpVerb = L"open";
+    execInfo.lpFile = L"https://claude.ai/login/app-google-auth?ex=1";
+    execInfo.nShow = SW_SHOWNORMAL;
+    SetLastError(0);
+    const BOOL shellExecuteExResult = ShellExecuteExW(&execInfo);
+    const int shellExecuteExInstance =
+        static_cast<int>(reinterpret_cast<INT_PTR>(execInfo.hInstApp));
+    const DWORD shellExecuteExError = shellExecuteExResult ? 0 : GetLastError();
+    std::printf(
+        "link_ex_ok=%d link_ex_inst=%d link_ex_err=%lu\n",
+        shellExecuteExResult ? 1 : 0,
+        shellExecuteExInstance,
+        static_cast<unsigned long>(shellExecuteExError));
+    std::fflush(stdout);
 }
 
 template <typename TResult>
