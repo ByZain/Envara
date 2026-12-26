@@ -137,20 +137,28 @@ func normalizeSIDString(value string) string {
 	if err != nil {
 		return ""
 	}
-	defer windows.FreeSid(sid)
+	// StringToSid returns a Go-heap copy; it must not be passed to the Win32
+	// FreeSid API (which only frees SIDs allocated by AllocateAndInitializeSid).
 	return sid.String()
 }
 
 func buildPipeSDDL(allowedSID string) string {
-	// SYSTEM and Administrators get full control. An explicitly supplied user
-	// SID also gets full control. Interactive users may connect and exchange
-	// data (READ_DATA | WRITE_DATA | SYNCHRONIZE) but cannot create a pipe
-	// instance, and every request must still carry the 64-hex token.
+	// SYSTEM and Administrators get full control. A supplied user SID gets
+	// generic read/write data access (never FILE_CREATE_PIPE_INSTANCE, so a
+	// client cannot register a same-name server instance). Interactive users
+	// keep limited data access as a fallback, and every request must still
+	// carry the 64-hex token.
+	//
+	// The mandatory label lowers the pipe to Medium integrity with
+	// no-write-up. Without it, the elevated (High IL) daemon creates a
+	// High-IL pipe and a non-elevated (Medium IL) Electron client is denied
+	// write access by Mandatory Integrity Control.
 	sddl := "D:P(A;;GA;;;SY)(A;;GA;;;BA)"
 	if sid := normalizeSIDString(allowedSID); sid != "" {
-		sddl += "(A;;GA;;;" + sid + ")"
+		sddl += "(A;;GRGW;;;" + sid + ")"
 	}
 	sddl += "(A;;0x00100003;;;IU)"
+	sddl += "S:(ML;;NW;;;ME)"
 	return sddl
 }
 
@@ -178,10 +186,17 @@ type pipeServer struct {
 	sddl      string
 	onRequest func(conn *pipeConn, req pipeRequest)
 
-	mu      sync.Mutex
-	clients map[*pipeConn]struct{}
-	pending windows.Handle
-	wg      sync.WaitGroup
+	// onLastClientDisconnected fires after the last authenticated client
+	// disconnects, so the daemon cannot linger with an orphaned TUN adapter.
+	onLastClientDisconnected func()
+
+	mu                 sync.Mutex
+	clients            map[*pipeConn]struct{}
+	authenticatedCount int
+	pending            windows.Handle
+	authOnce           sync.Once
+	authCh             chan struct{}
+	wg                 sync.WaitGroup
 }
 
 func newPipeServer(pipeName, token, allowedSID string, onRequest func(conn *pipeConn, req pipeRequest)) (*pipeServer, error) {
@@ -202,7 +217,19 @@ func newPipeServer(pipeName, token, allowedSID string, onRequest func(conn *pipe
 		sddl:      buildPipeSDDL(allowedSID),
 		onRequest: onRequest,
 		clients:   make(map[*pipeConn]struct{}),
+		authCh:    make(chan struct{}),
 	}, nil
+}
+
+func (s *pipeServer) markAuthenticated() {
+	s.authOnce.Do(func() {
+		close(s.authCh)
+	})
+}
+
+// authenticated is closed once any client has presented the valid pipe token.
+func (s *pipeServer) authenticated() <-chan struct{} {
+	return s.authCh
 }
 
 func (s *pipeServer) setPending(handle windows.Handle) {
@@ -277,6 +304,9 @@ func (s *pipeServer) serve(ctx context.Context) error {
 	first := true
 	slots := make(chan struct{}, pipeMaxInstances)
 	for {
+		if ctx.Err() != nil {
+			return nil
+		}
 		select {
 		case slots <- struct{}{}:
 		case <-ctx.Done():
@@ -328,9 +358,19 @@ func (s *pipeServer) handleConn(ctx context.Context, handle windows.Handle) {
 	}
 	conn := &pipeConn{file: file}
 	s.addClient(conn)
+	authenticated := false
 	defer func() {
 		s.removeClient(conn)
 		_ = file.Close()
+		if authenticated {
+			s.mu.Lock()
+			s.authenticatedCount--
+			last := s.authenticatedCount == 0
+			s.mu.Unlock()
+			if last && s.onLastClientDisconnected != nil {
+				s.onLastClientDisconnected()
+			}
+		}
 	}()
 
 	scanner := bufio.NewScanner(file)
@@ -352,7 +392,13 @@ func (s *pipeServer) handleConn(ctx context.Context, handle windows.Handle) {
 			_ = conn.reply(req, false, nil, "UNAUTHORIZED", "invalid or missing token")
 			return
 		}
+		if !authenticated {
+			authenticated = true
+			s.mu.Lock()
+			s.authenticatedCount++
+			s.mu.Unlock()
+			s.markAuthenticated()
+		}
 		s.onRequest(conn, req)
 	}
 }
-

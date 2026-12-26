@@ -1,16 +1,25 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { existsSync } from 'node:fs';
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { inspectApplicationCompatibility } from '../electron/application-compatibility.mjs';
 import {
+  ElevatedWinTunDaemonClient,
   WindowsTransparentTunRouting,
   WINDOWS_TRANSPARENT_TUN_BACKEND,
   buildWindowsTransparentAppArgs,
   buildWindowsTransparentAppEnv,
+  buildWindowsTunDaemonLaunchCommand,
   prepareWindowsAttachedAppDataPaths,
 } from '../electron/windows-transparent-tun-routing.mjs';
+
+function parsePowerShellArg(command, flag) {
+  const match = command.match(new RegExp(`'${flag}','((?:[^']|'')*)'`));
+  return match ? match[1].replaceAll("''", "'") : null;
+}
 
 function makeMinimalPE(subsystem) {
   const buf = Buffer.alloc(256, 0);
@@ -224,4 +233,108 @@ test('WindowsTransparentTunRouting refuses launch when competing global TUN VPN 
     }),
     err => err.code === 'APPLICATION_TUN_CONFLICT'
   );
+});
+
+test('Windows tun daemon launch command forwards the user SID alongside parent pid', () => {
+  const command = buildWindowsTunDaemonLaunchCommand({
+    tunRouterPath: 'C:\\Program Files\\Envara\\EnvaraWinTunRouter.exe',
+    pipeName: 'envara-wintun-abc',
+    tokenFile: 'C:\\Temp\\envara-wintun-abc\\token.txt',
+    readyFile: 'C:\\Temp\\envara-wintun-abc\\ready.json',
+    parentPid: 1234,
+  });
+  assert.ok(command.includes('[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value'));
+  assert.ok(command.includes("'--allowed-sid'"));
+  assert.ok(command.includes("$envaraArgs += @('--allowed-sid', $envaraSid)"));
+  assert.ok(command.includes('-Verb RunAs'));
+  assert.ok(command.includes("'C:\\Program Files\\Envara\\EnvaraWinTunRouter.exe'"));
+  assert.equal(parsePowerShellArg(command, '--pipe'), 'envara-wintun-abc');
+  assert.equal(parsePowerShellArg(command, '--token-file'), 'C:\\Temp\\envara-wintun-abc\\token.txt');
+  assert.equal(parsePowerShellArg(command, '--ready-file'), 'C:\\Temp\\envara-wintun-abc\\ready.json');
+  assert.equal(parsePowerShellArg(command, '--parent-pid'), '1234');
+});
+
+test('ElevatedWinTunDaemonClient launches with --allowed-sid and exchanges requests over the pipe', async t => {
+  if (process.platform !== 'win32') return;
+  const root = await mkdtemp(path.join(os.tmpdir(), 'envara-win-daemon-ok-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const routerBin = path.join(root, 'EnvaraWinTunRouter.exe');
+  await writeFile(routerBin, 'stub');
+
+  let server = null;
+  let launchedCommand = '';
+  const received = [];
+  const exec = (_file, args, _opts, cb) => {
+    launchedCommand = args[args.length - 1];
+    const pipeName = parsePowerShellArg(launchedCommand, '--pipe');
+    const readyFile = parsePowerShellArg(launchedCommand, '--ready-file');
+    server = net.createServer(socket => {
+      let buffer = '';
+      socket.setEncoding('utf8');
+      socket.on('data', chunk => {
+        buffer += chunk;
+        let newline;
+        while ((newline = buffer.indexOf('\n')) !== -1) {
+          const line = buffer.slice(0, newline);
+          buffer = buffer.slice(newline + 1);
+          if (!line.trim()) continue;
+          const message = JSON.parse(line);
+          received.push(message);
+          socket.write(`${JSON.stringify({ type: 'reply', id: message.id, ok: true, result: { ok: true, utun: 'EnvaraWinTun' } })}\n`);
+        }
+      });
+    });
+    server.listen(`\\\\.\\pipe\\${pipeName}`, async () => {
+      try {
+        await writeFile(readyFile, JSON.stringify({ type: 'ready', utun: 'EnvaraWinTun', pid: 43210 }), 'utf8');
+        cb(null, '', '');
+      } catch (err) {
+        cb(err);
+      }
+    });
+  };
+  t.after(() => new Promise(resolve => (server ? server.close(resolve) : resolve())));
+
+  const daemon = new ElevatedWinTunDaemonClient({ tunRouterPath: routerBin, exec, terminateProcess: () => {} });
+  const connected = await daemon.ensureConnected();
+  assert.equal(connected.utun, 'EnvaraWinTun');
+  const reply = await daemon.request({ op: 'status' });
+  assert.deepEqual(reply, { ok: true, utun: 'EnvaraWinTun' });
+  await daemon.close();
+
+  assert.ok(launchedCommand.includes("'--allowed-sid'"));
+  assert.equal(received[0].op, 'status');
+  assert.equal(received[0].token.length, 64);
+  assert.ok(received.some(message => message.op === 'shutdown'));
+});
+
+test('ElevatedWinTunDaemonClient terminates the known daemon pid when pipe connect fails', async t => {
+  if (process.platform !== 'win32') return;
+  const root = await mkdtemp(path.join(os.tmpdir(), 'envara-win-daemon-fail-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const routerBin = path.join(root, 'EnvaraWinTunRouter.exe');
+  await writeFile(routerBin, 'stub');
+
+  let launchedCommand = '';
+  let stageDir = '';
+  const terminated = [];
+  const exec = (_file, args, _opts, cb) => {
+    launchedCommand = args[args.length - 1];
+    const readyFile = parsePowerShellArg(launchedCommand, '--ready-file');
+    stageDir = path.dirname(readyFile);
+    writeFile(readyFile, JSON.stringify({ type: 'ready', utun: 'EnvaraWinTun', pid: 43210 }), 'utf8')
+      .then(() => cb(null, '', ''), cb);
+  };
+  const daemon = new ElevatedWinTunDaemonClient({
+    tunRouterPath: routerBin,
+    exec,
+    terminateProcess: async pid => { terminated.push(pid); },
+    connectTimeoutMs: 60,
+    readyTimeoutMs: 2000,
+  });
+
+  await assert.rejects(daemon.ensureConnected(), err => err.code === 'APPLICATION_ROUTING_NOT_READY');
+  assert.ok(launchedCommand.includes("'--allowed-sid'"));
+  assert.deepEqual(terminated, [43210]);
+  assert.equal(existsSync(stageDir), false);
 });
