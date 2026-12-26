@@ -738,4 +738,178 @@ test('MacOSTransparentPFRouting.beginShutdown requests stop on every active run 
   assert.equal(stopped, true);
 });
 
+test('beginShutdown immediately stops a running attached application so quitting Envara does not deadlock', onlyMac, async t => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'envara-quit-stop-'));
+  t.after(() => rm(tmp, { recursive: true, force: true }));
+  const dataRoot = path.join(tmp, 'data');
+  const aliasRoot = path.join(tmp, 'aliases');
+  const helperBin = path.join(tmp, 'EnvaraTransparentPF');
+  const tunRouterBin = path.join(tmp, 'EnvaraTunRouter');
+  const daemonScript = path.join(tmp, 'root-daemon.mjs');
+  const fakeApp = path.join(tmp, 'Claude.app');
+  const fakeExec = path.join(fakeApp, 'Contents/MacOS/Claude');
+  await mkdir(path.dirname(fakeExec), { recursive: true });
+  await writeFile(helperBin, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  await writeFile(tunRouterBin, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  await writeFile(daemonScript, '// stub\n');
+  await writeFile(fakeExec, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
 
+  const ops = [];
+  const mockDaemon = {
+    isAlive() { return true; },
+    async ensureConnected() {},
+    async request(payload) {
+      ops.push(payload.op);
+      if (payload.op === 'start') return { ok: true, runId: payload.runId, pid: 55556, gid: 7101, utun: 'utun12', defaultIf: 'en0' };
+      return { ok: true, cleaned: true };
+    },
+    async close() { ops.push('daemon-close'); },
+  };
+
+  const routing = new MacOSTransparentPFRouting({
+    dataRoot,
+    aliasRoot,
+    helperPath: helperBin,
+    tunRouterPath: tunRouterBin,
+    daemonScript,
+    nodePath: process.execPath,
+    daemonClient: mockDaemon,
+    checkTunConflict: async () => ({ conflict: false }),
+    inspectApplication: async () => ({ path: fakeApp, executablePath: fakeExec, identity: 'bundle:com.anthropic.claudefordesktop', name: 'Claude' }),
+    inspectCompatibility: async () => ({ supported: true, adapter: 'chromium-front' }),
+    verifyUpstream: async () => {},
+    exec: (_file, _args, _opts, cb) => cb(null, ''),
+  });
+
+  const runPromise = routing.controlledNotionTrial({
+    application: { id: 'app_claude', profileId: 'prof_hawaii', path: fakeApp, executablePath: fakeExec, identity: 'bundle:com.anthropic.claudefordesktop', args: [] },
+    context: {
+      profileId: 'prof_hawaii',
+      cwd: tmp,
+      timezone: 'Pacific/Honolulu',
+      locale: 'en-US',
+      network: { ok: true, ip: '198.51.100.2' },
+      proxyEndpoint: { protocol: 'socks5', host: '127.0.0.1', port: 10808, username: 'u', password: 'p' },
+    },
+    activationAuthorized: true,
+  });
+
+  for (let i = 0; i < 40; i++) {
+    if (routing.controlledNotionTrialSnapshot({ applicationId: 'app_claude' }).phase === 'running') break;
+    await new Promise(r => setTimeout(r, 25));
+  }
+  assert.equal(routing.controlledNotionTrialSnapshot({ applicationId: 'app_claude' }).phase, 'running');
+
+  // Mirror ApplicationService.shutdown(): call beginShutdown() BEFORE awaiting the active run's queue.
+  routing.beginShutdown();
+  const stopped = await runPromise;
+  assert.equal(stopped.phase, 'cleaned');
+  assert.equal(stopped.cleanupComplete, true);
+  await routing.shutdown();
+  assert.deepEqual(ops, ['start', 'stop', 'daemon-close']);
+});
+
+test('beginShutdown during startup authorization refuses to start and shutdown completes cleanly', onlyMac, async t => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'envara-quit-pre-start-'));
+  t.after(() => rm(tmp, { recursive: true, force: true }));
+  const dataRoot = path.join(tmp, 'data');
+  const aliasRoot = path.join(tmp, 'aliases');
+  const helperBin = path.join(tmp, 'EnvaraTransparentPF');
+  const tunRouterBin = path.join(tmp, 'EnvaraTunRouter');
+  const daemonScript = path.join(tmp, 'root-daemon.mjs');
+  const fakeApp = path.join(tmp, 'Claude.app');
+  const fakeExec = path.join(fakeApp, 'Contents/MacOS/Claude');
+  await mkdir(path.dirname(fakeExec), { recursive: true });
+  await writeFile(helperBin, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  await writeFile(tunRouterBin, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  await writeFile(daemonScript, '// stub\n');
+  await writeFile(fakeExec, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+
+  const ops = [];
+  let enteredConnect;
+  const connectEntered = new Promise(resolve => { enteredConnect = resolve; });
+  let releaseConnect;
+  const connectGate = new Promise(resolve => { releaseConnect = resolve; });
+  const mockDaemon = {
+    isAlive() { return true; },
+    async ensureConnected() { ops.push('ensure-connected'); enteredConnect(); await connectGate; },
+    async request(payload) {
+      ops.push(payload.op);
+      return { ok: true, cleaned: true };
+    },
+    async close() { ops.push('daemon-close'); },
+  };
+
+  const routing = new MacOSTransparentPFRouting({
+    dataRoot,
+    aliasRoot,
+    helperPath: helperBin,
+    tunRouterPath: tunRouterBin,
+    daemonScript,
+    nodePath: process.execPath,
+    daemonClient: mockDaemon,
+    checkTunConflict: async () => ({ conflict: false }),
+    inspectApplication: async () => ({ path: fakeApp, executablePath: fakeExec, identity: 'bundle:com.anthropic.claudefordesktop', name: 'Claude' }),
+    inspectCompatibility: async () => ({ supported: true, adapter: 'chromium-front' }),
+    verifyUpstream: async () => {},
+    exec: (_file, _args, _opts, cb) => cb(null, ''),
+  });
+
+  const runPromise = routing.controlledNotionTrial({
+    application: { id: 'app_claude', profileId: 'prof_hawaii', path: fakeApp, executablePath: fakeExec, identity: 'bundle:com.anthropic.claudefordesktop', args: [] },
+    context: {
+      profileId: 'prof_hawaii',
+      cwd: tmp,
+      timezone: 'Pacific/Honolulu',
+      locale: 'en-US',
+      network: { ok: true, ip: '198.51.100.2' },
+      proxyEndpoint: { protocol: 'socks5', host: '127.0.0.1', port: 10808, username: 'u', password: 'p' },
+    },
+    activationAuthorized: true,
+  });
+  await connectEntered;
+  routing.beginShutdown();
+  const shutdownPromise = routing.shutdown();
+  releaseConnect();
+  await assert.rejects(runPromise, { code: 'APPLICATION_ROUTING_CLOSED' });
+  await shutdownPromise;
+  assert.deepEqual(ops, ['ensure-connected', 'daemon-close']);
+});
+
+test('shutdown does not throw for a historical cleanupUncertain state while the daemon is still alive', async t => {
+  t.mock.method(console, 'warn', () => {});
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'envara-quit-uncertain-'));
+  t.after(() => rm(tmp, { recursive: true, force: true }));
+  const ops = [];
+  const routing = new MacOSTransparentPFRouting({
+    dataRoot: tmp,
+    daemonClient: {
+      isAlive: () => true,
+      async close() { ops.push('daemon-close'); },
+    },
+  });
+  routing.lastStateByApp.set('app_cleanup', {
+    applicationId: 'app_cleanup',
+    profileId: 'prof_1',
+    runId: 'run_cleanup',
+    environmentId: 'env_1',
+    active: false,
+    phase: 'cleanup-required',
+    staged: true,
+    resumed: true,
+    cleanupComplete: false,
+    cleanupUncertain: true,
+    cleanupRetryable: true,
+    lifecyclePassed: false,
+    errorCode: 'APPLICATION_APP_CLEANUP_UNCONFIRMED',
+    initialFailure: null,
+    cleanupFailure: { stage: 'cleanup', code: 'APPLICATION_APP_CLEANUP_UNCONFIRMED' },
+    events: [],
+    ready: false, protected: false, productionReady: false, genericApplicationRouting: false, udpSupported: false,
+  });
+  routing.latestApplicationId = 'app_cleanup';
+
+  await routing.shutdown();
+  assert.deepEqual(ops, ['daemon-close']);
+  assert.equal(routing.closed, true);
+});
