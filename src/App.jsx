@@ -589,29 +589,36 @@ function WorkspaceApp() {
   useEffect(() => {
     if (!api.isDesktop || !trialPollingIds) return;
     let closed = false;
+    let inFlight = false;
     let timer;
     const intervalMs = trialPollingFast ? 1500 : 10000;
     const poll = async () => {
+      if (closed || inFlight) return;
       if (document.hidden && !trialPollingFast) {
         timer = setTimeout(poll, intervalMs);
         return;
       }
-      const results = await Promise.allSettled(trialPollingIds.split("|").map(async id => {
-        const value = await api.call("notionTrialSnapshot", { id });
-        if (value?.applicationId !== id) return null;
-        const notionTrial = safeNotionTrial({ id, notionTrial: value.notionTrial });
-        return notionTrial ? { id, notionTrial } : null;
-      }));
-      if (closed) return;
-      const updates = results.flatMap(result => result.status === "fulfilled" && result.value ? [result.value] : []);
-      if (updates.length) acceptSnapshot({ ...snapshotRef.current, applications: (snapshotRef.current.applications || []).map(application => {
-        const update = updates.find(item => item.id === application.id);
-        return update ? { ...application, notionTrial: update.notionTrial } : application;
-      }) });
-      timer = setTimeout(poll, intervalMs);
+      inFlight = true;
+      try {
+        const results = await Promise.allSettled(trialPollingIds.split("|").map(async id => {
+          const value = await api.call("notionTrialSnapshot", { id });
+          if (value?.applicationId !== id) return null;
+          const notionTrial = safeNotionTrial({ id, notionTrial: value.notionTrial });
+          return notionTrial ? { id, notionTrial } : null;
+        }));
+        if (closed) return;
+        const updates = results.flatMap(result => result.status === "fulfilled" && result.value ? [result.value] : []);
+        if (updates.length) acceptSnapshot({ ...snapshotRef.current, applications: (snapshotRef.current.applications || []).map(application => {
+          const update = updates.find(item => item.id === application.id);
+          return update ? { ...application, notionTrial: update.notionTrial } : application;
+        }) });
+      } finally {
+        inFlight = false;
+        if (!closed) timer = setTimeout(poll, intervalMs);
+      }
     };
     const onVisibility = () => {
-      if (!closed && !document.hidden) {
+      if (!closed && !document.hidden && !inFlight) {
         clearTimeout(timer);
         void poll();
       }

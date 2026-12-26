@@ -134,6 +134,7 @@ export function TerminalSession({ session, active, visible, autoFocus, focusRequ
       while (pendingChars > MAX_PENDING_OUTPUT_CHARS && output.length > 1) {
         const dropped = output.shift();
         pendingChars = Math.max(0, pendingChars - (dropped.data?.length ?? 0));
+        if (dropped?.reset && output.length) output[0].reset = true;
       }
       if (pendingChars > MAX_PENDING_OUTPUT_CHARS && output.length === 1) {
         output[0].data = output[0].data.slice(-MAX_PENDING_OUTPUT_CHARS);

@@ -293,6 +293,26 @@ test('transparent launch hardening denies hardware, Wi-Fi, Bluetooth and locatio
   assert.equal(env.LANG, 'ja_JP.UTF-8');
   assert.equal(env.LC_CTYPE, 'ja_JP.UTF-8');
   assert.equal(env.LC_ALL, 'ja_JP.UTF-8');
+
+  const scriptLocaleEnv = buildTransparentAppEnvironment({
+    paths,
+    timezone: 'Asia/Shanghai',
+    locale: 'zh-Hans-CN',
+    profileId: 'prof_2',
+    applicationId: 'app_2',
+    username: 'demo',
+  });
+  assert.equal(scriptLocaleEnv.LANG, 'zh_CN.UTF-8');
+
+  const bareLangEnv = buildTransparentAppEnvironment({
+    paths,
+    timezone: 'UTC',
+    locale: 'en',
+    profileId: 'prof_3',
+    applicationId: 'app_3',
+    username: 'demo',
+  });
+  assert.equal(bareLangEnv.LANG, 'en_US.UTF-8');
   assert.equal(env.ENVARA_BROWSER_LOCALE, 'ja-JP');
 
   const fallbackEnv = buildTransparentAppEnvironment({ paths, timezone: 'UTC', locale: null, profileId: 'prof_1', applicationId: 'app_1', username: 'tester' });

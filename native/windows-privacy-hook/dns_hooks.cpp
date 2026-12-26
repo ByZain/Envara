@@ -71,6 +71,7 @@ struct SyntheticPtrTable {
 
     SRWLOCK lock = SRWLOCK_INIT;
     Slot slots[kCapacity]{};
+    Slot scratch[kCapacity]{};
     size_t occupied = 0;
     size_t tombstones = 0;
 
@@ -86,20 +87,23 @@ struct SyntheticPtrTable {
 
     void CompactUnlocked() noexcept
     {
-        Slot fresh[kCapacity]{};
+        for (size_t i = 0; i < kCapacity; ++i) {
+            scratch[i].key = nullptr;
+            scratch[i].state = Empty;
+        }
         for (size_t i = 0; i < kCapacity; ++i) {
             if (slots[i].state != Occupied) {
                 continue;
             }
             size_t idx = HashPtr(slots[i].key);
-            while (fresh[idx].state == Occupied) {
+            while (scratch[idx].state == Occupied) {
                 idx = (idx + 1) & kMask;
             }
-            fresh[idx].key = slots[i].key;
-            fresh[idx].state = Occupied;
+            scratch[idx].key = slots[i].key;
+            scratch[idx].state = Occupied;
         }
         for (size_t i = 0; i < kCapacity; ++i) {
-            slots[i] = fresh[i];
+            slots[i] = scratch[i];
         }
         tombstones = 0;
     }
@@ -1101,8 +1105,11 @@ int WSAAPI HookGetAddrInfo(
     if (ppResult) {
         *ppResult = nullptr;
     }
+    if (!HasSplitDnsConfig(GetEnvaraPrivacyConfig()) || !pNodeName || pNodeName[0] == '\0') {
+        return original(pNodeName, pServiceName, pHints, ppResult);
+    }
 
-    const std::string host = pNodeName ? std::string(pNodeName) : std::string();
+    const std::string host(pNodeName);
     if (ShouldBypassSplitDns(host)) {
         return original(pNodeName, pServiceName, pHints, ppResult);
     }

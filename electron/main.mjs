@@ -757,6 +757,7 @@ async function openTerminalWindow(args) {
 }
 
 async function createWindow() {
+  lastWindowCloseConfirmed = false;
   startupDiagnostics?.mark('window-create-start');
   const view = new BrowserWindow({ ...viewOptions(), width: 1500, height: 940, minWidth: 1120, minHeight: 720, title: 'Envara · 境舱' });
   startupDiagnostics?.mark('window-created');
@@ -783,9 +784,12 @@ const workspaceWindow = createWorkspaceWindowController({ current: () => window,
 const showWorkspaceWindow = () => { void workspaceWindow.open().catch(error => console.error('Unable to open workspace:', error.message)); };
 app.on('second-instance', showWorkspaceWindow);
 async function currentBackgroundWork() {
+  const work = backgroundWork({ terminals: await terminal?.snapshot(), applications: await applications?.snapshot() });
   const trial = applications?.routing?.controlledNotionTrialSnapshot?.();
-  if (notionTrialReserved || trial?.active === true || (trial?.cleanupUncertain === true && applications?.routing?.daemon?.isAlive?.() !== false)) return { terminals: 0, applications: 1, any: true };
-  return backgroundWork({ terminals: await terminal?.snapshot(), applications: await applications?.snapshot() });
+  const trialBlocking = notionTrialReserved || trial?.active === true || (trial?.cleanupUncertain === true && applications?.routing?.daemon?.isAlive?.() !== false);
+  if (!trialBlocking) return work;
+  const applicationsCount = Math.max(1, work.applications);
+  return { terminals: work.terminals, applications: applicationsCount, any: true };
 }
 async function quitWhenIdle() {
   if (quitting || views.size) return;
@@ -815,6 +819,14 @@ app.on('window-all-closed', () => { void quitWhenIdle().catch(() => {}); });
 app.on('activate', showWorkspaceWindow);
 app.on('accessibility-support-changed', () => { void publish(); });
 const desktopStartup = createDesktopStartup({ initialize: initializeDesktopServices });
+function startRefreshTimer() {
+  if (refreshTimer || quitting) return;
+  refreshTimer = setInterval(() => {
+    if ([...views.values()].some(({ window: v }) => !v.isDestroyed() && v.isVisible() && !v.isMinimized())) void publish();
+  }, 4000);
+  refreshTimer.unref();
+}
+
 const ownedQuit = createOwnedQuitController({
   hasResources: () => desktopStartup.phase === 'starting' || !!(service || sidecar || terminal || proxyCore), startup: () => runtimeStep('shutdown.startup', () => desktopStartup.settled),
   shutdown: shutdownOwnedServices, quit: () => app.quit(), onStateChange: value => {
@@ -824,13 +836,14 @@ const ownedQuit = createOwnedQuitController({
     if (value && ['idle', 'starting'].includes(desktopStartup.phase)) void desktopStartup.close();
   },
   onFailure: error => {
+    lastWindowCloseConfirmed = false;
+    startRefreshTimer();
     showWorkspaceWindow();
     if (error?.code === 'APPLICATION_CLEANUP_FAILED') dialog.showErrorBox('附加软件清理未确认', '网络会话仍保留。请先停止附加软件并完成清理，再退出境舱。');
     else dialog.showErrorBox('退出清理未完成', error?.message || '部分后台服务未能及时停止，请重试退出。');
   },
 });
 app.on('before-quit', event => {
-  if (refreshTimer) { clearInterval(refreshTimer); refreshTimer = null; }
   if (applicationUpdates.quitAuthorized) return;
   void ownedQuit.handle(event).catch(error => console.error('Unable to complete shutdown:', error.message));
 });
@@ -1096,10 +1109,7 @@ if (ownsLock) void startupStep('electron-ready', () => app.whenReady()).then(() 
     startupDiagnostics?.mark('startup-complete');
     if (quitting) return;
     void publish();
-    refreshTimer = setInterval(() => {
-      if ([...views.values()].some(({ window: v }) => !v.isDestroyed() && v.isVisible() && !v.isMinimized())) void publish();
-    }, 4000);
-    refreshTimer.unref();
+    startRefreshTimer();
   }).catch(reportStartupFailure);
   if (process.platform === 'darwin' && !isSmoke && !isWorkspaceSmoke) {
     void Promise.all([ready, opened]).then(([, view]) => {
