@@ -25,6 +25,10 @@ import (
 
 const defaultTunName = "EnvaraWinTun"
 
+// pipeClientConnectTimeout bounds how long the daemon waits for an
+// authenticated pipe client before tearing down its TUN adapter.
+const pipeClientConnectTimeout = 20 * time.Second
+
 var stdoutMu sync.Mutex
 
 func emitJSON(v any) {
@@ -360,6 +364,33 @@ func (d *daemonState) handlePipeRequest(conn *pipeConn, req pipeRequest) {
 	}
 }
 
+// userSIDFromProcessHandle derives the launching user's SID directly from the
+// parent process token. This is tamper-proof, needs no extra subprocess, and
+// lets the pipe DACL grant the exact non-elevated interactive user access even
+// when the client omits --allowed-sid.
+func userSIDFromProcessHandle(process windows.Handle) (string, error) {
+	if process == 0 {
+		return "", errors.New("missing process handle")
+	}
+	var token windows.Token
+	if err := windows.OpenProcessToken(process, windows.TOKEN_QUERY, &token); err != nil {
+		return "", fmt.Errorf("open parent process token: %w", err)
+	}
+	defer token.Close()
+	user, err := token.GetTokenUser()
+	if err != nil {
+		return "", fmt.Errorf("query parent token user: %w", err)
+	}
+	if user == nil || user.User.Sid == nil {
+		return "", errors.New("parent process token has no user SID")
+	}
+	sid := normalizeSIDString(user.User.Sid.String())
+	if sid == "" {
+		return "", errors.New("parent process token user SID is invalid")
+	}
+	return sid, nil
+}
+
 func runDaemon(opts cliOptions) int {
 	if !isProcessElevated() {
 		emitDaemonError(opts.readyFile, "ADMIN_REQUIRED", "EnvaraWinTunRouter must run elevated as Administrator")
@@ -375,9 +406,10 @@ func runDaemon(opts cliOptions) int {
 		return 1
 	}
 
+	allowedSID := normalizeSIDString(opts.allowedSID)
 	var parentHandle windows.Handle
 	if opts.parentPID != 0 {
-		handle, err := windows.OpenProcess(windows.SYNCHRONIZE, false, opts.parentPID)
+		handle, err := windows.OpenProcess(windows.SYNCHRONIZE|windows.PROCESS_QUERY_LIMITED_INFORMATION, false, opts.parentPID)
 		if err != nil {
 			emitDaemonError(opts.readyFile, "PARENT_UNAVAILABLE", "unable to monitor parent process")
 			return 1
@@ -389,6 +421,11 @@ func runDaemon(opts cliOptions) int {
 		}
 		parentHandle = handle
 		defer windows.CloseHandle(parentHandle)
+		if parentSID, err := userSIDFromProcessHandle(parentHandle); err == nil {
+			// The parent process is the interactive client that will connect,
+			// so its SID is authoritative over any caller-supplied value.
+			allowedSID = parentSID
+		}
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -580,16 +617,30 @@ func runDaemon(opts cliOptions) int {
 		defer stopRouteWatch()
 	}
 
-	pipe, err := newPipeServer(opts.pipeName, token, opts.allowedSID, state.handlePipeRequest)
+	pipe, err := newPipeServer(opts.pipeName, token, allowedSID, state.handlePipeRequest)
 	if err != nil {
 		emitDaemonError(opts.readyFile, "PIPE_INIT_FAILED", err.Error())
 		state.shutdown()
 		return 1
 	}
+	pipe.onLastClientDisconnected = func() { state.shutdown() }
 	state.pipe = pipe
 	serveDone := make(chan error, 1)
 	go func() {
 		serveDone <- pipe.serve(ctx)
+	}()
+	// Never leave EnvaraWinTun behind when the launching client fails to
+	// authenticate: if no valid-token client connects shortly after the pipe
+	// starts listening, tear the whole daemon down.
+	go func() {
+		timer := time.NewTimer(pipeClientConnectTimeout)
+		defer timer.Stop()
+		select {
+		case <-pipe.authenticated():
+		case <-timer.C:
+			state.shutdown()
+		case <-ctx.Done():
+		}
 	}()
 
 	readyPayload := map[string]any{
@@ -698,4 +749,3 @@ func run(args []string) int {
 func main() {
 	os.Exit(run(os.Args[1:]))
 }
-

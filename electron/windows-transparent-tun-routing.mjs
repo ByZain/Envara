@@ -182,13 +182,46 @@ function escapePowerShellLiteral(value) {
   return `'${String(value).replace(/'/g, "''")}'`;
 }
 
-class ElevatedWinTunDaemonClient {
-  constructor({ tunRouterPath, exec = execFile, onRouteConflict = () => {}, onSessionEnded = () => {}, onDisconnect = () => {} }) {
+const WINDOWS_TUN_DAEMON_CONNECT_TIMEOUT_MS = 5000;
+const WINDOWS_TUN_DAEMON_READY_TIMEOUT_MS = 15000;
+
+export function buildWindowsTunDaemonLaunchCommand({ tunRouterPath, pipeName, tokenFile, readyFile, parentPid }) {
+  const argList = [
+    '--daemon',
+    '--pipe', pipeName,
+    '--token-file', tokenFile,
+    '--ready-file', readyFile,
+    '--parent-pid', String(parentPid),
+  ];
+  const psArgs = argList.map(escapePowerShellLiteral).join(',');
+  // The launching PowerShell holds the non-elevated interactive user's token,
+  // so it can forward the exact user SID as --allowed-sid. The elevated daemon
+  // also derives the SID from --parent-pid, so a missing value never locks out
+  // the client.
+  const sidLookup = '$envaraSid = $null; try { $envaraSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value } catch {};';
+  return `${sidLookup} $envaraArgs = @(${psArgs}); if ($envaraSid) { $envaraArgs += @('--allowed-sid', $envaraSid) }; ` +
+    `Start-Process -FilePath ${escapePowerShellLiteral(tunRouterPath)} -ArgumentList $envaraArgs -Verb RunAs -WindowStyle Hidden`;
+}
+
+export class ElevatedWinTunDaemonClient {
+  constructor({
+    tunRouterPath,
+    exec = execFile,
+    onRouteConflict = () => {},
+    onSessionEnded = () => {},
+    onDisconnect = () => {},
+    terminateProcess = pid => process.kill(pid),
+    connectTimeoutMs = WINDOWS_TUN_DAEMON_CONNECT_TIMEOUT_MS,
+    readyTimeoutMs = WINDOWS_TUN_DAEMON_READY_TIMEOUT_MS,
+  }) {
     this.tunRouterPath = tunRouterPath;
     this.exec = exec;
     this.onRouteConflict = onRouteConflict;
     this.onSessionEnded = onSessionEnded;
     this.onDisconnect = onDisconnect;
+    this.terminateProcess = terminateProcess;
+    this.connectTimeoutMs = connectTimeoutMs;
+    this.readyTimeoutMs = readyTimeoutMs;
     this.pipeName = null;
     this.pipePath = null;
     this.token = null;
@@ -224,15 +257,13 @@ class ElevatedWinTunDaemonClient {
     const readyFile = path.join(stageDir, 'ready.json');
     await writeFile(tokenFile, `${token}\n`, { encoding: 'utf8', mode: 0o600 });
 
-    const argList = [
-      '--daemon',
-      '--pipe', pipeName,
-      '--token-file', tokenFile,
-      '--ready-file', readyFile,
-      '--parent-pid', String(process.pid),
-    ];
-    const psArgs = argList.map(escapePowerShellLiteral).join(',');
-    const psCommand = `Start-Process -FilePath ${escapePowerShellLiteral(this.tunRouterPath)} -ArgumentList @(${psArgs}) -Verb RunAs -WindowStyle Hidden`;
+    const psCommand = buildWindowsTunDaemonLaunchCommand({
+      tunRouterPath: this.tunRouterPath,
+      pipeName,
+      tokenFile,
+      readyFile,
+      parentPid: process.pid,
+    });
 
     try {
       await new Promise((resolve, reject) =>
@@ -251,8 +282,8 @@ class ElevatedWinTunDaemonClient {
             resolve();
           }));
 
-      // Wait up to 15s for the elevated daemon to write ready.json and open the Named Pipe.
-      const deadline = Date.now() + 15000;
+      // Wait for the elevated daemon to write ready.json and open the Named Pipe.
+      const deadline = Date.now() + this.readyTimeoutMs;
       let readyPayload = null;
       while (Date.now() < deadline) {
         try {
@@ -271,7 +302,17 @@ class ElevatedWinTunDaemonClient {
         throw fail(readyPayload.code || 'APPLICATION_ROUTING_NOT_READY', readyPayload.message || 'Windows 透明网络隧道初始化失败。');
       }
 
-      const socket = await this.connectPipeWithRetry(pipePath, 5000);
+      const parsedDaemonPid = Number(readyPayload.pid);
+      const daemonPid = Number.isInteger(parsedDaemonPid) && parsedDaemonPid > 0 && parsedDaemonPid !== process.pid
+        ? parsedDaemonPid
+        : null;
+      let socket;
+      try {
+        socket = await this.connectPipeWithRetry(pipePath, this.connectTimeoutMs);
+      } catch (err) {
+        await this.cleanupUnreachableDaemon(daemonPid);
+        throw err;
+      }
       this.pipeName = pipeName;
       this.pipePath = pipePath;
       this.token = token;
@@ -316,6 +357,15 @@ class ElevatedWinTunDaemonClient {
     } finally {
       await rm(stageDir, { recursive: true, force: true }).catch(() => {});
     }
+  }
+
+  async cleanupUnreachableDaemon(pid) {
+    if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) return;
+    // A non-elevated process cannot always terminate the elevated daemon
+    // (Mandatory Integrity Control blocks it). The daemon also self-shuts down
+    // after pipeClientConnectTimeout when no authenticated client connects, so
+    // this is a best-effort fast path that never prompts for UAC again.
+    try { await this.terminateProcess(pid); } catch {}
   }
 
   async connectPipeWithRetry(pipePath, timeoutMs) {

@@ -4,7 +4,9 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
+	"fmt"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -12,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
@@ -24,11 +28,11 @@ func buildMinimalClientHello(sni string) []byte {
 	extBlock := append([]byte{byte(len(ext) >> 8), byte(len(ext))}, ext...)
 
 	hsBody := make([]byte, 0, 128)
-	hsBody = append(hsBody, 0x03, 0x03)              // TLS 1.2
-	hsBody = append(hsBody, make([]byte, 32)...)     // Random
-	hsBody = append(hsBody, 0x00)                    // SessionID len
-	hsBody = append(hsBody, 0x00, 0x02, 0x13, 0x01)  // CipherSuites
-	hsBody = append(hsBody, 0x01, 0x00)              // Compression
+	hsBody = append(hsBody, 0x03, 0x03)             // TLS 1.2
+	hsBody = append(hsBody, make([]byte, 32)...)    // Random
+	hsBody = append(hsBody, 0x00)                   // SessionID len
+	hsBody = append(hsBody, 0x00, 0x02, 0x13, 0x01) // CipherSuites
+	hsBody = append(hsBody, 0x01, 0x00)             // Compression
 	hsBody = append(hsBody, extBlock...)
 
 	hs := append([]byte{0x01, byte(len(hsBody) >> 16), byte(len(hsBody) >> 8), byte(len(hsBody))}, hsBody...)
@@ -369,5 +373,187 @@ func TestManagedTCPDirectDecisionSniffedHostPrecedence(t *testing.T) {
 	}
 	if !managedTCPDirectDecision(m, chinaIP, "114.114.114.114") {
 		t.Fatal("expected China IP literal host to route direct")
+	}
+}
+
+func TestBuildPipeSDDLGrantsUserSIDAndMediumIntegrityLabel(t *testing.T) {
+	const userSID = "S-1-5-21-1111111111-2222222222-3333333333-1001"
+	sddl := buildPipeSDDL("  " + userSID + "  ")
+
+	for _, want := range []string{
+		"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;" + userSID + ")",
+		"(A;;0x00100003;;;IU)",
+		"S:(ML;;NW;;;ME)",
+	} {
+		if !strings.Contains(sddl, want) {
+			t.Fatalf("expected SDDL %q to contain %q", sddl, want)
+		}
+	}
+	if strings.Index(sddl, "S:(ML;;NW;;;ME)") < strings.Index(sddl, "D:P") {
+		t.Fatalf("expected canonical DACL-before-SACL ordering, got %q", sddl)
+	}
+	if strings.Contains(buildPipeSDDL("not-a-sid"), "not-a-sid") {
+		t.Fatal("expected invalid allowed SID to be ignored")
+	}
+
+	descriptor, err := windows.SecurityDescriptorFromString(sddl)
+	if err != nil {
+		t.Fatalf("pipe SDDL must be accepted by Windows: %v", err)
+	}
+	sacl, _, err := descriptor.SACL()
+	if err != nil {
+		t.Fatalf("expected pipe SDDL to carry a mandatory-label SACL: %v", err)
+	}
+	if sacl == nil || sacl.AceCount != 1 {
+		t.Fatalf("expected exactly one mandatory-label ACE, got %+v", sacl)
+	}
+	// ACL header is 8 bytes; SYSTEM_MANDATORY_LABEL_ACE is ACE_HEADER(4) +
+	// ACCESS_MASK(4) + SID, so the ACE starts at offset 8.
+	base := unsafe.Pointer(sacl)
+	aceType := *(*byte)(unsafe.Add(base, 8))
+	mask := *(*uint32)(unsafe.Add(base, 12))
+	sid := (*windows.SID)(unsafe.Add(base, 16))
+	if aceType != 0x11 {
+		t.Fatalf("expected SYSTEM_MANDATORY_LABEL_ACE_TYPE (0x11), got 0x%x", aceType)
+	}
+	if mask&0x1 == 0 {
+		t.Fatalf("expected NO_WRITE_UP mandatory policy, got mask 0x%x", mask)
+	}
+	if !sid.IsValid() {
+		t.Fatal("expected a valid integrity SID in the mandatory label ACE")
+	}
+	if got := sid.String(); got != "S-1-16-8192" {
+		t.Fatalf("expected Medium mandatory integrity SID S-1-16-8192, got %q", got)
+	}
+}
+
+func TestUserSIDFromProcessHandleMatchesCurrentToken(t *testing.T) {
+	sid, err := userSIDFromProcessHandle(windows.CurrentProcess())
+	if err != nil {
+		t.Fatalf("derive SID from current process: %v", err)
+	}
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		t.Fatalf("query current token user: %v", err)
+	}
+	if want := normalizeSIDString(user.User.Sid.String()); sid != want {
+		t.Fatalf("expected current user SID %s, got %s", want, sid)
+	}
+	if _, err := userSIDFromProcessHandle(0); err == nil {
+		t.Fatal("expected missing process handle to fail")
+	}
+	handle, err := windows.OpenProcess(windows.SYNCHRONIZE|windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(os.Getpid()))
+	if err != nil {
+		t.Fatalf("open current process with query and synchronize rights: %v", err)
+	}
+	defer windows.CloseHandle(handle)
+	if processedSID, err := userSIDFromProcessHandle(handle); err != nil || processedSID != sid {
+		t.Fatalf("expected SID %s from process handle, got %s (err %v)", sid, processedSID, err)
+	}
+}
+
+func TestPipeServerSDDLAllowsClientOpenAndRequiresValidToken(t *testing.T) {
+	const token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	currentSID, err := userSIDFromProcessHandle(windows.CurrentProcess())
+	if err != nil {
+		t.Fatalf("derive current user SID: %v", err)
+	}
+	pipeName := fmt.Sprintf("envara-wintun-test-%d", time.Now().UnixNano())
+	requests := make(chan string, 4)
+	server, err := newPipeServer(pipeName, token, currentSID, func(_ *pipeConn, req pipeRequest) {
+		requests <- req.Op
+	})
+	if err != nil {
+		t.Fatalf("newPipeServer: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- server.serve(ctx) }()
+	pipePath, _ := windows.UTF16PtrFromString(`\\.\pipe\` + pipeName)
+	t.Cleanup(func() {
+		cancel()
+		// Closing the pending server handle does not cancel a synchronous
+		// ConnectNamedPipe; dial once so the accept loop observes ctx.Done.
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			select {
+			case <-serveDone:
+				return
+			default:
+			}
+			if handle, err := windows.CreateFile(pipePath, windows.GENERIC_READ|windows.GENERIC_WRITE, 0, nil, windows.OPEN_EXISTING, 0, 0); err == nil {
+				_ = windows.CloseHandle(handle)
+			}
+			if time.Now().After(deadline) {
+				t.Error("pipe server did not stop after context cancellation")
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	})
+
+	openClient := func() windows.Handle {
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			handle, err := windows.CreateFile(pipePath, windows.GENERIC_READ|windows.GENERIC_WRITE, 0, nil, windows.OPEN_EXISTING, 0, 0)
+			if err == nil {
+				return handle
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("open pipe client with GENERIC_READ|GENERIC_WRITE: %v", err)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	writeRequest := func(handle windows.Handle, line string) {
+		data := []byte(line + "\n")
+		var written uint32
+		if err := windows.WriteFile(handle, data, &written, nil); err != nil {
+			t.Fatalf("write pipe request: %v", err)
+		}
+	}
+	readReply := func(handle windows.Handle) string {
+		var buf [2048]byte
+		var read uint32
+		if err := windows.ReadFile(handle, buf[:], &read, nil); err != nil {
+			t.Fatalf("read pipe reply: %v", err)
+		}
+		return strings.TrimSpace(string(buf[:read]))
+	}
+
+	// Connecting without a valid token must not count as authenticated.
+	waiting := openClient()
+	select {
+	case <-server.authenticated():
+		t.Fatal("pipe must not be marked authenticated before a valid token is presented")
+	case <-time.After(100 * time.Millisecond):
+	}
+	writeRequest(waiting, `{"id":1,"token":"does-not-match","op":"status"}`)
+	if reply := readReply(waiting); !strings.Contains(reply, "UNAUTHORIZED") {
+		t.Fatalf("expected UNAUTHORIZED reply, got %q", reply)
+	}
+	_ = windows.CloseHandle(waiting)
+	select {
+	case <-server.authenticated():
+		t.Fatal("rejected client must not mark the pipe authenticated")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	client := openClient()
+	defer windows.CloseHandle(client)
+	writeRequest(client, `{"id":2,"token":"`+token+`","op":"status"}`)
+	select {
+	case <-server.authenticated():
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected a valid token to mark the pipe authenticated")
+	}
+	select {
+	case op := <-requests:
+		if op != "status" {
+			t.Fatalf("expected status request, got %q", op)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected request handler to receive status")
 	}
 }
