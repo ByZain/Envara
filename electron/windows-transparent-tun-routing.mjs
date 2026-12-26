@@ -851,7 +851,7 @@ export class WindowsTransparentTunRouting {
 
         // 2. Assign the suspended process to its dedicated Job Object, WFP loopback
         //    fence & SOCKS5 route in the elevated Wintun daemon before resuming.
-        await this.daemon.request({
+        const attachRes = await this.daemon.request({
           op: 'attach-session',
           sessionId: runId,
           pid,
@@ -864,6 +864,7 @@ export class WindowsTransparentTunRouting {
             password: route.password,
           },
         }, 15000);
+        if (attachRes?.utun) this.activeUtun = attachRes.utun;
         attached = true;
         state.staged = true;
 

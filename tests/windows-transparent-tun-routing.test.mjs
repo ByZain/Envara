@@ -129,9 +129,9 @@ test('WindowsTransparentTunRouting attaches suspended process to Job before resu
   const steps = [];
   let exitedResolve;
   const fakeDaemon = {
-    utun: 'EnvaraTun0',
+    utun: '',
     isAlive: () => true,
-    ensureConnected: async () => { steps.push('daemon-connect'); return { utun: 'EnvaraTun0' }; },
+    ensureConnected: async () => { steps.push('daemon-connect'); return { utun: '' }; },
     request: async payload => {
       steps.push(`daemon:${payload.op}`);
       if (payload.op === 'attach-session') {
@@ -139,7 +139,7 @@ test('WindowsTransparentTunRouting attaches suspended process to Job before resu
         assert.equal(payload.creationTime, '133700000000000000');
         assert.equal(payload.executablePath, appExe);
         assert.equal(payload.route.host, '127.0.0.1');
-        return { ok: true };
+        return { ok: true, utun: 'EnvaraAttachTun' };
       }
       if (payload.op === 'stop-session') return { ok: true, cleaned: true };
       return { ok: true };
@@ -188,12 +188,14 @@ test('WindowsTransparentTunRouting attaches suspended process to Job before resu
     await new Promise(r => setTimeout(r, 20));
   }
   assert.equal(routing.controlledNotionTrialSnapshot({ applicationId: 'app_1' }).phase, 'running');
+  assert.equal(routing.activeUtun, 'EnvaraAttachTun');
   await routing.stopControlledNotionTrial({ applicationId: 'app_1' });
   exitedResolve?.({ kind: 'ended', cleaned: true, reason: 'stopped' });
   const finalState = await runPromise;
 
   assert.equal(finalState.phase, 'cleaned');
   assert.equal(finalState.cleanupComplete, true);
+  assert.equal(routing.activeUtun, null);
   assert.deepEqual(steps.slice(0, 5), ['verify-socks', 'daemon-connect', 'spawn-suspended', 'daemon:attach-session', 'resume']);
   assert.ok(steps.includes('daemon:stop-session'));
 });

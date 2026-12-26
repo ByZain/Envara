@@ -237,13 +237,25 @@ func loadAndDeleteTokenFile(path string) (string, error) {
 type daemonState struct {
 	ctx       context.Context
 	cancel    context.CancelFunc
-	tun       tun.WinTun
-	stack     tun.Stack
 	handler   *jobSplitHandler
 	wfp       *wfpLoopbackFence
 	ifMonitor tun.DefaultInterfaceMonitor
 	pipe      *pipeServer
+	finder    control.InterfaceFinder
+	log       logger.Logger
+
+	preferredTunName string
+
+	tunMu     sync.Mutex
+	tun       tun.WinTun
+	stack     tun.Stack
+	tunCancel context.CancelFunc
 	tunName   string
+
+	conflictMu      sync.Mutex
+	conflictTimer   *time.Timer
+	conflictEmitted bool
+	closing         bool
 
 	onClosing         func()
 	onSessionAttached func()
@@ -257,19 +269,230 @@ func (d *daemonState) shutdown() {
 		if d.onClosing != nil {
 			d.onClosing()
 		}
-		d.handler.terminateAllSessions()
+		if d.handler != nil {
+			d.handler.terminateAllSessions()
+		}
 		if d.wfp != nil {
 			d.wfp.close()
 		}
-		d.cancel()
-		if d.stack != nil {
-			_ = d.stack.Close()
+		if d.cancel != nil {
+			d.cancel()
 		}
-		if d.tun != nil {
-			_ = d.tun.Close()
+		d.closeTun()
+		if d.shutdownCh != nil {
+			close(d.shutdownCh)
 		}
-		close(d.shutdownCh)
 	})
+}
+
+func (d *daemonState) stopConflictTimerLocked() {
+	if d.conflictTimer != nil {
+		d.conflictTimer.Stop()
+		d.conflictTimer = nil
+	}
+}
+
+func (d *daemonState) stopConflictTimer() {
+	d.conflictMu.Lock()
+	d.stopConflictTimerLocked()
+	d.conflictMu.Unlock()
+}
+
+func (d *daemonState) resetConflictEmitted() {
+	d.conflictMu.Lock()
+	d.conflictEmitted = false
+	d.conflictMu.Unlock()
+}
+
+func (d *daemonState) beginClosing() {
+	d.conflictMu.Lock()
+	d.closing = true
+	d.stopConflictTimerLocked()
+	d.conflictMu.Unlock()
+}
+
+func (d *daemonState) closeTunLocked() {
+	if d.tunCancel != nil {
+		d.tunCancel()
+		d.tunCancel = nil
+	}
+	if d.stack != nil {
+		_ = d.stack.Close()
+		d.stack = nil
+	}
+	if d.tun != nil {
+		_ = d.tun.Close()
+		d.tun = nil
+	}
+	d.tunName = ""
+	d.stopConflictTimer()
+}
+
+func (d *daemonState) closeTun() {
+	d.tunMu.Lock()
+	defer d.tunMu.Unlock()
+	d.closeTunLocked()
+}
+
+func (d *daemonState) buildTunOptions(tunName string, log logger.Logger) tun.Options {
+	return tun.Options{
+		Name:                     tunName,
+		Inet4Address:             []netip.Prefix{allocateFreeTunIPv4()},
+		Inet6Address:             []netip.Prefix{netip.MustParsePrefix("fdfe:dcba:9876::1/126")},
+		MTU:                      9000,
+		AutoRoute:                true,
+		Inet4RouteExcludeAddress: defaultExcludeIPv4(),
+		Inet6RouteAddress:        []netip.Prefix{netip.MustParsePrefix("2000::/3")},
+		Inet6RouteExcludeAddress: defaultExcludeIPv6(),
+		EXP_DisableDNSHijack:     true,
+		InterfaceFinder:          d.finder,
+		InterfaceMonitor:         d.ifMonitor,
+		Logger:                   log,
+	}
+}
+
+func (d *daemonState) ensureTunStarted() (string, error) {
+	d.tunMu.Lock()
+	defer d.tunMu.Unlock()
+	if d.tun != nil && d.stack != nil {
+		return d.tunName, nil
+	}
+	if d.tun != nil || d.stack != nil {
+		d.closeTunLocked()
+	}
+	if !tun.WithGVisor {
+		return "", errors.New("gVisor support is not compiled into this binary; rebuild with -tags with_gvisor")
+	}
+	parentCtx := d.ctx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	tunName := d.preferredTunName
+	if tunName == "" {
+		tunName = defaultTunName
+	}
+	tunCtx, tunCancel := context.WithCancel(parentCtx)
+	log := d.log
+	if log == nil {
+		log = logger.NOP()
+	}
+	tunOpts := d.buildTunOptions(tunName, log)
+	tunDev, err := tun.New(tunOpts)
+	if err != nil {
+		tunCancel()
+		return "", fmt.Errorf("open tun: %w", err)
+	}
+	actualName, err := tunDev.Name()
+	if err != nil || actualName == "" {
+		actualName = tunName
+	}
+	tunOpts.Name = actualName
+	stack, err := tun.NewStack("gvisor", tun.StackOptions{
+		Context:         tunCtx,
+		Tun:             tunDev,
+		TunOptions:      tunOpts,
+		UDPTimeout:      5 * time.Minute,
+		Handler:         d.handler,
+		Logger:          log,
+		InterfaceFinder: d.finder,
+	})
+	if err != nil {
+		_ = tunDev.Close()
+		tunCancel()
+		return "", fmt.Errorf("initialize gVisor stack: %w", err)
+	}
+	if err := stack.Start(); err != nil {
+		_ = stack.Close()
+		_ = tunDev.Close()
+		tunCancel()
+		return "", fmt.Errorf("start gVisor stack: %w", err)
+	}
+	if err := tunDev.Start(); err != nil {
+		_ = stack.Close()
+		_ = tunDev.Close()
+		tunCancel()
+		return "", fmt.Errorf("start tun: %w", err)
+	}
+	d.tun = tunDev
+	d.stack = stack
+	d.tunCancel = tunCancel
+	d.tunName = actualName
+	d.resetConflictEmitted()
+	return actualName, nil
+}
+
+func (d *daemonState) stopTunIfIdle() {
+	d.tunMu.Lock()
+	defer d.tunMu.Unlock()
+	if d.handler != nil && d.handler.activeSessionCount() > 0 {
+		return
+	}
+	d.closeTunLocked()
+}
+
+func (d *daemonState) currentTunName() string {
+	d.tunMu.Lock()
+	defer d.tunMu.Unlock()
+	return d.tunName
+}
+
+func (d *daemonState) scheduleConflictCheck() {
+	if d.currentTunName() == "" || d.handler == nil || d.handler.activeSessionCount() == 0 {
+		return
+	}
+	d.conflictMu.Lock()
+	defer d.conflictMu.Unlock()
+	if d.closing || d.conflictEmitted {
+		return
+	}
+	if d.conflictTimer != nil {
+		d.conflictTimer.Reset(300 * time.Millisecond)
+		return
+	}
+	d.conflictTimer = time.AfterFunc(300*time.Millisecond, func() {
+		d.conflictMu.Lock()
+		skip := d.closing || d.conflictEmitted
+		d.conflictMu.Unlock()
+		if skip {
+			return
+		}
+		d.runConflictCheck()
+	})
+}
+
+func (d *daemonState) runConflictCheck() {
+	tunName := d.currentTunName()
+	if tunName == "" || d.handler == nil || d.handler.activeSessionCount() == 0 {
+		return
+	}
+	conflict := detectCompetingTunRoutes(tunName)
+	if !conflict.Detected && !verifyOwnTunRoutesPresent(tunName) {
+		conflict = tunRouteConflict{
+			Detected:  true,
+			Interface: tunName,
+			Reason:    "routes-overwritten",
+		}
+	}
+	if !conflict.Detected {
+		return
+	}
+	d.conflictMu.Lock()
+	if d.closing || d.conflictEmitted {
+		d.conflictMu.Unlock()
+		return
+	}
+	d.conflictEmitted = true
+	d.conflictMu.Unlock()
+	d.handler.terminateAllSessions()
+	if d.pipe != nil {
+		d.pipe.broadcast(map[string]any{
+			"type":        "route-conflict",
+			"interface":   conflict.Interface,
+			"destination": conflict.Destination,
+			"reason":      conflict.Reason,
+		})
+	}
+	d.stopTunIfIdle()
 }
 
 func (d *daemonState) currentDefaultIf() string {
@@ -289,18 +512,25 @@ func (d *daemonState) attachSession(sessionID string, pid uint32, creationTime u
 	if d.handler.hasSession(sessionID) {
 		return "SESSION_EXISTS", errors.New("session already exists")
 	}
+	if _, err := d.ensureTunStarted(); err != nil {
+		return "TUN_OPEN_FAILED", err
+	}
 	job, err := createSessionJob()
 	if err != nil {
+		d.stopTunIfIdle()
 		return "JOB_CREATE_FAILED", fmt.Errorf("create job object: %w", err)
 	}
 	if err := verifyAndAttachProcess(pid, creationTime, job); err != nil {
 		_ = windows.CloseHandle(job)
+		d.stopTunIfIdle()
 		return "ATTACH_FAILED", err
 	}
 	if strings.TrimSpace(executablePath) != "" && d.wfp != nil {
 		if err := d.wfp.blockLoopbackForSession(sessionID, executablePath); err != nil {
+			d.wfp.unblockSession(sessionID)
 			_ = windows.TerminateJobObject(job, 1)
 			_ = windows.CloseHandle(job)
+			d.stopTunIfIdle()
 			return "WFP_LOOPBACK_FENCE_FAILED", err
 		}
 	}
@@ -310,6 +540,7 @@ func (d *daemonState) attachSession(sessionID string, pid uint32, creationTime u
 		}
 		_ = windows.TerminateJobObject(job, 1)
 		_ = windows.CloseHandle(job)
+		d.stopTunIfIdle()
 		return "SESSION_REGISTER_FAILED", err
 	}
 	return "", nil
@@ -319,7 +550,7 @@ func (d *daemonState) handlePipeRequest(conn *pipeConn, req pipeRequest) {
 	switch req.Op {
 	case "status":
 		_ = conn.reply(req, true, map[string]any{
-			"utun":      d.tunName,
+			"utun":      d.currentTunName(),
 			"defaultIf": d.currentDefaultIf(),
 			"active":    d.handler.activeSessionCount(),
 			"sessions":  d.handler.sessionStatuses(),
@@ -334,6 +565,7 @@ func (d *daemonState) handlePipeRequest(conn *pipeConn, req pipeRequest) {
 			"sessionId": req.SessionID,
 			"pid":       req.PID,
 			"attached":  true,
+			"utun":      d.currentTunName(),
 		}, "", "")
 		if d.onSessionAttached != nil {
 			d.onSessionAttached()
@@ -349,6 +581,7 @@ func (d *daemonState) handlePipeRequest(conn *pipeConn, req pipeRequest) {
 		if d.wfp != nil {
 			d.wfp.unblockSession(req.SessionID)
 		}
+		d.stopTunIfIdle()
 		_ = conn.reply(req, true, map[string]any{"sessionId": req.SessionID, "cleaned": cleaned, "ok": true}, "", "")
 	case "set-direct-rules":
 		if err := d.handler.direct.update(req.DirectRules); err != nil {
@@ -461,159 +694,41 @@ func runDaemon(opts cliOptions) int {
 	}
 	defer ifMonitor.Close()
 
-	tunName := opts.tunName
-	if tunName == "" {
-		tunName = defaultTunName
+	preferredTunName := opts.tunName
+	if preferredTunName == "" {
+		preferredTunName = defaultTunName
 	}
-	tunIPv4 := allocateFreeTunIPv4()
-	tunOpts := tun.Options{
-		Name:                     tunName,
-		Inet4Address:             []netip.Prefix{tunIPv4},
-		Inet6Address:             []netip.Prefix{netip.MustParsePrefix("fdfe:dcba:9876::1/126")},
-		MTU:                      9000,
-		AutoRoute:                true,
-		Inet4RouteExcludeAddress: defaultExcludeIPv4(),
-		Inet6RouteAddress:        []netip.Prefix{netip.MustParsePrefix("2000::/3")},
-		Inet6RouteExcludeAddress: defaultExcludeIPv6(),
-		EXP_DisableDNSHijack:     true,
-		InterfaceFinder:          finder,
-		InterfaceMonitor:         ifMonitor,
-		Logger:                   log,
-	}
-
-	tunDev, err := tun.New(tunOpts)
-	if err != nil {
-		emitDaemonError(opts.readyFile, "TUN_OPEN_FAILED", err.Error())
-		return 1
-	}
-	actualName, err := tunDev.Name()
-	if err != nil || actualName == "" {
-		actualName = tunName
-	}
-	tunOpts.Name = actualName
-
-	handler := newJobSplitHandler(finder, ifMonitor)
-
 	if !tun.WithGVisor {
-		_ = tunDev.Close()
 		emitDaemonError(opts.readyFile, "GVISOR_UNAVAILABLE", "gVisor support is not compiled into this binary; rebuild with -tags with_gvisor")
 		return 1
 	}
-	stack, err := tun.NewStack("gvisor", tun.StackOptions{
-		Context:         ctx,
-		Tun:             tunDev,
-		TunOptions:      tunOpts,
-		UDPTimeout:      5 * time.Minute,
-		Handler:         handler,
-		Logger:          log,
-		InterfaceFinder: finder,
-	})
-	if err != nil {
-		_ = tunDev.Close()
-		emitDaemonError(opts.readyFile, "STACK_INIT_FAILED", err.Error())
-		return 1
-	}
-	if err := stack.Start(); err != nil {
-		_ = stack.Close()
-		_ = tunDev.Close()
-		emitDaemonError(opts.readyFile, "STACK_START_FAILED", err.Error())
-		return 1
-	}
-	if err := tunDev.Start(); err != nil {
-		_ = stack.Close()
-		_ = tunDev.Close()
-		emitDaemonError(opts.readyFile, "TUN_ROUTE_FAILED", err.Error())
-		return 1
-	}
-
+	handler := newJobSplitHandler(finder, ifMonitor)
 	wfpFence, err := newWFPLoopbackFence()
 	if err != nil {
-		_ = stack.Close()
-		_ = tunDev.Close()
 		emitDaemonError(opts.readyFile, "WFP_INIT_FAILED", err.Error())
 		return 1
 	}
 
 	state := &daemonState{
-		ctx:        ctx,
-		cancel:     cancel,
-		tun:        tunDev,
-		stack:      stack,
-		handler:    handler,
-		wfp:        wfpFence,
-		ifMonitor:  ifMonitor,
-		tunName:    actualName,
-		shutdownCh: make(chan struct{}),
+		ctx:              ctx,
+		cancel:           cancel,
+		handler:          handler,
+		wfp:              wfpFence,
+		ifMonitor:        ifMonitor,
+		finder:           finder,
+		log:              log,
+		preferredTunName: preferredTunName,
+		shutdownCh:       make(chan struct{}),
 	}
 
 	// Watch kernel routing table changes while sessions are active: if another
 	// global TUN VPN grabs public routes or overwrites our TUN routes, kill the
 	// managed process families and notify every connected client immediately.
-	var conflictMu sync.Mutex
-	var conflictTimer *time.Timer
-	var conflictEmitted bool
-	var closing bool
-	runConflictCheck := func() {
-		conflict := detectCompetingTunRoutes(state.tunName)
-		if !conflict.Detected && !verifyOwnTunRoutesPresent(state.tunName) {
-			conflict = tunRouteConflict{
-				Detected:  true,
-				Interface: state.tunName,
-				Reason:    "routes-overwritten",
-			}
-		}
-		if !conflict.Detected {
-			return
-		}
-		conflictMu.Lock()
-		if closing || conflictEmitted {
-			conflictMu.Unlock()
-			return
-		}
-		conflictEmitted = true
-		conflictMu.Unlock()
-		state.handler.terminateAllSessions()
-		if state.pipe != nil {
-			state.pipe.broadcast(map[string]any{
-				"type":        "route-conflict",
-				"interface":   conflict.Interface,
-				"destination": conflict.Destination,
-				"reason":      conflict.Reason,
-			})
-		}
-	}
-	scheduleConflictCheck := func() {
-		conflictMu.Lock()
-		defer conflictMu.Unlock()
-		if closing || conflictEmitted || state.handler.activeSessionCount() == 0 {
-			return
-		}
-		if conflictTimer != nil {
-			conflictTimer.Reset(300 * time.Millisecond)
-			return
-		}
-		conflictTimer = time.AfterFunc(300*time.Millisecond, func() {
-			conflictMu.Lock()
-			skip := closing || conflictEmitted || state.handler.activeSessionCount() == 0
-			conflictMu.Unlock()
-			if skip {
-				return
-			}
-			runConflictCheck()
-		})
-	}
-	state.onClosing = func() {
-		conflictMu.Lock()
-		closing = true
-		if conflictTimer != nil {
-			conflictTimer.Stop()
-		}
-		conflictMu.Unlock()
-	}
-	state.onSessionAttached = scheduleConflictCheck
-	conflictElem := netMonitor.RegisterCallback(scheduleConflictCheck)
+	state.onClosing = state.beginClosing
+	state.onSessionAttached = state.scheduleConflictCheck
+	conflictElem := netMonitor.RegisterCallback(state.scheduleConflictCheck)
 	defer netMonitor.UnregisterCallback(conflictElem)
-	if stopRouteWatch, watchErr := startRouteChangeWatcher(scheduleConflictCheck); watchErr == nil {
+	if stopRouteWatch, watchErr := startRouteChangeWatcher(state.scheduleConflictCheck); watchErr == nil {
 		defer stopRouteWatch()
 	}
 
@@ -629,23 +744,29 @@ func runDaemon(opts cliOptions) int {
 	go func() {
 		serveDone <- pipe.serve(ctx)
 	}()
-	// Never leave EnvaraWinTun behind when the launching client fails to
-	// authenticate: if no valid-token client connects shortly after the pipe
-	// starts listening, tear the whole daemon down.
+	// Only tear the daemon down when no authenticated client ever connects
+	// within the startup window. Once authenticated, it stays alive idle
+	// without a Wintun adapter until shutdown, parent exit or disconnect.
 	go func() {
 		timer := time.NewTimer(pipeClientConnectTimeout)
 		defer timer.Stop()
 		select {
 		case <-pipe.authenticated():
+			return
 		case <-timer.C:
-			state.shutdown()
+			select {
+			case <-pipe.authenticated():
+				return
+			default:
+				state.shutdown()
+			}
 		case <-ctx.Done():
 		}
 	}()
 
 	readyPayload := map[string]any{
 		"type":      "ready",
-		"utun":      state.tunName,
+		"utun":      "",
 		"defaultIf": state.currentDefaultIf(),
 		"pid":       os.Getpid(),
 	}
@@ -687,6 +808,7 @@ func runDaemon(opts cliOptions) int {
 							"reason":    "job-empty",
 						})
 					}
+					state.stopTunIfIdle()
 				}
 			}
 		}
