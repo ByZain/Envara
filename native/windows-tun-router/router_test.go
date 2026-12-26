@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -17,6 +18,7 @@ import (
 	"time"
 	"unsafe"
 
+	tun "github.com/sagernet/sing-tun"
 	"golang.org/x/sys/windows"
 )
 
@@ -555,5 +557,99 @@ func TestPipeServerSDDLAllowsClientOpenAndRequiresValidToken(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("expected request handler to receive status")
+	}
+}
+
+type lifecycleMockTun struct {
+	name   string
+	closed bool
+}
+
+func (m *lifecycleMockTun) Read([]byte) (int, error)             { return 0, io.EOF }
+func (m *lifecycleMockTun) Write(p []byte) (int, error)          { return len(p), nil }
+func (m *lifecycleMockTun) Name() (string, error)                { return m.name, nil }
+func (m *lifecycleMockTun) Start() error                         { return nil }
+func (m *lifecycleMockTun) Close() error                         { m.closed = true; return nil }
+func (m *lifecycleMockTun) UpdateRouteOptions(tun.Options) error { return nil }
+func (m *lifecycleMockTun) ReadPacket() ([]byte, func(), error) {
+	return nil, func() {}, io.EOF
+}
+
+type lifecycleMockStack struct {
+	closed bool
+}
+
+func (m *lifecycleMockStack) Start() error { return nil }
+func (m *lifecycleMockStack) Close() error { m.closed = true; return nil }
+
+func TestDaemonStateOnDemandTunLifecycle(t *testing.T) {
+	handler := newJobSplitHandler(nil, nil)
+	tunDev := &lifecycleMockTun{name: "EnvaraWinTun"}
+	stack := &lifecycleMockStack{}
+	cancelCalls := 0
+	timerFired := make(chan struct{}, 1)
+	conflictTimer := time.AfterFunc(time.Hour, func() {
+		select {
+		case timerFired <- struct{}{}:
+		default:
+		}
+	})
+	state := &daemonState{
+		ctx:           context.Background(),
+		handler:       handler,
+		tun:           tunDev,
+		stack:         stack,
+		tunCancel:     func() { cancelCalls++ },
+		tunName:       "EnvaraWinTun",
+		conflictTimer: conflictTimer,
+	}
+
+	if got := state.currentTunName(); got != "EnvaraWinTun" {
+		t.Fatalf("expected current TUN name EnvaraWinTun, got %q", got)
+	}
+	if name, err := state.ensureTunStarted(); err != nil || name != "EnvaraWinTun" {
+		t.Fatalf("ensureTunStarted should reuse active TUN, got name %q err %v", name, err)
+	}
+	if tunDev.closed || stack.closed || cancelCalls != 0 {
+		t.Fatal("ensureTunStarted must not tear down an existing active TUN")
+	}
+
+	handler.routeMu.Lock()
+	handler.sessions["active"] = sessionPolicy{}
+	handler.routeMu.Unlock()
+	state.stopTunIfIdle()
+	if tunDev.closed || stack.closed || cancelCalls != 0 {
+		t.Fatal("stopTunIfIdle must keep the TUN alive while a session is active")
+	}
+	if got := state.currentTunName(); got != "EnvaraWinTun" {
+		t.Fatalf("expected active TUN name to remain, got %q", got)
+	}
+	if state.conflictTimer == nil {
+		t.Fatal("active TUN should retain its conflict timer")
+	}
+
+	handler.routeMu.Lock()
+	delete(handler.sessions, "active")
+	handler.routeMu.Unlock()
+	state.stopTunIfIdle()
+	if !tunDev.closed || !stack.closed || cancelCalls != 1 {
+		t.Fatalf("expected idle teardown (tun closed=%v stack closed=%v cancel calls=%d)", tunDev.closed, stack.closed, cancelCalls)
+	}
+	if got := state.currentTunName(); got != "" {
+		t.Fatalf("expected empty TUN name after idle teardown, got %q", got)
+	}
+	if state.tun != nil || state.stack != nil || state.tunCancel != nil {
+		t.Fatal("expected TUN lifecycle fields to be cleared after idle teardown")
+	}
+	if state.conflictTimer != nil {
+		t.Fatal("expected conflict timer to be cleared after idle teardown")
+	}
+	if conflictTimer.Stop() {
+		t.Fatal("expected pending conflict timer to be stopped during idle teardown")
+	}
+	select {
+	case <-timerFired:
+		t.Fatal("conflict timer fired after idle teardown")
+	default:
 	}
 }

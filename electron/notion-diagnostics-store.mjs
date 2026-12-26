@@ -8,6 +8,25 @@ import { accessibleByOthers } from './file-trust.mjs';
 const applicationId = value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(value);
 const refused = () => Object.assign(new Error('试运行诊断无法保存或读取。'), { code: 'PF_NOTION_DIAGNOSTICS_UNAVAILABLE' });
 
+const legacySchema = 'envara.macos-pf-notion-trial-diagnostics/v1';
+const schemaProfiles = new Map([
+  [legacySchema, 'seatbelt-front-only'],
+  ['envara.windows-transparent-tun-diagnostics/v1', 'wintun-job-split'],
+  ['envara.macos-transparent-pf-diagnostics/v1', 'transparent-pf'],
+]);
+const profiles = new Set(['seatbelt-front-only', 'wintun-job-split', 'utun-gid-split', 'transparent-pf']);
+
+// Validate the schema/profile allowlist, then reuse the strict bounded projection.
+function projectDiagnostics(value) {
+  if (!value || typeof value !== 'object') return null;
+  const schema = value.schema ?? legacySchema;
+  if (!schemaProfiles.has(schema)) return null;
+  const profile = value.profile ?? schemaProfiles.get(schema);
+  if (!profiles.has(profile)) return null;
+  const report = exportPFNotionTrialDiagnostics(value);
+  return report ? { ...report, schema, profile } : null;
+}
+
 // User-owned history is explanatory only. It lives outside the privileged run
 // directory and is never consumed as cleanup or launch authority.
 export class NotionDiagnosticsStore {
@@ -27,7 +46,7 @@ export class NotionDiagnosticsStore {
         await realpath(this.directory) !== this.directory) throw refused();
   }
   save(value) {
-    const report = exportPFNotionTrialDiagnostics(value);
+    const report = projectDiagnostics(value);
     if (!report) return Promise.reject(refused());
     const task = this.pending.catch(() => {}).then(async () => {
       await this.prepare();
@@ -59,8 +78,8 @@ export class NotionDiagnosticsStore {
       if (!info.isFile() || info.nlink !== 1 || accessibleByOthers(info) || info.size > 131072 ||
           typeof process.getuid === 'function' && info.uid !== process.getuid()) throw refused();
       const parsed = JSON.parse(await handle.readFile('utf8'));
-      if (parsed.schema !== 'envara.macos-pf-notion-trial-diagnostics/v1' || parsed.applicationId !== id) return null;
-      return exportPFNotionTrialDiagnostics(parsed);
+      if (parsed.applicationId !== id) return null;
+      return projectDiagnostics(parsed);
     } catch (error) { if (error.code === 'ENOENT') return null; throw refused(); }
     finally { await handle?.close(); }
   }

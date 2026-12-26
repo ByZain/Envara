@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, readdir, stat, symlink, rm, realpath } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, stat, symlink, rm, realpath, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { NotionDiagnosticsStore } from '../electron/notion-diagnostics-store.mjs';
@@ -81,5 +81,69 @@ test('cleanup facts retain only the bounded first/latest diagnostic across resta
     assert.equal(Object.hasOwn(rejected, 'cleanupPending'), false);
     assert.equal(Object.hasOwn(rejected.sessionDiagnostics, 'cleanupPending'), false);
     assert.equal((await readFile(path.join(directory, 'app_fixture.json'), 'utf8')).includes('secret-sentinel'), false);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test('Windows and macOS diagnostics retain their allowlisted schema and profile across restart', async () => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'envara-diagnostics-identity-')));
+  try {
+    const directory = path.join(root, 'history'), store = new NotionDiagnosticsStore(directory);
+    const windows = { ...record, schema: 'envara.windows-transparent-tun-diagnostics/v1', profile: 'wintun-job-split' };
+    const savedWindows = await store.save(windows);
+    assert.equal(savedWindows.schema, windows.schema);
+    assert.equal(savedWindows.profile, windows.profile);
+    const restarted = new NotionDiagnosticsStore(directory);
+    const readWindows = await restarted.read(record.applicationId);
+    assert.equal(readWindows.schema, windows.schema);
+    assert.equal(readWindows.profile, windows.profile);
+    assert.deepEqual(readWindows.events, record.events);
+    assert.deepEqual(readWindows.initialFailure, record.initialFailure);
+    assert.deepEqual(readWindows.cleanupFailure, record.cleanupFailure);
+    assert.equal((await readFile(path.join(directory, `${record.applicationId}.json`), 'utf8')).includes('private-token-fixture'), false);
+
+    const legacy = { ...record, applicationId: 'legacy_fixture',
+      schema: 'envara.macos-pf-notion-trial-diagnostics/v1', profile: 'seatbelt-front-only' };
+    await store.save(legacy);
+    const readLegacy = await restarted.read(legacy.applicationId);
+    assert.equal(readLegacy.schema, 'envara.macos-pf-notion-trial-diagnostics/v1');
+    assert.equal(readLegacy.profile, 'seatbelt-front-only');
+    const unspecified = await store.save({ ...record, applicationId: 'default_fixture' });
+    assert.equal(unspecified.schema, 'envara.macos-pf-notion-trial-diagnostics/v1');
+    assert.equal(unspecified.profile, 'seatbelt-front-only');
+    const readDefault = await restarted.read('default_fixture');
+    assert.equal(readDefault.schema, 'envara.macos-pf-notion-trial-diagnostics/v1');
+    assert.equal(readDefault.profile, 'seatbelt-front-only');
+
+    const transparent = { ...record, applicationId: 'transparent_fixture',
+      schema: 'envara.macos-transparent-pf-diagnostics/v1', profile: 'utun-gid-split' };
+    await store.save(transparent);
+    const readTransparent = await restarted.read(transparent.applicationId);
+    assert.equal(readTransparent.schema, transparent.schema);
+    assert.equal(readTransparent.profile, 'utun-gid-split');
+    const transparentDefault = { ...record, applicationId: 'transparent_default_fixture',
+      schema: 'envara.macos-transparent-pf-diagnostics/v1' };
+    const savedTransparentDefault = await store.save(transparentDefault);
+    assert.equal(savedTransparentDefault.profile, 'transparent-pf');
+    assert.equal((await restarted.read(transparentDefault.applicationId)).profile, 'transparent-pf');
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test('unknown schemas and profiles are refused on save and ignored on read', async () => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'envara-diagnostics-allowlist-')));
+  try {
+    const directory = path.join(root, 'history'), store = new NotionDiagnosticsStore(directory);
+    const refused = { code: 'PF_NOTION_DIAGNOSTICS_UNAVAILABLE' };
+    await assert.rejects(store.save({ ...record, schema: 'envara.unknown-diagnostics/v1' }), refused);
+    await assert.rejects(store.save({ ...record, profile: 'unknown-profile' }), refused);
+    await assert.rejects(store.save({ ...record, schema: 42 }), refused);
+    await assert.rejects(store.save({ ...record, profile: 'seatbelt-front-only', applicationId: '../fixture' }), refused);
+    await store.save(record);
+    const file = path.join(directory, `${record.applicationId}.json`);
+    await writeFile(file, JSON.stringify({ ...record, schema: 'envara.unknown-diagnostics/v1', profile: 'seatbelt-front-only' }), { mode: 0o600 });
+    assert.equal(await store.read(record.applicationId), null);
+    await writeFile(file, JSON.stringify({ ...record, schema: 'envara.macos-pf-notion-trial-diagnostics/v1', profile: 'unknown-profile' }), { mode: 0o600 });
+    assert.equal(await store.read(record.applicationId), null);
+    await writeFile(file, JSON.stringify({ ...record, schema: 'envara.windows-transparent-tun-diagnostics/v1', profile: 'not-allowed' }), { mode: 0o600 });
+    assert.equal(await store.read(record.applicationId), null);
   } finally { await rm(root, { recursive: true, force: true }); }
 });
