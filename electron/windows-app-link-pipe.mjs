@@ -20,12 +20,19 @@ function validLinkUrl(value) {
   } catch { return false; }
 }
 
+function validProtocolCallbackUrl(value) {
+  if (typeof value !== 'string' || value.length < 1 || value.length > MAX_LINK_LENGTH) return false;
+  if (/[\x00-\x20\x7f"']/.test(value)) return false;
+  return /^(claude|vscode|vscode-insiders|cursor|notion|obsidian):\/\//i.test(value);
+}
+
 export class WindowsAppLinkPipe {
-  constructor({ resolveApplication, onLink, log = () => {}, pipeName = null } = {}) {
+  constructor({ resolveApplication, onLink, onProtocolCallback = null, log = () => {}, pipeName = null } = {}) {
     if (typeof resolveApplication !== 'function') throw new TypeError('WindowsAppLinkPipe requires a resolveApplication handler.');
     if (typeof onLink !== 'function') throw new TypeError('WindowsAppLinkPipe requires an onLink handler.');
     this.resolveApplication = resolveApplication;
     this.onLink = onLink;
+    this.onProtocolCallback = typeof onProtocolCallback === 'function' ? onProtocolCallback : null;
     this.log = typeof log === 'function' ? log : () => {};
     this.pipeName = typeof pipeName === 'string' && pipeName ? pipeName : null;
     this.server = null;
@@ -139,10 +146,18 @@ export class WindowsAppLinkPipe {
     if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return { ok: false, action: 'refused' };
     if (!this.validToken(payload.token)) return { ok: false, action: 'refused' };
     const url = typeof payload.url === 'string' ? payload.url : '';
+    const profileId = typeof payload.profileId === 'string' && payload.profileId ? payload.profileId : null;
+    if (payload.kind === 'protocol-callback') {
+      if (!validProtocolCallbackUrl(url)) return { ok: false, action: 'refused' };
+      if (this.onProtocolCallback) {
+        try { await this.onProtocolCallback({ profileId, url }); }
+        catch (error) { this.log(`app protocol callback handling failed: ${error?.message ?? error}`); }
+      }
+      return { ok: true, action: 'handled' };
+    }
     if (!validLinkUrl(url)) return { ok: false, action: 'refused' };
     const applicationId = typeof payload.applicationId === 'string' && payload.applicationId.trim() ? payload.applicationId : null;
     if (!applicationId) return { ok: false, action: 'refused' };
-    const profileId = typeof payload.profileId === 'string' && payload.profileId ? payload.profileId : null;
     let application = null;
     try { application = await this.resolveApplication({ applicationId, profileId }); }
     catch (error) { this.log(`app link resolve failed: ${error?.message ?? error}`); application = null; }

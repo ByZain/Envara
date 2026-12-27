@@ -22,6 +22,7 @@ struct EnvaraPrivacyConfig {
     char linkToken[128];
     char profileId[160];
     char applicationId[160];
+    bool protocolGuardOnly;
 };
 const EnvaraPrivacyConfig& GetEnvaraPrivacyConfig();
 void InitEnvaraPrivacyConfig(HMODULE selfModule);

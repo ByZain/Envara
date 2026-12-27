@@ -270,6 +270,17 @@ func (m *Manager) launchChromium(p *profile.Profile) (*Session, error) {
 			ExtraHttpHeaders:  browseForgeChromiumHTTPHeaders(persona),
 			IgnoreDefaultArgs: ignoreArgs,
 		}
+		if runtime.GOOS == "windows" && os.Getenv("ENVARA_BROWSER_PROTOCOL_GUARD_DLL") != "" {
+			if opts.Env == nil {
+				opts.Env = browseForgeChromiumEnv(persona)
+			}
+			opts.Env["ENVARA_PROTOCOL_GUARD_ONLY"] = "1"
+			opts.Env["ENVARA_PROFILE_ID"] = p.ID
+			if linkPipe := os.Getenv("ENVARA_LINK_PIPE"); linkPipe != "" {
+				opts.Env["ENVARA_LINK_PIPE"] = linkPipe
+				opts.Env["ENVARA_LINK_TOKEN"] = os.Getenv("ENVARA_LINK_TOKEN")
+			}
+		}
 		if privacyMode != "off" {
 			opts.ServiceWorkers = playwright.ServiceWorkerPolicyBlock
 		}
@@ -305,6 +316,13 @@ func (m *Manager) launchChromium(p *profile.Profile) (*Session, error) {
 				relay.Close()
 			}
 			return nil, nil, err
+		}
+		if runtime.GOOS == "windows" {
+			if dll := os.Getenv("ENVARA_BROWSER_PROTOCOL_GUARD_DLL"); dll != "" {
+				if guardErr := injectProtocolGuardWindows(userDataDir, dll); guardErr != nil {
+					slog.Warn("browser protocol guard inject failed", "profile", p.ID, "error", guardErr)
+				}
+			}
 		}
 		return ctx, relay, nil
 	}

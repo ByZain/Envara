@@ -32,7 +32,8 @@ EnvaraPrivacyConfig g_config = {
     {},
     {},
     {},
-    {}
+    {},
+    false
 };
 
 bool ReadEnvStringW(const wchar_t* name, wchar_t* out, DWORD count)
@@ -49,6 +50,16 @@ bool ReadEnvStringW(const wchar_t* name, wchar_t* out, DWORD count)
     }
 
     return true;
+}
+
+bool ReadEnvBoolW(const wchar_t* name)
+{
+    wchar_t buffer[16];
+    if (!ReadEnvStringW(name, buffer, static_cast<DWORD>(sizeof(buffer) / sizeof(buffer[0])))) {
+        return false;
+    }
+
+    return wcscmp(buffer, L"1") == 0 || wcscmp(buffer, L"true") == 0;
 }
 
 bool ReadEnvDoubleW(const wchar_t* name, double* out)
@@ -263,7 +274,10 @@ void InitEnvaraPrivacyConfig(HMODULE selfModule)
         config.applicationId,
         static_cast<DWORD>(sizeof(config.applicationId)));
 
+    config.protocolGuardOnly = ReadEnvBoolW(L"ENVARA_PROTOCOL_GUARD_ONLY");
+
     config.enabled =
+        config.protocolGuardOnly ||
         config.hasGeo ||
         config.ianaTz[0] != L'\0' ||
         config.countryCode[0] != L'\0' ||

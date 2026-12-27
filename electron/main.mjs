@@ -940,6 +940,34 @@ async function initializeDesktopServices({ checkOpen }) {
         return publish();
       } });
     await initializeStep('proxy-initialize', () => proxyCore.initialize().catch(() => {}));
+    if (process.platform === 'win32') {
+      windowsAppLinkPipe = new WindowsAppLinkPipe({
+        resolveApplication: async ({ applicationId }) => {
+          if (!applications?.routing?.runs?.has(applicationId)) return null;
+          const snap = await applications.snapshot();
+          return snap.applications.find(item => item.id === applicationId) ?? null;
+        },
+        onLink: ({ application, url }) => linkRouter.openFromApplication({ application, url }),
+        onProtocolCallback: async ({ url }) => {
+          const delivered = await applications?.routing?.deliverProtocolCallback?.({ url }).catch(() => null);
+          if (!delivered?.delivered) return;
+          void showManagedApplicationWindow({ registrationId: delivered.registrationId, pid: delivered.rootPid }).catch(() => {});
+          for (const { window: view, kind } of views.values()) if (!view.isDestroyed() && kind === 'workspace') {
+            view.webContents.send('envara:link-event', { type: 'link', message: '已自动将登录回调送回运行中的附加软件' });
+          }
+        },
+        log: msg => console.info('Envara app link pipe:', msg),
+      });
+      const cfg = await initializeStep('windows-app-link-pipe', () => windowsAppLinkPipe.listen().catch(error => {
+        console.error('Envara app link pipe unavailable:', error.message);
+        windowsAppLinkPipe = null;
+      }));
+      if (cfg?.pipePath && cfg?.token) {
+        process.env.ENVARA_BROWSER_PROTOCOL_GUARD_DLL = path.join(app.isPackaged ? process.resourcesPath : path.join(root, 'build'), 'app-routing', 'win32', process.arch, 'EnvaraPrivacyHook.dll');
+        process.env.ENVARA_LINK_PIPE = cfg.pipePath;
+        process.env.ENVARA_LINK_TOKEN = cfg.token;
+      }
+    }
     sidecar = new SidecarManager({ dataDir, resourcesDir: app.isPackaged ? path.join(process.resourcesPath, 'backend') : path.join(root, 'build/backend'), onChange: publish, startupStep: initializeStep });
     await initializeStep('sidecar-initialize', () => sidecar.initialize());
     service = new BrowseForgeService(dataDir, sidecar.client, { platform: process.platform, appVersion: app.getVersion(), backend: 'BrowseForge (Envara desktop)', upstreamVersion: '2.1.15', localApi: sidecar.baseUrl }, publish, {
@@ -1046,21 +1074,6 @@ async function initializeDesktopServices({ checkOpen }) {
       const installedPFHelper = '/Library/PrivilegedHelperTools/io.envara.pf-routing/EnvaraPFHelper';
       const installedPF = await initializeStep('pf-installation-verify', verifyPFInstallation);
       if (installedPF.verified === true && installedPF.manifestVerified === true) pfHelperPath = installedPFHelper;
-    }
-    if (process.platform === 'win32') {
-      windowsAppLinkPipe = new WindowsAppLinkPipe({
-        resolveApplication: async ({ applicationId }) => {
-          if (!applications?.routing?.runs?.has(applicationId)) return null;
-          const snap = await applications.snapshot();
-          return snap.applications.find(item => item.id === applicationId) ?? null;
-        },
-        onLink: ({ application, url }) => linkRouter.openFromApplication({ application, url }),
-        log: msg => console.info('Envara app link pipe:', msg),
-      });
-      await initializeStep('windows-app-link-pipe', () => windowsAppLinkPipe.listen().catch(error => {
-        console.error('Envara app link pipe unavailable:', error.message);
-        windowsAppLinkPipe = null;
-      }));
     }
     attachedAppDataRoot = (process.platform === 'darwin' && ['transparent-pf', 'seatbelt'].includes(macBackend)) || process.platform === 'win32'
       ? path.join(dataDir, 'attached-app-data')

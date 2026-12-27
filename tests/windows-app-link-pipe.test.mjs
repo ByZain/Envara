@@ -25,11 +25,12 @@ function sendLine(pipePath, line) {
   });
 }
 
-async function listenPipe(t, { resolveApplication, onLink } = {}) {
+async function listenPipe(t, { resolveApplication, onLink, onProtocolCallback } = {}) {
   const pipe = new WindowsAppLinkPipe({
     pipeName: PIPE_NAME_PREFIX + randomUUID(),
     resolveApplication: resolveApplication ?? (async () => ({ id: 'app_1', name: 'Notion', profileId: 'prof_1' })),
     onLink: onLink ?? (async () => ({ opened: 'environment' })),
+    onProtocolCallback,
   });
   const config = await pipe.listen();
   t.after(() => pipe.close());
@@ -89,6 +90,27 @@ windowsOnly('an application that is not running in an environment is refused', a
   const response = await sendLine(config.pipePath, JSON.stringify({ token: config.token, applicationId: 'app_gone', url: 'https://example.com/' }));
   assert.deepEqual(response, { ok: false, action: 'refused' });
   assert.equal(linked, 0);
+});
+
+windowsOnly('a protocol callback for a running application is handed to its handler', async t => {
+  const callbacks = [];
+  let linked = 0;
+  const { config } = await listenPipe(t, {
+    onProtocolCallback: async request => { callbacks.push(request); },
+    onLink: async () => { linked += 1; return { opened: 'environment' }; },
+  });
+  const response = await sendLine(config.pipePath, JSON.stringify({ token: config.token, kind: 'protocol-callback', profileId: 'prof_1', url: 'claude://login/google-auth?code=123' }));
+  assert.deepEqual(response, { ok: true, action: 'handled' });
+  assert.equal(callbacks.length, 1);
+  assert.deepEqual(callbacks[0], { profileId: 'prof_1', url: 'claude://login/google-auth?code=123' });
+  assert.equal(linked, 0, 'protocol callbacks never reach the http(s) link flow');
+  for (const url of ['javascript://alert(1)', 'https://example.com/callback', 'claude://bad url', '']) {
+    const refused = await sendLine(config.pipePath, JSON.stringify({ token: config.token, kind: 'protocol-callback', profileId: 'prof_1', url }));
+    assert.deepEqual(refused, { ok: false, action: 'refused' }, 'should refuse ' + JSON.stringify(url));
+  }
+  const wrongToken = await sendLine(config.pipePath, JSON.stringify({ token: '0'.repeat(64), kind: 'protocol-callback', profileId: 'prof_1', url: 'claude://login/google-auth?code=123' }));
+  assert.deepEqual(wrongToken, { ok: false, action: 'refused' });
+  assert.equal(callbacks.length, 1, 'refused callbacks never reach the handler');
 });
 
 windowsOnly('a malformed request is refused and a closed pipe no longer answers', async t => {

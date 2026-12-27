@@ -6,13 +6,17 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log"
 	"net"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
+	"unsafe"
 
 	tun "github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common/bufio"
@@ -62,8 +66,9 @@ type flowKey struct {
 }
 
 type sessionPolicy struct {
-	blocked bool
-	route   socksRoute
+	blocked     bool
+	route       socksRoute
+	blockedExes []string
 }
 
 type sessionStatus struct {
@@ -77,16 +82,31 @@ type flowDecision struct {
 	blocked   bool
 	sessionID string
 	route     socksRoute
+	pid       uint32
 }
 
 const (
-	flowHighWaterMark = 4096
-	flowLowWaterMark  = 3072
-	flowStaleAge      = 15 * time.Second
-	flowPruneInterval = 30 * time.Second
-	tcpIdleTimeout    = 10 * time.Minute
-	tcpDrainTimeout   = 5 * time.Second
+	flowHighWaterMark     = 4096
+	flowLowWaterMark      = 3072
+	flowStaleAge          = 15 * time.Second
+	flowPruneInterval     = 30 * time.Second
+	tcpIdleTimeout        = 10 * time.Minute
+	tcpDrainTimeout       = 5 * time.Second
+	pidExeCacheTTL        = 2 * time.Second
+	pidExeCacheMaxEntries = 512
+	jobProcessIDListLimit = 128
 )
+
+type pidExeCacheEntry struct {
+	path      string
+	fetchedAt time.Time
+}
+
+type jobProcessIDList struct {
+	NumberOfAssignedProcesses uint32
+	NumberOfProcessIdsInList  uint32
+	ProcessIdList             [jobProcessIDListLimit]uintptr
+}
 
 // jobSplitHandler implements tun.HandlerEx. Traffic whose owning PID belongs to
 // a registered Job Object is a managed session and is either proxied over the
@@ -103,6 +123,13 @@ type jobSplitHandler struct {
 
 	routeMu  sync.RWMutex
 	sessions map[string]sessionPolicy
+
+	unmanagedMu          sync.RWMutex
+	blockedUnmanagedExes map[string]int
+	pidExeCache          map[uint32]pidExeCacheEntry
+
+	blockedLogMu      sync.Mutex
+	blockedLoggedPIDs map[uint32]struct{}
 
 	flowMu sync.Mutex
 	flows  map[flowKey]flowDecision
@@ -122,15 +149,268 @@ func newJobSplitHandler(finder control.InterfaceFinder, monitor tun.DefaultInter
 		monitor:  monitor,
 		sessions: make(map[string]sessionPolicy),
 		flows:    make(map[flowKey]flowDecision),
+
+		blockedUnmanagedExes: make(map[string]int),
+		pidExeCache:          make(map[uint32]pidExeCacheEntry),
+		blockedLoggedPIDs:    make(map[uint32]struct{}),
 	}
 	handler.startPrune()
 	return handler
 }
 
-func (h *jobSplitHandler) addSession(sessionID string, job windows.Handle, route socksRoute) error {
+func normalizeExecutablePath(executablePath string) string {
+	cleaned := strings.TrimSpace(executablePath)
+	if cleaned == "" {
+		return ""
+	}
+	return strings.ToLower(filepath.Clean(cleaned))
+}
+
+func queryProcessExecutablePath(pid uint32) (string, bool) {
+	if pid == 0 {
+		return "", false
+	}
+	process, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil {
+		return "", false
+	}
+	defer windows.CloseHandle(process)
+	size := uint32(1024)
+	for attempt := 0; attempt < 3; attempt++ {
+		buffer := make([]uint16, size)
+		err = windows.QueryFullProcessImageName(process, 0, &buffer[0], &size)
+		if err == nil {
+			normalized := normalizeExecutablePath(windows.UTF16ToString(buffer[:size]))
+			return normalized, normalized != ""
+		}
+		if !errors.Is(err, windows.ERROR_INSUFFICIENT_BUFFER) || size <= uint32(len(buffer)) || size > 32768 {
+			return "", false
+		}
+	}
+	return "", false
+}
+
+func jobActiveProcessIDs(job windows.Handle) []uint32 {
+	if job == 0 {
+		return nil
+	}
+	var list jobProcessIDList
+	var returned uint32
+	err := windows.QueryInformationJobObject(
+		job,
+		windows.JobObjectBasicProcessIdList,
+		uintptr(unsafe.Pointer(&list)),
+		uint32(unsafe.Sizeof(list)),
+		&returned,
+	)
+	if err != nil && !errors.Is(err, windows.ERROR_MORE_DATA) {
+		return nil
+	}
+	count := int(list.NumberOfProcessIdsInList)
+	if count > len(list.ProcessIdList) {
+		count = len(list.ProcessIdList)
+	}
+	if count == 0 && list.NumberOfAssignedProcesses > 0 {
+		count = int(list.NumberOfAssignedProcesses)
+		if count > len(list.ProcessIdList) {
+			count = len(list.ProcessIdList)
+		}
+	}
+	out := make([]uint32, 0, count)
+	for i := 0; i < count; i++ {
+		pid := uint32(list.ProcessIdList[i])
+		if pid != 0 {
+			out = append(out, pid)
+		}
+	}
+	return out
+}
+
+func (h *jobSplitHandler) collectSessionBlockedExecutableCandidates(job windows.Handle, executablePaths []string) []string {
+	seen := make(map[string]struct{})
+	var candidates []string
+	addExecutables := func(executablePath string) {
+		for _, executable := range collectAppExecutables(executablePath) {
+			normalized := normalizeExecutablePath(executable)
+			if normalized == "" {
+				continue
+			}
+			if _, ok := seen[normalized]; ok {
+				continue
+			}
+			seen[normalized] = struct{}{}
+			candidates = append(candidates, executable)
+		}
+	}
+	for _, executablePath := range executablePaths {
+		if strings.TrimSpace(executablePath) != "" {
+			addExecutables(executablePath)
+		}
+	}
+	if len(candidates) == 0 {
+		for _, pid := range jobActiveProcessIDs(job) {
+			if executablePath, ok := queryProcessExecutablePath(pid); ok {
+				addExecutables(executablePath)
+			}
+		}
+	}
+	return candidates
+}
+
+func (h *jobSplitHandler) retainBlockedUnmanagedExecutables(executables []string) []string {
+	normalized := make([]string, 0, len(executables))
+	seen := make(map[string]struct{}, len(executables))
+	for _, executable := range executables {
+		key := normalizeExecutablePath(executable)
+		if key == "" {
+			continue
+		}
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		normalized = append(normalized, key)
+	}
+	if len(normalized) == 0 {
+		return nil
+	}
+	h.unmanagedMu.Lock()
+	if h.blockedUnmanagedExes == nil {
+		h.blockedUnmanagedExes = make(map[string]int)
+	}
+	for _, key := range normalized {
+		h.blockedUnmanagedExes[key]++
+	}
+	h.unmanagedMu.Unlock()
+	return normalized
+}
+
+func (h *jobSplitHandler) releaseBlockedUnmanagedExecutables(executables []string) {
+	if len(executables) == 0 {
+		return
+	}
+	h.unmanagedMu.Lock()
+	for _, executable := range executables {
+		key := normalizeExecutablePath(executable)
+		if key == "" {
+			continue
+		}
+		count := h.blockedUnmanagedExes[key]
+		if count <= 1 {
+			delete(h.blockedUnmanagedExes, key)
+			continue
+		}
+		h.blockedUnmanagedExes[key] = count - 1
+	}
+	empty := len(h.blockedUnmanagedExes) == 0
+	if empty {
+		clear(h.pidExeCache)
+	}
+	h.unmanagedMu.Unlock()
+	if empty {
+		h.blockedLogMu.Lock()
+		clear(h.blockedLoggedPIDs)
+		h.blockedLogMu.Unlock()
+	}
+}
+
+func (h *jobSplitHandler) incrementBlockedUnmanagedExe(executablePath string) (string, bool) {
+	normalized := h.retainBlockedUnmanagedExecutables([]string{executablePath})
+	if len(normalized) == 0 {
+		return "", false
+	}
+	return normalized[0], true
+}
+
+func (h *jobSplitHandler) decrementBlockedUnmanagedExe(executablePath string) {
+	h.releaseBlockedUnmanagedExecutables([]string{executablePath})
+}
+
+func (h *jobSplitHandler) cachedProcessExecutablePath(pid uint32) (string, bool) {
+	now := time.Now()
+	h.unmanagedMu.RLock()
+	entry, ok := h.pidExeCache[pid]
+	h.unmanagedMu.RUnlock()
+	if ok && now.Sub(entry.fetchedAt) < pidExeCacheTTL {
+		return entry.path, entry.path != ""
+	}
+	executablePath, ok := queryProcessExecutablePath(pid)
+	if !ok {
+		return "", false
+	}
+	h.unmanagedMu.Lock()
+	if h.pidExeCache == nil {
+		h.pidExeCache = make(map[uint32]pidExeCacheEntry)
+	}
+	if len(h.pidExeCache) >= pidExeCacheMaxEntries {
+		for cachedPID, cached := range h.pidExeCache {
+			if now.Sub(cached.fetchedAt) >= pidExeCacheTTL {
+				delete(h.pidExeCache, cachedPID)
+			}
+		}
+		if len(h.pidExeCache) >= pidExeCacheMaxEntries {
+			clear(h.pidExeCache)
+		}
+	}
+	h.pidExeCache[pid] = pidExeCacheEntry{path: executablePath, fetchedAt: now}
+	h.unmanagedMu.Unlock()
+	return executablePath, true
+}
+
+func (h *jobSplitHandler) isBlockedUnmanagedPID(pid uint32) bool {
+	if pid == 0 {
+		return false
+	}
+	h.unmanagedMu.RLock()
+	if len(h.blockedUnmanagedExes) == 0 {
+		h.unmanagedMu.RUnlock()
+		return false
+	}
+	h.unmanagedMu.RUnlock()
+	executablePath, ok := h.cachedProcessExecutablePath(pid)
+	if !ok {
+		return false
+	}
+	h.unmanagedMu.RLock()
+	_, blocked := h.blockedUnmanagedExes[executablePath]
+	h.unmanagedMu.RUnlock()
+	return blocked
+}
+
+func (h *jobSplitHandler) logBlockedUnmanagedPID(pid uint32) {
+	if pid == 0 {
+		return
+	}
+	h.blockedLogMu.Lock()
+	if h.blockedLoggedPIDs == nil {
+		h.blockedLoggedPIDs = make(map[uint32]struct{})
+	}
+	if _, ok := h.blockedLoggedPIDs[pid]; ok {
+		h.blockedLogMu.Unlock()
+		return
+	}
+	if len(h.blockedLoggedPIDs) >= pidExeCacheMaxEntries {
+		clear(h.blockedLoggedPIDs)
+	}
+	h.blockedLoggedPIDs[pid] = struct{}{}
+	h.blockedLogMu.Unlock()
+	log.Printf("envara-wintun: dropped traffic from unmanaged process pid=%d matching an attached application", pid)
+}
+
+func resetBlockedTCPConn(conn net.Conn) {
+	if conn == nil {
+		return
+	}
+	if setter, ok := conn.(interface{ SetLinger(seconds int) error }); ok {
+		_ = setter.SetLinger(0)
+	}
+}
+
+func (h *jobSplitHandler) addSession(sessionID string, job windows.Handle, route socksRoute, executablePaths ...string) error {
 	if !validSessionID(sessionID) || job == 0 || !route.valid() {
 		return errors.New("invalid session id, job or route")
 	}
+	blockedCandidates := h.collectSessionBlockedExecutableCandidates(job, executablePaths)
 	h.routeMu.Lock()
 	defer h.routeMu.Unlock()
 	if _, exists := h.sessions[sessionID]; exists {
@@ -139,7 +419,8 @@ func (h *jobSplitHandler) addSession(sessionID string, job windows.Handle, route
 	if err := h.jobs.add(sessionID, job); err != nil {
 		return err
 	}
-	h.sessions[sessionID] = sessionPolicy{route: route}
+	blockedExes := h.retainBlockedUnmanagedExecutables(blockedCandidates)
+	h.sessions[sessionID] = sessionPolicy{route: route, blockedExes: blockedExes}
 	h.startPrune()
 	return nil
 }
@@ -184,13 +465,16 @@ func (h *jobSplitHandler) attachPIDToSession(sessionID string, pid uint32, creat
 // cleanup after a route-conflict sweep still reports a clean result.
 func (h *jobSplitHandler) stopSession(sessionID string) bool {
 	h.routeMu.Lock()
+	var blockedExes []string
 	if policy, ok := h.sessions[sessionID]; ok {
 		policy.blocked = true
 		h.sessions[sessionID] = policy
+		blockedExes = policy.blockedExes
 	}
 	delete(h.sessions, sessionID)
 	h.routeMu.Unlock()
 	h.jobs.terminate(sessionID)
+	h.releaseBlockedUnmanagedExecutables(blockedExes)
 	return true
 }
 
@@ -220,14 +504,17 @@ func (h *jobSplitHandler) sessionStatuses() []sessionStatus {
 // process family. Used on route conflicts, parent loss and daemon shutdown.
 func (h *jobSplitHandler) terminateAllSessions() int {
 	h.routeMu.Lock()
+	var blockedExes []string
 	for id, policy := range h.sessions {
 		policy.blocked = true
 		h.sessions[id] = policy
+		blockedExes = append(blockedExes, policy.blockedExes...)
 		delete(h.sessions, id)
 	}
 	h.routeMu.Unlock()
 	h.stopPrune()
 	terminated := h.jobs.terminateAll()
+	h.releaseBlockedUnmanagedExecutables(blockedExes)
 	return terminated
 }
 
@@ -251,18 +538,18 @@ func (h *jobSplitHandler) classify(network string, source, destination M.Socksad
 	}
 	// Never route our own daemon's sockets back through the TUN.
 	if pid != 0 && pid == h.selfPID {
-		return flowDecision{createdAt: time.Now(), managed: true, blocked: true}, true
+		return flowDecision{createdAt: time.Now(), managed: true, blocked: true, pid: pid}, true
 	}
 	sessionID, managed := h.jobs.isPIDInJobs(pid)
 	if managed {
 		policy, ok := h.matchPolicy(sessionID)
 		if !ok {
 			// The job disappeared between attribution and policy lookup: fail closed.
-			return flowDecision{createdAt: time.Now(), managed: true, blocked: true}, true
+			return flowDecision{createdAt: time.Now(), managed: true, blocked: true, pid: pid}, true
 		}
-		return flowDecision{createdAt: time.Now(), managed: true, blocked: policy.blocked, sessionID: sessionID, route: policy.route}, true
+		return flowDecision{createdAt: time.Now(), managed: true, blocked: policy.blocked, sessionID: sessionID, route: policy.route, pid: pid}, true
 	}
-	return flowDecision{createdAt: time.Now(), managed: false}, true
+	return flowDecision{createdAt: time.Now(), managed: false, pid: pid}, true
 }
 
 func (h *jobSplitHandler) storeDecision(network string, source, destination M.Socksaddr, dec flowDecision) {
@@ -395,6 +682,10 @@ func (h *jobSplitHandler) PrepareConnection(network string, source M.Socksaddr, 
 			return tun.ErrDrop
 		}
 	}
+	if !dec.managed && dec.pid > 0 && h.isBlockedUnmanagedPID(dec.pid) {
+		h.logBlockedUnmanagedPID(dec.pid)
+		return tun.ErrDrop
+	}
 	h.storeDecision(proto, source, destination, dec)
 	return nil
 }
@@ -437,6 +728,12 @@ func (h *jobSplitHandler) NewConnectionEx(ctx context.Context, conn net.Conn, so
 			return
 		}
 		err = h.handleManagedTCP(ctx, conn, destination, dec.route)
+		return
+	}
+	if dec.pid > 0 && h.isBlockedUnmanagedPID(dec.pid) {
+		h.logBlockedUnmanagedPID(dec.pid)
+		resetBlockedTCPConn(conn)
+		err = tun.ErrDrop
 		return
 	}
 	err = h.handleDirectTCP(ctx, conn, destination)
@@ -566,6 +863,11 @@ func (h *jobSplitHandler) NewPacketConnectionEx(ctx context.Context, conn N.Pack
 		}
 	}
 	if dec.managed {
+		err = tun.ErrDrop
+		return
+	}
+	if dec.pid > 0 && h.isBlockedUnmanagedPID(dec.pid) {
+		h.logBlockedUnmanagedPID(dec.pid)
 		err = tun.ErrDrop
 		return
 	}

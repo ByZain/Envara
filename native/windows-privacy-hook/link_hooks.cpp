@@ -204,6 +204,23 @@ std::string BuildLinkRequest(const std::string& url, const EnvaraPrivacyConfig& 
     return request;
 }
 
+std::string BuildProtocolCallbackRequest(const std::string& url, const EnvaraPrivacyConfig& config)
+{
+    const std::string token = BoundedString(config.linkToken, sizeof(config.linkToken));
+    const std::string profileId = BoundedString(config.profileId, sizeof(config.profileId));
+
+    std::string request;
+    request.reserve(token.size() + profileId.size() + url.size() + 64);
+    request += "{\"token\":\"";
+    AppendJsonEscaped(token, request);
+    request += "\",\"kind\":\"protocol-callback\",\"profileId\":\"";
+    AppendJsonEscaped(profileId, request);
+    request += "\",\"url\":\"";
+    AppendJsonEscaped(url, request);
+    request += "\"}\n";
+    return request;
+}
+
 wchar_t LowerWideAscii(wchar_t value)
 {
     if (value >= L'A' && value <= L'Z') {
@@ -303,6 +320,36 @@ bool IsHttpUrl(const wchar_t* file)
 
     return StartsWithIgnoreCaseWide(file, L"http://") ||
         StartsWithIgnoreCaseWide(file, L"https://");
+}
+
+bool IsManagedCallbackUrl(const wchar_t* file)
+{
+    if (!file) {
+        return false;
+    }
+
+    size_t length = 0;
+    while (length <= kMaxLinkUrlLength && file[length] != L'\0') {
+        ++length;
+    }
+    if (length == 0 || length > kMaxLinkUrlLength) {
+        return false;
+    }
+
+    static constexpr const wchar_t* kManagedCallbackPrefixes[] = {
+        L"claude://",
+        L"vscode://",
+        L"vscode-insiders://",
+        L"cursor://",
+        L"notion://",
+        L"obsidian://",
+    };
+    for (const wchar_t* prefix : kManagedCallbackPrefixes) {
+        if (StartsWithIgnoreCaseWide(file, prefix)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool ShouldInterceptLink(
@@ -804,6 +851,33 @@ LinkDecision EvaluateLink(const wchar_t* verb, const wchar_t* file)
     try {
         const std::wstring normalizedVerb = NormalizeShellArgument(verb);
         const std::wstring normalizedFile = NormalizeShellArgument(file);
+
+        if (config.protocolGuardOnly) {
+            if (!IsDefaultOpenVerb(normalizedVerb.c_str()) ||
+                !IsManagedCallbackUrl(normalizedFile.c_str())) {
+                return LinkDecision::PassThrough;
+            }
+
+            if (config.linkPipe[0] != L'\0' && config.linkToken[0] != '\0') {
+                try {
+                    std::string url;
+                    if (WideToUtf8(normalizedFile.c_str(), url)) {
+                        const std::string request =
+                            BuildProtocolCallbackRequest(url, config);
+                        ScopedPipeHandle pipe(OpenLinkPipe(config));
+                        if (pipe.Valid() && WritePipeRequest(pipe.Get(), request)) {
+                            std::string response;
+                            ReadPipeResponseLine(pipe.Get(), response);
+                            pipe.Reset();
+                        }
+                    }
+                } catch (...) {
+                }
+            }
+
+            return LinkDecision::Handled;
+        }
+
         if (!ShouldInterceptLink(config, normalizedVerb.c_str(), normalizedFile.c_str())) {
             return LinkDecision::PassThrough;
         }

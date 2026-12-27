@@ -14,13 +14,18 @@ BOOL WINAPI DllMain(HMODULE hModule, DWORD reason, LPVOID) {
         DisableThreadLibraryCalls(hModule);
         InitEnvaraPrivacyConfig(hModule);
         if (GetEnvaraPrivacyConfig().enabled) {
-            RegisterFingerprintHooks();
-            RegisterLocaleAndIdentityHooks();
-            RegisterSplitDnsHooks();
-            RegisterLinkHooks();
-            RegisterWifiTzAndProcessHooks();
-            RegisterGeoComAndWinRtHooks();
-            InstallAllApiHooks();
+            if (GetEnvaraPrivacyConfig().protocolGuardOnly) {
+                RegisterLinkHooks();
+                InstallAllApiHooks();
+            } else {
+                RegisterFingerprintHooks();
+                RegisterLocaleAndIdentityHooks();
+                RegisterSplitDnsHooks();
+                RegisterLinkHooks();
+                RegisterWifiTzAndProcessHooks();
+                RegisterGeoComAndWinRtHooks();
+                InstallAllApiHooks();
+            }
         }
     }
     return TRUE;
