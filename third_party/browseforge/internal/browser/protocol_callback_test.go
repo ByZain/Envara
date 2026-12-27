@@ -156,3 +156,51 @@ func TestListProtocolCallbacksAfterSeq(t *testing.T) {
 		}
 	}
 }
+
+func TestProtocolCallbackInitScriptIncludesAnchorClickAndSchemes(t *testing.T) {
+	if !strings.Contains(protocolCallbackInitScript, "HTMLAnchorElement.prototype.click") {
+		t.Fatal("expected protocol callback init script to wrap HTMLAnchorElement.prototype.click")
+	}
+	for _, scheme := range []string{"claude", "vscode", "vscode-insiders", "cursor", "notion", "obsidian"} {
+		if !strings.Contains(protocolCallbackInitScript, "\""+scheme+"\"") {
+			t.Fatalf("expected protocol callback init script to include scheme %q", scheme)
+		}
+	}
+}
+
+func TestApplyProtocolHandlerExclusions(t *testing.T) {
+	prefs := map[string]any{
+		"protocol_handler": map[string]any{
+			"allowed": true,
+			"excluded_schemes": map[string]any{
+				"custom-scheme": true,
+				"claude":        false,
+			},
+		},
+		"unrelated": "keep",
+	}
+	applyProtocolHandlerExclusions(prefs)
+
+	if prefs["unrelated"] != "keep" {
+		t.Fatalf("expected unrelated preference to be preserved, got %#v", prefs["unrelated"])
+	}
+	protocolHandler, ok := prefs["protocol_handler"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected protocol_handler object, got %#v", prefs["protocol_handler"])
+	}
+	if protocolHandler["allowed"] != true {
+		t.Fatalf("expected existing protocol_handler keys to be preserved, got %#v", protocolHandler["allowed"])
+	}
+	excludedSchemes, ok := protocolHandler["excluded_schemes"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected excluded_schemes object, got %#v", protocolHandler["excluded_schemes"])
+	}
+	if excludedSchemes["custom-scheme"] != true {
+		t.Fatalf("expected existing excluded schemes to be preserved, got %#v", excludedSchemes["custom-scheme"])
+	}
+	for _, scheme := range []string{"claude", "vscode", "vscode-insiders", "cursor", "notion", "obsidian"} {
+		if value, ok := excludedSchemes[scheme].(bool); !ok || !value {
+			t.Fatalf("expected excluded_schemes[%q] to be true, got %#v", scheme, excludedSchemes[scheme])
+		}
+	}
+}

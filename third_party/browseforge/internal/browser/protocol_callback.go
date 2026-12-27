@@ -24,6 +24,25 @@ var allowedProtocolCallbackSchemes = map[string]struct{}{
 	"obsidian":        {},
 }
 
+func applyProtocolHandlerExclusions(prefs map[string]any) {
+	if prefs == nil {
+		return
+	}
+	protocolHandler, ok := prefs["protocol_handler"].(map[string]any)
+	if !ok || protocolHandler == nil {
+		protocolHandler = map[string]any{}
+	}
+	excludedSchemes, ok := protocolHandler["excluded_schemes"].(map[string]any)
+	if !ok || excludedSchemes == nil {
+		excludedSchemes = map[string]any{}
+	}
+	for scheme := range allowedProtocolCallbackSchemes {
+		excludedSchemes[scheme] = true
+	}
+	protocolHandler["excluded_schemes"] = excludedSchemes
+	prefs["protocol_handler"] = protocolHandler
+}
+
 type ProtocolCallbackEvent struct {
 	Seq        uint64 `json:"seq"`
 	ProfileID  string `json:"profile_id"`
@@ -263,4 +282,16 @@ const protocolCallbackInitScript = `(() => {
 		}
 		return typeof originalOpen === "function" ? originalOpen.call(window, url, ...args) : null;
 	};
+
+	if (typeof HTMLAnchorElement !== "undefined" && HTMLAnchorElement.prototype && typeof HTMLAnchorElement.prototype.click === "function") {
+		const originalAnchorClick = HTMLAnchorElement.prototype.click;
+		HTMLAnchorElement.prototype.click = function() {
+			const href = this.getAttribute("href") || this.href || "";
+			if (schemeFor(href)) {
+				report(href);
+				return;
+			}
+			return originalAnchorClick.call(this);
+		};
+	}
 })();`

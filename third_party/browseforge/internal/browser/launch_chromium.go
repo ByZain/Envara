@@ -234,6 +234,7 @@ func (m *Manager) launchChromium(p *profile.Profile) (*Session, error) {
 			return nil, fmt.Errorf("decode chromium preferences: %w", err)
 		}
 	}
+	applyProtocolHandlerExclusions(prefs)
 	prefs["savefile"] = map[string]any{"default_directory": downloadsDir}
 	prefs["download"] = map[string]any{"default_directory": downloadsDir, "prompt_for_download": false}
 	prefs["webrtc"] = map[string]any{
