@@ -635,6 +635,8 @@ func runSpawnSuspended() int {
 				for {
 					line, err := readProtocolLine(reader)
 					if err != nil {
+						// stdin EOF: parent exited or crashed without sending kill.
+						terminateOwnedProcess(processInfo.Process)
 						return
 					}
 					if line == "" {

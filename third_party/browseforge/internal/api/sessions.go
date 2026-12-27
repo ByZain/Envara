@@ -89,7 +89,7 @@ func browserErrorCode(err error) string {
 
 func (h *handler) listSessions(w http.ResponseWriter, r *http.Request) {
 	sessions := h.mgr.ListSessions()
-	var result []map[string]any
+	result := make([]map[string]any, 0)
 	for _, s := range sessions {
 		result = append(result, map[string]any{
 			"session_id":  s.ID,
@@ -350,7 +350,7 @@ func (h *handler) setCookies(w http.ResponseWriter, r *http.Request) {
 
 func (h *handler) playwrightEndpoint(w http.ResponseWriter, r *http.Request) {
 	sessions := h.mgr.ListSessions()
-	var endpoints []map[string]string
+	endpoints := make([]map[string]string, 0)
 	for _, s := range sessions {
 		if s.ConnectURL != "" {
 			entry := map[string]string{

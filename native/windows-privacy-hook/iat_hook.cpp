@@ -5,6 +5,7 @@
 #define WINVER 0x0A00
 #endif
 #include "iat_hook.h"
+#include "hook_config.h"
 #if defined(_M_X64) || defined(_M_IX86)
 #include <intrin.h>
 #endif
@@ -1139,15 +1140,16 @@ void PatchModuleIatUnsafe(HMODULE module, ImportHook* localHooks)
 void PatchModuleIatSeh(HMODULE module, ImportHook* localHooks)
 {
     __try {
-        if (!ShouldSkipPatchingModule(module)) {
-            PatchModuleIatUnsafe(module, localHooks);
-        }
+        PatchModuleIatUnsafe(module, localHooks);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
 }
 
 void PatchModuleIat(HMODULE module)
 {
+    if (ShouldSkipPatchingModule(module)) {
+        return;
+    }
     AcquireSRWLockExclusive(&g_patchLock);
     ImportHook* localHooks = static_cast<ImportHook*>(
         HeapAlloc(GetProcessHeap(), 0, sizeof(ImportHook) * kMaxHooks));
@@ -1271,6 +1273,18 @@ using EnvaraLdrNotificationCallback =
 using EnvaraLdrRegisterDllNotificationFn =
     LONG (WINAPI *)(ULONG, EnvaraLdrNotificationCallback, PVOID, PVOID*);
 
+bool IsProtocolGuardOnlyMode()
+{
+    return GetEnvaraPrivacyConfig().protocolGuardOnly;
+}
+
+bool IsProtocolGuardMainExePatchModule(const char* moduleName)
+{
+    return EqualsIgnoreCaseAscii(moduleName, "shell32") ||
+        EqualsIgnoreCaseAscii(moduleName, "kernel32") ||
+        EqualsIgnoreCaseAscii(moduleName, "kernelbase");
+}
+
 void CALLBACK DllNotificationCallback(
     ULONG reason,
     const EnvaraLdrDllNotificationData* data,
@@ -1313,7 +1327,8 @@ void CALLBACK DllNotificationCallback(
     ImportHook moduleHooks[1];
     const bool moduleHasHooks = SnapshotImportHooks(moduleName, moduleHooks, 1) > 0;
     HMODULE mainExe = GetModuleHandleW(nullptr);
-    if (moduleHasHooks && mainExe && mainExe != module) {
+    if (moduleHasHooks && mainExe && mainExe != module &&
+        (!IsProtocolGuardOnlyMode() || IsProtocolGuardMainExePatchModule(moduleName))) {
         PatchModuleIat(mainExe);
     }
 }

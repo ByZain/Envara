@@ -260,20 +260,24 @@ func (m *Manager) launchChromium(p *profile.Profile) (*Session, error) {
 	}
 
 	launch := func(launchArgs []string) (playwright.BrowserContext, *SOCKS5Relay, error) {
+		personaEnv := browseForgeChromiumEnv(persona)
+		protocolGuardDLL := ""
+		if runtime.GOOS == "windows" {
+			protocolGuardDLL = os.Getenv("ENVARA_BROWSER_PROTOCOL_GUARD_DLL")
+		}
 		opts := playwright.BrowserTypeLaunchPersistentContextOptions{
 			ExecutablePath:    playwright.String(launchExecutablePath),
 			Headless:          playwright.Bool(false),
 			AcceptDownloads:   playwright.Bool(true),
 			Args:              launchArgs,
 			NoViewport:        playwright.Bool(true),
-			Env:               browseForgeChromiumEnv(persona),
 			ExtraHttpHeaders:  browseForgeChromiumHTTPHeaders(persona),
 			IgnoreDefaultArgs: ignoreArgs,
 		}
-		if runtime.GOOS == "windows" && os.Getenv("ENVARA_BROWSER_PROTOCOL_GUARD_DLL") != "" {
-			// Playwright treats a non-nil Env map as the complete child environment on Windows,
-			// so seed it from the host environment and overlay persona values.
-			envMap := make(map[string]string, len(os.Environ())+8)
+		if len(personaEnv) > 0 || protocolGuardDLL != "" {
+			// Playwright treats a non-nil Env map as the complete child environment.
+			// Always seed from the host environment before overlaying persona and guard values.
+			envMap := make(map[string]string, len(os.Environ())+len(personaEnv)+8)
 			for _, entry := range os.Environ() {
 				key, value, ok := strings.Cut(entry, "=")
 				if !ok || key == "" {
@@ -284,16 +288,18 @@ func (m *Manager) launchChromium(p *profile.Profile) (*Session, error) {
 				}
 				envMap[key] = value
 			}
-			for key, value := range browseForgeChromiumEnv(persona) {
+			for key, value := range personaEnv {
 				if value != "" {
 					envMap[key] = value
 				}
 			}
-			envMap["ENVARA_PROTOCOL_GUARD_ONLY"] = "1"
-			envMap["ENVARA_PROFILE_ID"] = p.ID
-			if linkPipe := os.Getenv("ENVARA_LINK_PIPE"); linkPipe != "" {
-				envMap["ENVARA_LINK_PIPE"] = linkPipe
-				envMap["ENVARA_LINK_TOKEN"] = os.Getenv("ENVARA_LINK_TOKEN")
+			if protocolGuardDLL != "" {
+				envMap["ENVARA_PROTOCOL_GUARD_ONLY"] = "1"
+				envMap["ENVARA_PROFILE_ID"] = p.ID
+				if linkPipe := os.Getenv("ENVARA_LINK_PIPE"); linkPipe != "" {
+					envMap["ENVARA_LINK_PIPE"] = linkPipe
+					envMap["ENVARA_LINK_TOKEN"] = os.Getenv("ENVARA_LINK_TOKEN")
+				}
 			}
 			opts.Env = envMap
 		}

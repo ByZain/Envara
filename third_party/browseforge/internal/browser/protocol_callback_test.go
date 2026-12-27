@@ -3,8 +3,12 @@ package browser
 import (
 	"fmt"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	playwright "github.com/playwright-community/playwright-go"
 )
 
 func TestParseProtocolCallbackURL(t *testing.T) {
@@ -202,5 +206,364 @@ func TestApplyProtocolHandlerExclusions(t *testing.T) {
 		if value, ok := excludedSchemes[scheme].(bool); !ok || !value {
 			t.Fatalf("expected excluded_schemes[%q] to be true, got %#v", scheme, excludedSchemes[scheme])
 		}
+	}
+}
+
+type protocolTestCDP struct {
+	mu          sync.Mutex
+	sends       []string
+	detachCalls atomic.Int32
+	detachStart chan struct{}
+	detachBlock chan struct{}
+	detachDone  chan struct{}
+	detachOnce  sync.Once
+}
+
+func (c *protocolTestCDP) Emit(string, ...any) bool            { return false }
+func (c *protocolTestCDP) ListenerCount(string) int            { return 0 }
+func (c *protocolTestCDP) On(string, any)                      {}
+func (c *protocolTestCDP) Once(string, any)                    {}
+func (c *protocolTestCDP) RemoveListener(string, any)          {}
+func (c *protocolTestCDP) RemoveListeners(string)              {}
+func (c *protocolTestCDP) OnClose(func(playwright.CDPSession)) {}
+func (c *protocolTestCDP) Send(method string, params map[string]any) (any, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.sends = append(c.sends, method)
+	return nil, nil
+}
+func (c *protocolTestCDP) Detach() error {
+	c.detachCalls.Add(1)
+	if c.detachStart != nil {
+		select {
+		case c.detachStart <- struct{}{}:
+		default:
+		}
+	}
+	if c.detachBlock != nil {
+		<-c.detachBlock
+	}
+	if c.detachDone != nil {
+		c.detachOnce.Do(func() { close(c.detachDone) })
+	}
+	return nil
+}
+func (c *protocolTestCDP) sentMethods() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.sends...)
+}
+
+type protocolTestPage struct {
+	playwright.Page
+	closed  atomic.Bool
+	mu      sync.Mutex
+	onClose []func(playwright.Page)
+}
+
+func (p *protocolTestPage) IsClosed() bool { return p.closed.Load() }
+func (p *protocolTestPage) OnClose(fn func(playwright.Page)) {
+	p.mu.Lock()
+	p.onClose = append(p.onClose, fn)
+	p.mu.Unlock()
+}
+func (p *protocolTestPage) closeListenerCount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.onClose)
+}
+func (p *protocolTestPage) closeExternally() {
+	p.closed.Store(true)
+	p.mu.Lock()
+	callbacks := append([]func(playwright.Page){}, p.onClose...)
+	p.mu.Unlock()
+	for _, fn := range callbacks {
+		fn(p)
+	}
+}
+
+type protocolTestContext struct {
+	playwright.BrowserContext
+	mu         sync.Mutex
+	onPage     func(playwright.Page)
+	pages      []playwright.Page
+	newCDP     func(playwright.Page) (playwright.CDPSession, error)
+	newCalls   atomic.Int32
+	cdpEntered chan struct{}
+}
+
+func (c *protocolTestContext) OnClose(func(playwright.BrowserContext)) {}
+func (c *protocolTestContext) Close(...playwright.BrowserContextCloseOptions) error {
+	return nil
+}
+func (c *protocolTestContext) OnPage(fn func(playwright.Page)) {
+	c.mu.Lock()
+	c.onPage = fn
+	c.mu.Unlock()
+}
+func (c *protocolTestContext) pageObserver() func(playwright.Page) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.onPage
+}
+func (c *protocolTestContext) Pages() []playwright.Page {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]playwright.Page(nil), c.pages...)
+}
+func (c *protocolTestContext) setPages(pages ...playwright.Page) {
+	c.mu.Lock()
+	c.pages = pages
+	c.mu.Unlock()
+}
+func (c *protocolTestContext) NewCDPSession(page any) (playwright.CDPSession, error) {
+	c.newCalls.Add(1)
+	if c.cdpEntered != nil {
+		select {
+		case c.cdpEntered <- struct{}{}:
+		default:
+		}
+	}
+	if c.newCDP != nil {
+		if pg, ok := page.(playwright.Page); ok {
+			return c.newCDP(pg)
+		}
+	}
+	return nil, nil
+}
+
+func waitForProtocolSends(t *testing.T, cdp *protocolTestCDP) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		methods := cdp.sentMethods()
+		enabledPage, enabledNetwork := false, false
+		for _, method := range methods {
+			if method == "Page.enable" {
+				enabledPage = true
+			}
+			if method == "Network.enable" {
+				enabledNetwork = true
+			}
+		}
+		if enabledPage && enabledNetwork {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("CDP session not enabled, methods = %v", cdp.sentMethods())
+}
+
+func waitForProtocolDetach(t *testing.T, cdp *protocolTestCDP) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if cdp.detachCalls.Load() == 1 {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("cdp.Detach calls = %d, want 1", cdp.detachCalls.Load())
+}
+
+func TestObserveSessionInitialPagesAttachOffEventThread(t *testing.T) {
+	cdp := &protocolTestCDP{}
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	ctx := &protocolTestContext{
+		cdpEntered: entered,
+		newCDP: func(playwright.Page) (playwright.CDPSession, error) {
+			<-release
+			return cdp, nil
+		},
+	}
+	page := &protocolTestPage{}
+	ctx.setPages(page)
+	session := &Session{ID: "protocol-initial", ProfileID: "profile", Context: ctx}
+	mgr := &Manager{sessions: map[string]*Session{session.ID: session}}
+
+	observed := make(chan struct{})
+	go func() {
+		mgr.observeSession(session)
+		close(observed)
+	}()
+	select {
+	case <-observed:
+	case <-time.After(time.Second):
+		t.Fatal("observeSession blocked on protocol callback attach")
+	}
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("protocol callback attach did not start")
+	}
+
+	close(release)
+	waitForProtocolSends(t, cdp)
+	page.closeExternally()
+	waitForProtocolDetach(t, cdp)
+}
+
+func TestObserveSessionOnPageDoesNotBlockEventThread(t *testing.T) {
+	cdp := &protocolTestCDP{}
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	ctx := &protocolTestContext{
+		cdpEntered: entered,
+		newCDP: func(playwright.Page) (playwright.CDPSession, error) {
+			<-release
+			return cdp, nil
+		},
+	}
+	session := &Session{ID: "protocol-new-tab", ProfileID: "profile", Context: ctx}
+	mgr := &Manager{sessions: map[string]*Session{session.ID: session}}
+	mgr.observeSession(session)
+
+	watch := ctx.pageObserver()
+	if watch == nil {
+		t.Fatal("observeSession did not register OnPage")
+	}
+	page := &protocolTestPage{}
+	dispatched := make(chan struct{})
+	go func() {
+		watch(page)
+		close(dispatched)
+	}()
+	select {
+	case <-dispatched:
+	case <-time.After(time.Second):
+		t.Fatal("Context.OnPage blocked on protocol callback attach")
+	}
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("protocol callback attach did not start")
+	}
+	if got := page.closeListenerCount(); got != 1 {
+		t.Fatalf("new page close observers while attach pending = %d, want 1", got)
+	}
+
+	close(release)
+	waitForProtocolSends(t, cdp)
+	if got := page.closeListenerCount(); got != 2 {
+		t.Fatalf("new page close observers after attach = %d, want 2", got)
+	}
+	page.closeExternally()
+	waitForProtocolDetach(t, cdp)
+}
+
+func TestAttachProtocolCallbackPageSkipsClosedTargets(t *testing.T) {
+	t.Run("closed session", func(t *testing.T) {
+		cdp := &protocolTestCDP{}
+		ctx := &protocolTestContext{
+			newCDP: func(playwright.Page) (playwright.CDPSession, error) { return cdp, nil },
+		}
+		session := &Session{ID: "protocol-closed-session", ProfileID: "profile", Context: ctx}
+		session.closed.Store(true)
+		page := &protocolTestPage{}
+		mgr := &Manager{sessions: map[string]*Session{session.ID: session}}
+
+		mgr.attachProtocolCallbackPage(session, page)
+
+		if got := ctx.newCalls.Load(); got != 0 {
+			t.Fatalf("NewCDPSession calls = %d, want 0", got)
+		}
+		if got := page.closeListenerCount(); got != 0 {
+			t.Fatalf("page close observers = %d, want 0", got)
+		}
+	})
+
+	t.Run("closed page", func(t *testing.T) {
+		cdp := &protocolTestCDP{}
+		ctx := &protocolTestContext{
+			newCDP: func(playwright.Page) (playwright.CDPSession, error) { return cdp, nil },
+		}
+		session := &Session{ID: "protocol-closed-page", ProfileID: "profile", Context: ctx}
+		page := &protocolTestPage{}
+		page.closed.Store(true)
+		mgr := &Manager{sessions: map[string]*Session{session.ID: session}}
+
+		mgr.attachProtocolCallbackPage(session, page)
+
+		if got := ctx.newCalls.Load(); got != 0 {
+			t.Fatalf("NewCDPSession calls = %d, want 0", got)
+		}
+		if got := page.closeListenerCount(); got != 0 {
+			t.Fatalf("page close observers = %d, want 0", got)
+		}
+	})
+
+	t.Run("page closes while NewCDPSession is in flight", func(t *testing.T) {
+		cdp := &protocolTestCDP{}
+		page := &protocolTestPage{}
+		ctx := &protocolTestContext{
+			newCDP: func(playwright.Page) (playwright.CDPSession, error) {
+				page.closed.Store(true)
+				return cdp, nil
+			},
+		}
+		session := &Session{ID: "protocol-race", ProfileID: "profile", Context: ctx}
+		mgr := &Manager{sessions: map[string]*Session{session.ID: session}}
+
+		mgr.attachProtocolCallbackPage(session, page)
+
+		if got := cdp.detachCalls.Load(); got != 1 {
+			t.Fatalf("cdp.Detach calls = %d, want 1", got)
+		}
+		if methods := cdp.sentMethods(); len(methods) != 0 {
+			t.Fatalf("unexpected CDP sends after page closed: %v", methods)
+		}
+		if got := page.closeListenerCount(); got != 0 {
+			t.Fatalf("page close observers = %d, want 0", got)
+		}
+	})
+}
+
+func TestAttachProtocolCallbackPageDetachesOnCloseWithoutBlocking(t *testing.T) {
+	cdp := &protocolTestCDP{
+		detachStart: make(chan struct{}, 1),
+		detachBlock: make(chan struct{}),
+		detachDone:  make(chan struct{}),
+	}
+	ctx := &protocolTestContext{
+		newCDP: func(playwright.Page) (playwright.CDPSession, error) { return cdp, nil },
+	}
+	session := &Session{ID: "protocol-detach", ProfileID: "profile", Context: ctx}
+	page := &protocolTestPage{}
+	mgr := &Manager{sessions: map[string]*Session{session.ID: session}}
+
+	mgr.attachProtocolCallbackPage(session, page)
+	waitForProtocolSends(t, cdp)
+	if got := page.closeListenerCount(); got != 1 {
+		t.Fatalf("page close observers = %d, want 1", got)
+	}
+
+	closed := make(chan struct{})
+	go func() {
+		page.closeExternally()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		t.Fatal("page close callback blocked on cdp.Detach")
+	}
+	select {
+	case <-cdp.detachStart:
+	case <-time.After(time.Second):
+		t.Fatal("cdp.Detach was not invoked after page close")
+	}
+	if got := cdp.detachCalls.Load(); got != 1 {
+		t.Fatalf("cdp.Detach calls before release = %d, want 1", got)
+	}
+
+	close(cdp.detachBlock)
+	select {
+	case <-cdp.detachDone:
+	case <-time.After(time.Second):
+		t.Fatal("cdp.Detach did not finish after release")
+	}
+	if got := cdp.detachCalls.Load(); got != 1 {
+		t.Fatalf("cdp.Detach calls = %d, want 1", got)
 	}
 }

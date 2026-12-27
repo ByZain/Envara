@@ -1097,7 +1097,7 @@ export class BrowseForgeService {
       this.assertNetworkRevision(revision);
       const [workspace, remote] = await Promise.all([this.store.read(), this.remote()]);
       const selected = this.proxies(workspace, remote).filter(proxy => !excluded.has(proxy.id) && !supervised(proxy.id) &&
-        (retry ? this.networkRecoveryFailures.has(proxy.id) : this.checkedProxyIds.has(proxy.id) || this.proxyWires.has(proxy.id)));
+        (retry ? this.networkRecoveryFailures.has(proxy.id) : this.checkedProxyIds.has(proxy.id) || (this.proxyWires.has(proxy.id) && !savedNetworkFromProxyLocation(proxy.location))));
       let ok = core?.ok !== false;
       // Keep background verification bounded when many nodes are saved. Only
       // previously used or measured nodes are contacted, through their own route.
@@ -1174,21 +1174,23 @@ export class BrowseForgeService {
       const listed = this.proxies(workspace, remote).find((proxy) => sameProxy(proxy, effective.proxy));
       if (listed) effective.proxy = { ...effective.proxy, id: listed.id, protocol: listed.protocol };
     }
-    if (effective.proxy?.id) this.checkedProxyIds.add(effective.proxy.id);
     if (profile.managed_proxy_required && effective.proxy?.protocol !== 'anytls') throw error('托管网络出口绑定缺失，请重新选择 AnyTLS 节点后再启动。', 'MANAGED_PROXY_BINDING_MISSING');
     if (effective.proxy?.protocol === 'anytls' && !profile.managed_proxy_required) { await this.request('PUT', `/api/profiles/${encoded(profileId)}`, { managed_proxy_required: true }); profile.managed_proxy_required = true; }
     const revision = this.managedProxyRevisions.get(effective.proxy?.id) ?? 0;
     const { wire, managed } = await this.prepareProxy(effective.proxy, { requireManagedRoute });
     const signature = this.contextSignature(profile, effective);
     const policy = this.contextPolicy(profile, effective, workspace);
+    let usedSavedLocation = false;
     let network;
     if (force) network = await this.networkProbe.probe(wire, { force: true });
     else {
       const cached = wire ? this.networkProbe.peek?.(wire) : null;
       const live = cached?.ok === true && !cached.stale ? cached : null;
       const saved = live ? null : savedNetworkFromProxyLocation(effective.proxy?.location);
+      usedSavedLocation = !live && saved != null;
       network = live ?? saved ?? await this.networkProbe.probe(wire, { force: false });
     }
+    if (effective.proxy?.id && (force || !usedSavedLocation)) this.checkedProxyIds.add(effective.proxy.id);
     this.assertNetworkRevision(networkRevision);
     if (managed && revision !== (this.managedProxyRevisions.get(effective.proxy.id) ?? 0)) throw error('代理网络内核在检测期间中断，请重试。', 'PROXY_CORE_STOPPED');
     const previous = this.workspaceContexts.get(profileId);

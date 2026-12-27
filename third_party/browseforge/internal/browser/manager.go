@@ -297,7 +297,7 @@ func (m *Manager) observeSession(session *Session) {
 		go m.removeClosedSession(session)
 	})
 	watchPage := func(page playwright.Page) {
-		m.attachProtocolCallbackPage(session, page)
+		go m.attachProtocolCallbackPage(session, page)
 		page.OnClose(func(playwright.Page) {
 			go m.handlePageClose(session)
 		})

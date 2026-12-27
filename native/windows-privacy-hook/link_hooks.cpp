@@ -19,7 +19,7 @@
 
 namespace {
 
-constexpr size_t kMaxLinkUrlLength = 4096;
+constexpr size_t kMaxLinkUrlLength = 32768;
 constexpr size_t kMaxLinkReplyBytes = 4096;
 
 using ShellExecuteAFn = HINSTANCE (WINAPI *)(
@@ -252,8 +252,11 @@ bool IsWideSpace(wchar_t value)
 // Chromium and Electron wrap lpFile in double quotes (for example
 // L"\"https://example.com/\""). Strip surrounding whitespace and matching
 // quote pairs before classifying the target so quoted URLs are intercepted.
-std::wstring NormalizeShellArgument(const wchar_t* value)
+std::wstring NormalizeShellArgument(const wchar_t* value, bool* truncated = nullptr)
 {
+    if (truncated) {
+        *truncated = false;
+    }
     if (!value) {
         return std::wstring();
     }
@@ -263,8 +266,16 @@ std::wstring NormalizeShellArgument(const wchar_t* value)
     while (length <= kMaxArgumentScan && value[length] != L'\0') {
         ++length;
     }
-    if (length == 0 || length > kMaxArgumentScan) {
+    if (length == 0) {
         return std::wstring();
+    }
+
+    const bool wasTruncated = length > kMaxArgumentScan;
+    if (wasTruncated) {
+        if (truncated) {
+            *truncated = true;
+        }
+        length = kMaxArgumentScan;
     }
 
     const wchar_t* start = value;
@@ -272,17 +283,26 @@ std::wstring NormalizeShellArgument(const wchar_t* value)
     while (start < end && IsWideSpace(*start)) {
         ++start;
     }
-    while (end > start && IsWideSpace(*(end - 1))) {
-        --end;
-    }
-    while (end - start >= 2 && *start == L'"' && *(end - 1) == L'"') {
-        ++start;
-        --end;
-        while (start < end && IsWideSpace(*start)) {
+    if (wasTruncated) {
+        while (start < end && *start == L'"') {
             ++start;
+            while (start < end && IsWideSpace(*start)) {
+                ++start;
+            }
         }
+    } else {
         while (end > start && IsWideSpace(*(end - 1))) {
             --end;
+        }
+        while (end - start >= 2 && *start == L'"' && *(end - 1) == L'"') {
+            ++start;
+            --end;
+            while (start < end && IsWideSpace(*start)) {
+                ++start;
+            }
+            while (end > start && IsWideSpace(*(end - 1))) {
+                --end;
+            }
         }
     }
 
@@ -304,7 +324,13 @@ bool IsDefaultOpenVerb(const wchar_t* verb)
     return verb[4] == L'\0';
 }
 
-bool IsHttpUrl(const wchar_t* file)
+enum class LinkUrlStatus {
+    Unsupported,
+    Supported,
+    TooLong,
+};
+
+bool IsWithinLinkUrlLength(const wchar_t* file)
 {
     if (!file) {
         return false;
@@ -314,26 +340,26 @@ bool IsHttpUrl(const wchar_t* file)
     while (length <= kMaxLinkUrlLength && file[length] != L'\0') {
         ++length;
     }
-    if (length == 0 || length > kMaxLinkUrlLength) {
-        return false;
-    }
-
-    return StartsWithIgnoreCaseWide(file, L"http://") ||
-        StartsWithIgnoreCaseWide(file, L"https://");
+    return length > 0 && length <= kMaxLinkUrlLength;
 }
 
-bool IsManagedCallbackUrl(const wchar_t* file)
+LinkUrlStatus ClassifyHttpUrl(const wchar_t* file, bool truncated = false)
+{
+    if (!file ||
+        (!StartsWithIgnoreCaseWide(file, L"http://") &&
+         !StartsWithIgnoreCaseWide(file, L"https://"))) {
+        return LinkUrlStatus::Unsupported;
+    }
+    if (truncated || !IsWithinLinkUrlLength(file)) {
+        return LinkUrlStatus::TooLong;
+    }
+    return LinkUrlStatus::Supported;
+}
+
+LinkUrlStatus ClassifyManagedCallbackUrl(const wchar_t* file, bool truncated = false)
 {
     if (!file) {
-        return false;
-    }
-
-    size_t length = 0;
-    while (length <= kMaxLinkUrlLength && file[length] != L'\0') {
-        ++length;
-    }
-    if (length == 0 || length > kMaxLinkUrlLength) {
-        return false;
+        return LinkUrlStatus::Unsupported;
     }
 
     static constexpr const wchar_t* kManagedCallbackPrefixes[] = {
@@ -344,12 +370,20 @@ bool IsManagedCallbackUrl(const wchar_t* file)
         L"notion://",
         L"obsidian://",
     };
+    bool matchesPrefix = false;
     for (const wchar_t* prefix : kManagedCallbackPrefixes) {
         if (StartsWithIgnoreCaseWide(file, prefix)) {
-            return true;
+            matchesPrefix = true;
+            break;
         }
     }
-    return false;
+    if (!matchesPrefix) {
+        return LinkUrlStatus::Unsupported;
+    }
+    if (truncated || !IsWithinLinkUrlLength(file)) {
+        return LinkUrlStatus::TooLong;
+    }
+    return LinkUrlStatus::Supported;
 }
 
 bool ShouldInterceptLink(
@@ -360,7 +394,7 @@ bool ShouldInterceptLink(
     return config.linkPipe[0] != L'\0' &&
         config.linkToken[0] != '\0' &&
         IsDefaultOpenVerb(verb) &&
-        IsHttpUrl(file);
+        ClassifyHttpUrl(file) == LinkUrlStatus::Supported;
 }
 
 bool WideToUtf8(const wchar_t* value, std::string& output)
@@ -850,11 +884,20 @@ LinkDecision EvaluateLink(const wchar_t* verb, const wchar_t* file)
 
     try {
         const std::wstring normalizedVerb = NormalizeShellArgument(verb);
-        const std::wstring normalizedFile = NormalizeShellArgument(file);
+        bool fileTruncated = false;
+        const std::wstring normalizedFile = NormalizeShellArgument(file, &fileTruncated);
+        const bool defaultOpenVerb = IsDefaultOpenVerb(normalizedVerb.c_str());
 
         if (config.protocolGuardOnly) {
-            if (!IsDefaultOpenVerb(normalizedVerb.c_str()) ||
-                !IsManagedCallbackUrl(normalizedFile.c_str())) {
+            if (!defaultOpenVerb) {
+                return LinkDecision::PassThrough;
+            }
+            const LinkUrlStatus managedCallback =
+                ClassifyManagedCallbackUrl(normalizedFile.c_str(), fileTruncated);
+            if (managedCallback == LinkUrlStatus::TooLong) {
+                return LinkDecision::FailClosed;
+            }
+            if (managedCallback != LinkUrlStatus::Supported) {
                 return LinkDecision::PassThrough;
             }
 
@@ -876,6 +919,11 @@ LinkDecision EvaluateLink(const wchar_t* verb, const wchar_t* file)
             }
 
             return LinkDecision::Handled;
+        }
+
+        if (defaultOpenVerb &&
+            ClassifyHttpUrl(normalizedFile.c_str(), fileTruncated) == LinkUrlStatus::TooLong) {
+            return LinkDecision::FailClosed;
         }
 
         if (!ShouldInterceptLink(config, normalizedVerb.c_str(), normalizedFile.c_str())) {

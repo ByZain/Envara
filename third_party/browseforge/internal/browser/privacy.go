@@ -347,7 +347,12 @@ func denyChromiumLocation(ctx playwright.BrowserContext, page playwright.Page) e
 	}
 	// Detaching resets Chrome's permission overrides. Own this session for the
 	// entire page lifetime, rather than accidentally restoring OS permissions.
-	page.OnClose(func(playwright.Page) { cdp.Detach() })
+	page.OnClose(func(playwright.Page) {
+		go func() {
+			defer func() { _ = recover() }()
+			_ = cdp.Detach()
+		}()
+	})
 	return err
 }
 

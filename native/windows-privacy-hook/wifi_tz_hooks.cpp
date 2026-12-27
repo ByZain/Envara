@@ -100,7 +100,10 @@ bool ReadRegistryString(HKEY key, const wchar_t* valueName, wchar_t* output, siz
     DWORD type = 0;
     LONG status = RegQueryValueExW(
         key, valueName, nullptr, &type, reinterpret_cast<LPBYTE>(buffer), &byteCount);
-    if (status != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ) || byteCount == 0) {
+    if (status != ERROR_SUCCESS ||
+        (type != REG_SZ && type != REG_EXPAND_SZ) ||
+        byteCount < sizeof(wchar_t) ||
+        (byteCount % sizeof(wchar_t)) != 0) {
         return false;
     }
 
@@ -109,7 +112,9 @@ bool ReadRegistryString(HKEY key, const wchar_t* valueName, wchar_t* output, siz
     if (charCount > bufferCount) {
         charCount = bufferCount;
     }
-    buffer[charCount - 1] = L'\0';
+    if (charCount > 0) {
+        buffer[charCount - 1] = L'\0';
+    }
     CopyWide(output, outputCount, buffer);
     return output[0] != L'\0';
 }

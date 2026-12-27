@@ -182,16 +182,23 @@ func (m *Manager) attachProtocolCallbackPage(session *Session, page playwright.P
 	if m == nil || session == nil || session.Context == nil || page == nil || session.RuntimeID == "camoufox" {
 		return
 	}
+	if session.closed.Load() || page.IsClosed() {
+		return
+	}
 	cdp, err := session.Context.NewCDPSession(page)
 	if err != nil || cdp == nil {
 		return
 	}
-	page.OnClose(func(playwright.Page) {
+	if page.IsClosed() {
 		_ = cdp.Detach()
+		return
+	}
+	page.OnClose(func(playwright.Page) {
+		go func() {
+			defer func() { _ = recover() }()
+			_ = cdp.Detach()
+		}()
 	})
-	_, _ = cdp.Send("Page.enable", nil)
-	_, _ = cdp.Send("Network.enable", nil)
-
 	report := func(ev any, keys ...string) {
 		params, ok := ev.(map[string]any)
 		if !ok || params == nil {
@@ -228,6 +235,9 @@ func (m *Manager) attachProtocolCallbackPage(session *Session, page playwright.P
 	cdp.On("Network.responseReceivedExtraInfo", func(params any) {
 		report(params, "headers.location", "headers.Location")
 	})
+
+	_, _ = cdp.Send("Page.enable", nil)
+	_, _ = cdp.Send("Network.enable", nil)
 }
 
 const protocolCallbackInitScript = `(() => {

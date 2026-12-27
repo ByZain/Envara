@@ -129,7 +129,7 @@ func (m *directRuleMatcher) update(cfg directRulesConfig) error {
 	if cfg.ChinaEnabled && strings.TrimSpace(cfg.ChinaRulesPath) != "" {
 		if data, err := os.ReadFile(cfg.ChinaRulesPath); err == nil {
 			var doc chinaRulesFile
-			if json.Unmarshal(data, &doc) == nil {
+			if json.Unmarshal(data, &doc) == nil && doc.Enabled {
 				for _, cidr := range doc.IPv4Cidrs {
 					if p, err := netip.ParsePrefix(strings.TrimSpace(cidr)); err == nil {
 						if r, ok := prefixToRange(p); ok {

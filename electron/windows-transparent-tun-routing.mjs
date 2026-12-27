@@ -955,46 +955,73 @@ export class WindowsTransparentTunRouting {
     const execute = async () => {
       let spawner = null;
       let attached = false;
+      const abortStart = () => {
+        if (!this.closing && !run.stopRequested) return null;
+        try { spawner?.kill?.(); } catch {}
+        try { spawner?.close?.(); } catch {}
+        state.active = false;
+        state.phase = 'cleaned';
+        state.cleanupComplete = true;
+        state.cleanupUncertain = false;
+        state.cleanupRetryable = false;
+        state.lifecyclePassed = !state.errorCode;
+        this.emitEvent(state, 'cleaned');
+        return structuredClone(state);
+      };
       try {
         this.emitEvent(state, 'verifying');
+        let aborted = abortStart();
+        if (aborted) return aborted;
         const availability = await this.controlledNotionTrialAvailability();
         if (!availability.controlledNotionTrialAvailable) throw fail(availability.errorCode ?? 'APPLICATION_ROUTING_UNAVAILABLE');
+        aborted = abortStart(); if (aborted) return aborted;
 
         const local = await this.inspectApplication(application.path, { platform: 'win32' });
         if (local.identity !== application.identity || local.executablePath !== application.executablePath) {
           throw fail('APPLICATION_APP_IDENTITY_REFUSED');
         }
+        aborted = abortStart(); if (aborted) return aborted;
         const compatibility = await this.inspectCompatibility(local, { platform: 'win32' });
         if (!compatibility?.supported) throw fail('APPLICATION_APP_IDENTITY_REFUSED');
+        aborted = abortStart(); if (aborted) return aborted;
 
         const alreadyRunning = await detectExistingWindowsInstance({ executablePath: local.executablePath, run: this.exec });
         if (alreadyRunning) throw fail('APPLICATION_ORIGINAL_RUNNING', '检测到该软件已在境舱外运行，请先完全退出原实例后再从境舱启动。');
 
+        aborted = abortStart(); if (aborted) return aborted;
         const tunConflict = await this.detectCompetingTunVpn();
         if (tunConflict?.detected) {
           const detail = tunConflict.interface ? `（${tunConflict.interface}${tunConflict.destination ? ` · ${tunConflict.destination}` : ''}）` : '';
           throw fail('APPLICATION_TUN_CONFLICT', `检测到其他全局 TUN VPN${detail}正在接管公网路由，可能与境舱透明隧道冲突并导致真实 IP 泄漏。请先关闭其他全局 TUN VPN 后重试。`);
         }
 
+        aborted = abortStart(); if (aborted) return aborted;
         if (typeof this.afterHousekeeping === 'function') {
           await this.afterHousekeeping({ applicationId: application.id });
         }
 
+        aborted = abortStart(); if (aborted) return aborted;
         try { await this.verifyUpstream(route); } catch { throw fail('APPLICATION_PROXY_UNAVAILABLE'); }
+        aborted = abortStart(); if (aborted) return aborted;
 
         const linkPipeCfg = await this.requireWindowsLinkRuntime();
+        aborted = abortStart(); if (aborted) return aborted;
 
         const paths = await prepareWindowsAttachedAppDataPaths({
           dataRoot: this.dataRoot,
           environmentId,
           registrationId,
         });
+        aborted = abortStart(); if (aborted) return aborted;
 
         state.phase = 'authorizing';
         this.emitEvent(state, 'authorizing');
+        aborted = abortStart(); if (aborted) return aborted;
         await this.daemon.ensureConnected();
+        aborted = abortStart(); if (aborted) return aborted;
         if (this.daemon.utun) this.activeUtun = this.daemon.utun;
         await this.syncDirectRules();
+        aborted = abortStart(); if (aborted) return aborted;
 
         state.phase = 'preparing';
         this.emitEvent(state, 'preparing');
@@ -1030,6 +1057,7 @@ export class WindowsTransparentTunRouting {
         run.identity = application.identity;
 
         // 1. Spawn the attached app SUSPENDED under the normal interactive user token.
+        aborted = abortStart(); if (aborted) return aborted;
         spawner = this.spawnSuspendedProcess({
           executablePath: local.executablePath,
           args: launchArgs,
@@ -1043,6 +1071,7 @@ export class WindowsTransparentTunRouting {
 
         // 2. Assign the suspended process to its dedicated Job Object, WFP loopback
         //    fence & SOCKS5 route in the elevated Wintun daemon before resuming.
+        aborted = abortStart(); if (aborted) return aborted;
         const attachRes = await this.daemon.request({
           op: 'attach-session',
           sessionId: runId,
@@ -1176,7 +1205,7 @@ export class WindowsTransparentTunRouting {
         }
       }
     }
-    if (!run || !run.paths || !this.daemon.isAlive()) {
+    if (!run || !run.paths || run.state?.phase !== 'running' || this.closing || run.stopRequested || !this.daemon.isAlive()) {
       throw fail('APPLICATION_NOT_RUNNING', '对应的附加软件当前未在境舱中运行。');
     }
     const linkPipeCfg = await this.requireWindowsLinkRuntime();

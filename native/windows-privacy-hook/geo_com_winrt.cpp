@@ -282,7 +282,6 @@ public:
             AddRef();
             handler->Invoke(static_cast<GeopositionOperation*>(this), WF::AsyncStatus::Completed);
             Release();
-            handler->Release();
         }
         return S_OK;
     }
@@ -392,7 +391,6 @@ public:
             AddRef();
             handler->Invoke(static_cast<AccessOperation*>(this), WF::AsyncStatus::Completed);
             Release();
-            handler->Release();
         }
         return S_OK;
     }
