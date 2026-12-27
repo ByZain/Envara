@@ -18,8 +18,6 @@ namespace {
 using GetLocaleNameFn = int (WINAPI *)(LPWSTR, int);
 using GetLcidFn = LCID (WINAPI *)();
 using GetLangIdFn = LANGID (WINAPI *)();
-using GetKeyboardLayoutListFn = int (WINAPI *)(int, HKL*);
-using GetKeyboardLayoutFn = HKL (WINAPI *)(DWORD);
 using GetKeyboardLayoutNameWFn = BOOL (WINAPI *)(LPWSTR);
 using GetComputerNameWFn = BOOL (WINAPI *)(LPWSTR, LPDWORD);
 using GetComputerNameAFn = BOOL (WINAPI *)(LPSTR, LPDWORD);
@@ -35,8 +33,6 @@ void* g_origGetSystemDefaultLCID = nullptr;
 void* g_origGetUserDefaultUILanguage = nullptr;
 void* g_origGetSystemDefaultUILanguage = nullptr;
 void* g_origGetUserDefaultLangID = nullptr;
-void* g_origGetKeyboardLayoutList = nullptr;
-void* g_origGetKeyboardLayout = nullptr;
 void* g_origGetKeyboardLayoutNameW = nullptr;
 void* g_origGetComputerNameW = nullptr;
 void* g_origGetComputerNameA = nullptr;
@@ -159,14 +155,6 @@ int WriteLocaleName(
     }
     output[length] = L'\0';
     return static_cast<int>(required);
-}
-
-HKL BuildConfiguredKeyboardLayout(const EnvaraPrivacyConfig& config)
-{
-    const LANGID langId = LANGIDFROMLCID(FakeLcidFromLocale(config.locale));
-    const std::uintptr_t value =
-        (static_cast<std::uintptr_t>(langId) << 16) | static_cast<std::uintptr_t>(langId);
-    return reinterpret_cast<HKL>(value);
 }
 
 void FormatKeyboardLayoutName(LANGID langId, LPWSTR output)
@@ -438,41 +426,6 @@ LANGID WINAPI HookGetUserDefaultLangID()
     return 0;
 }
 
-int WINAPI HookGetKeyboardLayoutList(int nBuff, HKL* lpList)
-{
-    const EnvaraPrivacyConfig& config = GetEnvaraPrivacyConfig();
-    if (config.locale[0] != L'\0') {
-        if (nBuff <= 0 || !lpList) {
-            return 1;
-        }
-        lpList[0] = BuildConfiguredKeyboardLayout(config);
-        return 1;
-    }
-
-    GetKeyboardLayoutListFn original =
-        VoidToFunction<GetKeyboardLayoutListFn>(g_origGetKeyboardLayoutList);
-    if (original) {
-        return original(nBuff, lpList);
-    }
-    SetLastError(ERROR_PROC_NOT_FOUND);
-    return 0;
-}
-
-HKL WINAPI HookGetKeyboardLayout(DWORD idThread)
-{
-    const EnvaraPrivacyConfig& config = GetEnvaraPrivacyConfig();
-    if (config.locale[0] != L'\0') {
-        return BuildConfiguredKeyboardLayout(config);
-    }
-
-    GetKeyboardLayoutFn original = VoidToFunction<GetKeyboardLayoutFn>(g_origGetKeyboardLayout);
-    if (original) {
-        return original(idThread);
-    }
-    SetLastError(ERROR_PROC_NOT_FOUND);
-    return nullptr;
-}
-
 BOOL WINAPI HookGetKeyboardLayoutNameW(LPWSTR pwszKLID)
 {
     const EnvaraPrivacyConfig& config = GetEnvaraPrivacyConfig();
@@ -685,16 +638,6 @@ void RegisterLocaleAndIdentityHooks()
             &g_origGetUserDefaultLangID);
     }
 
-    RegisterApiHook(
-        "user32.dll",
-        "GetKeyboardLayoutList",
-        FunctionToVoid(&HookGetKeyboardLayoutList),
-        &g_origGetKeyboardLayoutList);
-    RegisterApiHook(
-        "user32.dll",
-        "GetKeyboardLayout",
-        FunctionToVoid(&HookGetKeyboardLayout),
-        &g_origGetKeyboardLayout);
     RegisterApiHook(
         "user32.dll",
         "GetKeyboardLayoutNameW",

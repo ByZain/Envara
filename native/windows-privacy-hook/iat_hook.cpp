@@ -830,19 +830,37 @@ bool ShouldSkipPatchingModule(HMODULE module)
     if (!module || module == GetSelfModule()) {
         return true;
     }
+
+    char path[512];
+    DWORD pathLength = GetModuleFileNameA(module, path, static_cast<DWORD>(sizeof(path)));
+    if (pathLength > 0 && pathLength < sizeof(path)) {
+        for (DWORD index = 0; index < pathLength; ++index) {
+            path[index] = LowerAscii(path[index]);
+        }
+        path[pathLength] = '\0';
+        if ((pathLength >= 4 && strcmp(path + pathLength - 4, ".ime") == 0) ||
+            strstr(path, "\\ime\\") != nullptr ||
+            strstr(path, "/ime/") != nullptr) {
+            return true;
+        }
+    }
+
     char baseName[kMaxModuleName];
     if (!GetModuleNormalizedBaseNameA(module, baseName, sizeof(baseName))) {
         return false;
     }
-    // Never patch low-level Windows loader / CRT / RPC internals: our own hooks
-    // call into them, so patching their internal IATs causes re-entrant loops or
-    // loader-lock faults.
+    // Never patch low-level Windows loader / CRT / RPC / IME / TSF internals:
+    // our own hooks call into them, so patching their internal IATs causes
+    // re-entrant loops, loader-lock faults or IME crashes.
     static const char* const kSkip[] = {
         "ntdll", "kernel32", "kernelbase", "sechost", "rpcrt4",
         "ucrtbase", "ucrtbased", "msvcrt", "vcruntime140", "vcruntime140_1",
         "msvcp140", "bcrypt", "bcryptprimitives", "cryptbase", "sspicli",
         "advapi32", "combase", "ole32", "ws2_32", "iphlpapi", "wlanapi",
         "user32", "win32u", "gdi32", "gdi32full",
+        "msctf", "msctfp", "imm32", "textinputframework", "inputhost",
+        "coremessaging", "coreuicomponents", "tiptsf", "ctfmon",
+        "chsime", "chtsk", "imjp", "imkr", "sogoupy", "wetype", "qqpy", "baidupy",
     };
     for (size_t i = 0; i < sizeof(kSkip) / sizeof(kSkip[0]); ++i) {
         if (strcmp(baseName, kSkip[i]) == 0) {
