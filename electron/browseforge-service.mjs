@@ -125,6 +125,18 @@ function manualTimezone(value) {
   try { return new Intl.DateTimeFormat('en', { timeZone: value }).resolvedOptions().timeZone; }
   catch { throw error('手动时区无效，请检查环境或旧指纹中的时区配置。', 'INVALID_MANUAL_TIMEZONE'); }
 }
+export function savedNetworkFromProxyLocation(location) {
+  if (!location || location.confirmed !== true) return null;
+  const ip = typeof location.egressIP === 'string' && location.egressIP.trim() ? location.egressIP.trim() : null;
+  const timezone = location.timezone || location.egressTimezone || null;
+  const countryCode = typeof location.countryCode === 'string' && location.countryCode.trim() ? location.countryCode.trim().toUpperCase() : null;
+  if (!ip || !timezone) return null;
+  return { ok: true, ip, country: location.label || countryCode || null, countryCode, timezone,
+    latitude: Number.isFinite(location.latitude) ? location.latitude : null,
+    longitude: Number.isFinite(location.longitude) ? location.longitude : null,
+    accuracy: Number.isFinite(location.accuracy) ? location.accuracy : 50000,
+    checkedAt: location.confirmedAt || location.detectedAt || null, source: 'saved-config', stale: false };
+}
 async function dataSize(directory) {
   try {
     let size = 0;
@@ -246,7 +258,7 @@ export class BrowseForgeService {
     };
     for (const profile of remote.profiles) if (profile.proxy && !result.some((proxy) => sameProxy(proxy, profile.proxy)) && !isBoundProjection(profile.proxy, workspace.profiles.find((item) => item.id === profile.id)?.proxyId)) result.push({ id: `inline_${profile.id}`, name: `${profile.name} · 配置内代理`, ...proxyConfig(profile.proxy), source: 'profile', profileId: profile.id });
     for (const group of remote.groups) if (group.proxy && !result.some((proxy) => sameProxy(proxy, group.proxy)) && !isBoundProjection(group.proxy, workspace.groups?.find((item) => item.name === group.name)?.proxyId)) result.push({ id: `group_${Buffer.from(group.name).toString('hex').slice(0, 70)}`, name: `${group.name} · 分组代理`, ...proxyConfig(group.proxy), source: 'group', groupName: group.name });
-    return result.map((proxy) => { const network = networkFor(proxy); return { ...proxy, network,
+    return result.map((proxy) => { const network = networkFor(proxy) ?? savedNetworkFromProxyLocation(proxy.location); return { ...proxy, network,
       lastNetwork: network?.ok === true ? null : this.lastNetworks?.get(proxy.id) ? structuredClone(this.lastNetworks.get(proxy.id)) : null,
       compatibility: this.options?.proxyCore?.compatibilitySnapshot?.(proxy.id) ?? null,
       runtime: runtimeFor(proxy) }; });
@@ -566,7 +578,7 @@ export class BrowseForgeService {
     const { profile } = reservation, profileId = profile.id;
     this.changed();
     try {
-      const context = await this.resolveWorkspaceContext(profileId, { remote: reservation.remote, force: true });
+      const context = await this.resolveWorkspaceContext(profileId, { remote: reservation.remote, force: false });
       const session = unwrap(await this.request('POST', '/api/sessions', { profile_id: profileId, launch_overrides: { timezone: context.timezone, ...(context.locale ? { locale: context.locale } : {}), ...(context.network?.ok === true && context.network.countryCode ? { country_code: context.network.countryCode } : {}), privacy: context.privacy, geolocation: context.geolocation, ...(context.managedProxy ? { proxy: upstreamProxy(context.proxy) } : {}) } }, { timeoutMs: 180000 }));
       const launchValues = { timezone: context.timezone ?? null, locale: context.locale ?? null, network: { ip: context.network?.ip ?? null } };
       context.launch = structuredClone(launchValues);
@@ -961,7 +973,7 @@ export class BrowseForgeService {
     const lastMeasuredAt = retained?.lastMeasuredAt ?? (retainedSuccess ? retained.network.checkedAt ?? null : null);
     const base = { signature, managedProxyId: managedProxyId ?? null, selectedLocation, privacy, proxied: !!effective.proxy };
     let verificationError = null;
-    if (selectedLocation) { try { assertNetworkLocationMatchesEgress(selectedLocation, network); } catch (value) { verificationError = value; } }
+    if (selectedLocation) { try { assertNetworkLocationMatchesEgress(selectedLocation, network?.source === 'saved-config' ? { ...network, scope: 'egress' } : network); } catch (value) { verificationError = value; } }
     if (verificationError || !network?.ok) {
       const networkLastError = verificationError?.message ?? network?.message ?? '网络出口检测失败。';
       const hostTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
@@ -1035,7 +1047,7 @@ export class BrowseForgeService {
       if (!current()) return;
       const proxies = this.proxies(workspace, remote);
       const ids = this.usedProxyIds(workspace, remote, proxies);
-      const selected = proxies.filter(proxy => ids.has(proxy.id) && (!proxy.network || proxy.network.stale));
+      const selected = proxies.filter(proxy => ids.has(proxy.id) && !savedNetworkFromProxyLocation(proxy.location) && (!proxy.network || proxy.network.stale));
       let cursor = 0;
       await Promise.all(Array.from({ length: Math.min(3, selected.length) }, async () => {
         while (current() && cursor < selected.length) {
@@ -1169,7 +1181,14 @@ export class BrowseForgeService {
     const { wire, managed } = await this.prepareProxy(effective.proxy, { requireManagedRoute });
     const signature = this.contextSignature(profile, effective);
     const policy = this.contextPolicy(profile, effective, workspace);
-    const network = await this.networkProbe.probe(wire, { force: force || !!policy.selectedLocation });
+    let network;
+    if (force) network = await this.networkProbe.probe(wire, { force: true });
+    else {
+      const cached = wire ? this.networkProbe.peek?.(wire) : null;
+      const live = cached?.ok === true && !cached.stale ? cached : null;
+      const saved = live ? null : savedNetworkFromProxyLocation(effective.proxy?.location);
+      network = live ?? saved ?? await this.networkProbe.probe(wire, { force: false });
+    }
     this.assertNetworkRevision(networkRevision);
     if (managed && revision !== (this.managedProxyRevisions.get(effective.proxy.id) ?? 0)) throw error('代理网络内核在检测期间中断，请重试。', 'PROXY_CORE_STOPPED');
     const previous = this.workspaceContexts.get(profileId);

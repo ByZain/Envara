@@ -105,6 +105,9 @@ let windowsAppLinkPipe = null;
 let protocolCallbackTimer = null;
 let lastProtocolCallbackSeq = 0;
 let protocolCallbackInFlight = false;
+const PROTOCOL_CALLBACK_DEDUP_MS = 3000;
+const PROTOCOL_CALLBACK_DEDUP_LIMIT = 64;
+const recentProtocolCallbacks = new Map();
 const localApplications = new LocalApplicationCatalog();
 const pickedApplicationPaths = new Set();
 const applicationIcon = createApplicationIcons({ render: electronApplicationIcon({ app, nativeImage }),
@@ -242,7 +245,7 @@ const applicationUpdates = createDesktopApplicationUpdateController({
   quitApplication: () => app.quit(), exitStartup: code => app.exit(code), relaunchStartup: () => app.relaunch(),
 });
 const shutdownOwnedServices = async ({ strict = false } = {}) => {
-  if (typeof refreshTimer !== 'undefined' && refreshTimer) { clearInterval(refreshTimer); refreshTimer = null; }
+  if (refreshTimer) { clearInterval(refreshTimer); refreshTimer = null; }
   clearInterval(protocolCallbackTimer); protocolCallbackTimer = null;
   networkRecovery?.cancelStartupEgress();
   proxyCore?.setRecoveryPaused(true);
@@ -868,6 +871,33 @@ app.on('before-quit', event => {
   if (applicationUpdates.quitAuthorized) return;
   void ownedQuit.handle(event).catch(error => console.error('Unable to complete shutdown:', error.message));
 });
+// Hand a captured sign-in callback back to the attached application that is
+// still running inside its environment. The native hook pipe and the backend
+// CDP poll can report the same redirect, so each trimmed URL is delivered once
+// within a short window.
+async function deliverCapturedProtocolCallback(url) {
+  const key = typeof url === 'string' ? url.trim() : '';
+  if (!key) return null;
+  const now = Date.now();
+  const seenAt = recentProtocolCallbacks.get(key);
+  if (seenAt !== undefined && now - seenAt < PROTOCOL_CALLBACK_DEDUP_MS) return null;
+  recentProtocolCallbacks.set(key, now);
+  if (recentProtocolCallbacks.size > PROTOCOL_CALLBACK_DEDUP_LIMIT) {
+    for (const [candidate, timestamp] of recentProtocolCallbacks) {
+      if (recentProtocolCallbacks.size <= PROTOCOL_CALLBACK_DEDUP_LIMIT) break;
+      if (now - timestamp >= PROTOCOL_CALLBACK_DEDUP_MS) recentProtocolCallbacks.delete(candidate);
+    }
+    while (recentProtocolCallbacks.size > PROTOCOL_CALLBACK_DEDUP_LIMIT) recentProtocolCallbacks.delete(recentProtocolCallbacks.keys().next().value);
+  }
+  if (typeof applications?.routing?.deliverProtocolCallback !== 'function') return null;
+  const delivered = await applications.routing.deliverProtocolCallback({ url: key }).catch(() => null);
+  if (!delivered?.delivered) return null;
+  void showManagedApplicationWindow({ registrationId: delivered.registrationId, pid: delivered.rootPid }).catch(() => {});
+  for (const { window: view, kind } of views.values()) if (!view.isDestroyed() && kind === 'workspace') {
+    view.webContents.send('envara:link-event', { type: 'link', message: '已自动将登录回调送回运行中的附加软件' });
+  }
+  return delivered;
+}
 // Poll the Windows backend for browser sign-in callbacks, and hand each one
 // back to the attached application that is still running inside its environment.
 function syncProtocolCallbackPolling() {
@@ -888,12 +918,7 @@ function syncProtocolCallbackPolling() {
         const callbacks = res?.data?.callbacks ?? res?.callbacks ?? [];
         for (const evt of callbacks) {
           lastProtocolCallbackSeq = Math.max(lastProtocolCallbackSeq, Number(evt?.seq) || 0);
-          const delivered = await applications.routing.deliverProtocolCallback({ url: evt?.url }).catch(() => null);
-          if (!delivered?.delivered) continue;
-          void showManagedApplicationWindow({ registrationId: delivered.registrationId, pid: delivered.rootPid }).catch(() => {});
-          for (const { window: view, kind } of views.values()) if (!view.isDestroyed() && kind === 'workspace') {
-            view.webContents.send('envara:link-event', { type: 'link', message: '已自动将登录回调送回运行中的附加软件' });
-          }
+          await deliverCapturedProtocolCallback(evt?.url);
         }
       } catch {} finally { protocolCallbackInFlight = false; }
     })();
@@ -940,6 +965,7 @@ async function initializeDesktopServices({ checkOpen }) {
         return publish();
       } });
     await initializeStep('proxy-initialize', () => proxyCore.initialize().catch(() => {}));
+    let windowsLinkGuardEnv = null;
     if (process.platform === 'win32') {
       windowsAppLinkPipe = new WindowsAppLinkPipe({
         resolveApplication: async ({ applicationId }) => {
@@ -948,14 +974,7 @@ async function initializeDesktopServices({ checkOpen }) {
           return snap.applications.find(item => item.id === applicationId) ?? null;
         },
         onLink: ({ application, url }) => linkRouter.openFromApplication({ application, url }),
-        onProtocolCallback: async ({ url }) => {
-          const delivered = await applications?.routing?.deliverProtocolCallback?.({ url }).catch(() => null);
-          if (!delivered?.delivered) return;
-          void showManagedApplicationWindow({ registrationId: delivered.registrationId, pid: delivered.rootPid }).catch(() => {});
-          for (const { window: view, kind } of views.values()) if (!view.isDestroyed() && kind === 'workspace') {
-            view.webContents.send('envara:link-event', { type: 'link', message: '已自动将登录回调送回运行中的附加软件' });
-          }
-        },
+        onProtocolCallback: ({ url }) => deliverCapturedProtocolCallback(url),
         log: msg => console.info('Envara app link pipe:', msg),
       });
       const cfg = await initializeStep('windows-app-link-pipe', () => windowsAppLinkPipe.listen().catch(error => {
@@ -963,12 +982,14 @@ async function initializeDesktopServices({ checkOpen }) {
         windowsAppLinkPipe = null;
       }));
       if (cfg?.pipePath && cfg?.token) {
-        process.env.ENVARA_BROWSER_PROTOCOL_GUARD_DLL = path.join(app.isPackaged ? process.resourcesPath : path.join(root, 'build'), 'app-routing', 'win32', process.arch, 'EnvaraPrivacyHook.dll');
-        process.env.ENVARA_LINK_PIPE = cfg.pipePath;
-        process.env.ENVARA_LINK_TOKEN = cfg.token;
+        windowsLinkGuardEnv = {
+          ENVARA_BROWSER_PROTOCOL_GUARD_DLL: path.join(app.isPackaged ? process.resourcesPath : path.join(root, 'build'), 'app-routing', 'win32', process.arch, 'EnvaraPrivacyHook.dll'),
+          ENVARA_LINK_PIPE: cfg.pipePath,
+          ENVARA_LINK_TOKEN: cfg.token,
+        };
       }
     }
-    sidecar = new SidecarManager({ dataDir, resourcesDir: app.isPackaged ? path.join(process.resourcesPath, 'backend') : path.join(root, 'build/backend'), onChange: publish, startupStep: initializeStep });
+    sidecar = new SidecarManager({ dataDir, resourcesDir: app.isPackaged ? path.join(process.resourcesPath, 'backend') : path.join(root, 'build/backend'), onChange: publish, startupStep: initializeStep, extraEnv: windowsLinkGuardEnv });
     await initializeStep('sidecar-initialize', () => sidecar.initialize());
     service = new BrowseForgeService(dataDir, sidecar.client, { platform: process.platform, appVersion: app.getVersion(), backend: 'BrowseForge (Envara desktop)', upstreamVersion: '2.1.15', localApi: sidecar.baseUrl }, publish, {
       profilesDir: path.join(sidecar.baseDir, 'profiles'), getEngineStates: () => sidecar.getEngineStates(), proxyCore, diagnostics: runtimeDiagnostics,

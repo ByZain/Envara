@@ -4,6 +4,7 @@ package main
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
 
 	"golang.org/x/sys/windows"
@@ -111,6 +112,47 @@ func TestSessionUnmanagedExecutableCleanup(t *testing.T) {
 	}
 	if handler.isBlockedUnmanagedPID(pid) {
 		t.Fatalf("expected PID %d to be unblocked after all sessions stop", pid)
+	}
+}
+
+func TestCollectStrictMatchingAppExecutablesUnmanagedBlock(t *testing.T) {
+	root := t.TempDir()
+	outer := filepath.Join(root, "claude.exe")
+	innerDir := filepath.Join(root, "app-1.2.3")
+	inner := filepath.Join(innerDir, "claude.exe")
+	unrelated := filepath.Join(root, "unrelated.exe")
+	otherInApp := filepath.Join(innerDir, "chrome_proxy.exe")
+	if err := os.MkdirAll(innerDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, executable := range []string{outer, inner, unrelated, otherInApp} {
+		if err := os.WriteFile(executable, []byte("stub"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cases := []struct {
+		name  string
+		input string
+		want  []string
+	}{
+		{name: "outer", input: outer, want: []string{outer, inner}},
+		{name: "squirrel-inner", input: inner, want: []string{inner, outer}},
+	}
+	for _, tc := range cases {
+		want := make(map[string]struct{}, len(tc.want))
+		for _, executable := range tc.want {
+			want[normalizeExecutablePath(executable)] = struct{}{}
+		}
+		got := collectStrictMatchingAppExecutables(tc.input)
+		if len(got) != len(want) {
+			t.Fatalf("%s: expected %d strict matches, got %d: %v", tc.name, len(want), len(got), got)
+		}
+		for _, executable := range got {
+			if _, ok := want[executable]; !ok {
+				t.Fatalf("%s: unexpected executable %q in %v", tc.name, executable, got)
+			}
+		}
 	}
 }
 

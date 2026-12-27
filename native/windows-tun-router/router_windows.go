@@ -24,6 +24,7 @@ import (
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/protocol/socks"
+	"github.com/sagernet/sing/protocol/socks/socks5"
 	"golang.org/x/sys/windows"
 )
 
@@ -166,6 +167,55 @@ func normalizeExecutablePath(executablePath string) string {
 	return strings.ToLower(filepath.Clean(cleaned))
 }
 
+func collectStrictMatchingAppExecutables(executablePath string) []string {
+	normalized := normalizeExecutablePath(executablePath)
+	if normalized == "" {
+		return nil
+	}
+	cleaned := filepath.Clean(strings.TrimSpace(executablePath))
+	candidates := []string{normalized}
+	seen := map[string]struct{}{normalized: {}}
+	add := func(candidate string) {
+		key := normalizeExecutablePath(candidate)
+		if key == "" {
+			return
+		}
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		candidates = append(candidates, key)
+	}
+
+	baseName := filepath.Base(cleaned)
+	parentDir := filepath.Dir(cleaned)
+	if parentName := filepath.Base(parentDir); strings.HasPrefix(strings.ToLower(parentName), "app-") {
+		add(filepath.Join(filepath.Dir(parentDir), baseName))
+		return candidates
+	}
+
+	entries, err := os.ReadDir(parentDir)
+	if err != nil {
+		return candidates
+	}
+	var appExecutables []string
+	for _, entry := range entries {
+		if !strings.HasPrefix(strings.ToLower(entry.Name()), "app-") {
+			continue
+		}
+		candidate := filepath.Join(parentDir, entry.Name(), baseName)
+		if info, statErr := os.Stat(candidate); statErr != nil || info.IsDir() {
+			continue
+		}
+		appExecutables = append(appExecutables, candidate)
+	}
+	sort.Strings(appExecutables)
+	for _, candidate := range appExecutables {
+		add(candidate)
+	}
+	return candidates
+}
+
 func queryProcessExecutablePath(pid uint32) (string, bool) {
 	if pid == 0 {
 		return "", false
@@ -230,7 +280,7 @@ func (h *jobSplitHandler) collectSessionBlockedExecutableCandidates(job windows.
 	seen := make(map[string]struct{})
 	var candidates []string
 	addExecutables := func(executablePath string) {
-		for _, executable := range collectAppExecutables(executablePath) {
+		for _, executable := range collectStrictMatchingAppExecutables(executablePath) {
 			normalized := normalizeExecutablePath(executable)
 			if normalized == "" {
 				continue
@@ -331,8 +381,15 @@ func (h *jobSplitHandler) cachedProcessExecutablePath(pid uint32) (string, bool)
 	h.unmanagedMu.RLock()
 	entry, ok := h.pidExeCache[pid]
 	h.unmanagedMu.RUnlock()
-	if ok && now.Sub(entry.fetchedAt) < pidExeCacheTTL {
-		return entry.path, entry.path != ""
+	if ok {
+		if entry.path != "" && now.Sub(entry.fetchedAt) >= 0 && now.Sub(entry.fetchedAt) < pidExeCacheTTL {
+			return entry.path, true
+		}
+		h.unmanagedMu.Lock()
+		if cached, exists := h.pidExeCache[pid]; exists && cached == entry {
+			delete(h.pidExeCache, pid)
+		}
+		h.unmanagedMu.Unlock()
 	}
 	executablePath, ok := queryProcessExecutablePath(pid)
 	if !ok {
@@ -500,21 +557,29 @@ func (h *jobSplitHandler) sessionStatuses() []sessionStatus {
 	return out
 }
 
-// terminateAllSessions blocks every route and terminates the whole managed
-// process family. Used on route conflicts, parent loss and daemon shutdown.
-func (h *jobSplitHandler) terminateAllSessions() int {
+// terminateAllSessionsWithIDs blocks every route and terminates the whole
+// managed process family, returning the terminated session IDs for WFP cleanup.
+func (h *jobSplitHandler) terminateAllSessionsWithIDs() ([]string, int) {
 	h.routeMu.Lock()
 	var blockedExes []string
+	sessionIDs := make([]string, 0, len(h.sessions))
 	for id, policy := range h.sessions {
 		policy.blocked = true
 		h.sessions[id] = policy
 		blockedExes = append(blockedExes, policy.blockedExes...)
+		sessionIDs = append(sessionIDs, id)
 		delete(h.sessions, id)
 	}
 	h.routeMu.Unlock()
 	h.stopPrune()
 	terminated := h.jobs.terminateAll()
 	h.releaseBlockedUnmanagedExecutables(blockedExes)
+	sort.Strings(sessionIDs)
+	return sessionIDs, terminated
+}
+
+func (h *jobSplitHandler) terminateAllSessions() int {
+	_, terminated := h.terminateAllSessionsWithIDs()
 	return terminated
 }
 
@@ -666,12 +731,6 @@ func (h *jobSplitHandler) PrepareConnection(network string, source M.Socksaddr, 
 	proto := N.NetworkName(network)
 	dec, found := h.classify(proto, source, destination)
 	if !found {
-		// Fail closed: if the owning socket cannot be identified in a live
-		// socket table snapshot while managed sessions exist, drop instead of
-		// risking a leak through the physical interface.
-		if h.activeSessionCount() > 0 {
-			return tun.ErrDrop
-		}
 		return nil
 	}
 	if dec.managed {
@@ -714,10 +773,6 @@ func (h *jobSplitHandler) NewConnectionEx(ctx context.Context, conn net.Conn, so
 	if !ok {
 		dec, ok = h.classify("tcp", source, destination)
 		if !ok {
-			if h.activeSessionCount() > 0 {
-				err = tun.ErrDrop
-				return
-			}
 			dec = flowDecision{managed: false}
 		}
 	}
@@ -760,6 +815,28 @@ func managedTCPDirectDecision(matcher *directRuleMatcher, dstIP netip.Addr, host
 	return matcher.matchIP(dstIP) || (host != "" && matcher.matchHost(host))
 }
 
+func dialSOCKS5(ctx context.Context, route socksRoute, target M.Socksaddr) (net.Conn, error) {
+	dialer := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
+	proxyAddr := M.ParseSocksaddrHostPort(route.Host, route.Port)
+	conn, err := dialer.DialContext(ctx, "tcp", proxyAddr.String())
+	if err != nil {
+		return nil, err
+	}
+	if err := conn.SetDeadline(time.Now().Add(15 * time.Second)); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	if _, err := socks.ClientHandshake5(conn, socks5.CommandConnect, target, route.Username, route.Password); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	if err := conn.SetDeadline(time.Time{}); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return conn, nil
+}
+
 func (h *jobSplitHandler) handleManagedTCP(ctx context.Context, conn net.Conn, destination M.Socksaddr, route socksRoute) error {
 	dstAP := normalizeAddrPort(destination.AddrPort())
 	if dstAP.Addr().Is6() {
@@ -797,10 +874,7 @@ func (h *jobSplitHandler) handleManagedTCP(ctx context.Context, conn net.Conn, d
 
 	// The upstream SOCKS5 listener is on loopback (127.0.0.1 / ::1), which is
 	// excluded from the TUN routes.
-	socksAddr := M.ParseSocksaddrHostPort(route.Host, route.Port)
-	dialer := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
-	client := socks.NewClient(&stdDialer{dialer: dialer}, socksAddr, socks.Version5, route.Username, route.Password)
-	upstream, err := client.DialContext(ctx, "tcp", target)
+	upstream, err := dialSOCKS5(ctx, route, target)
 	if err != nil {
 		return err
 	}
@@ -855,10 +929,6 @@ func (h *jobSplitHandler) NewPacketConnectionEx(ctx context.Context, conn N.Pack
 	if !ok {
 		dec, ok = h.classify("udp", source, destination)
 		if !ok {
-			if h.activeSessionCount() > 0 {
-				err = tun.ErrDrop
-				return
-			}
 			dec = flowDecision{managed: false}
 		}
 	}

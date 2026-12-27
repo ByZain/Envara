@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -35,6 +36,7 @@ var (
 	procVirtualAllocExWindows            = modKernel32Windows.NewProc("VirtualAllocEx")
 	procVirtualFreeExWindows             = modKernel32Windows.NewProc("VirtualFreeEx")
 	procCreateRemoteThreadWindows        = modKernel32Windows.NewProc("CreateRemoteThread")
+	procGetExitCodeThreadWindows         = modKernel32Windows.NewProc("GetExitCodeThread")
 )
 
 type processBasicInformationWindows struct {
@@ -57,7 +59,7 @@ func injectProtocolGuardWindows(userDataDir, dllPath string) error {
 		return nil
 	}
 	if _, err := os.Stat(dllPath); err != nil {
-		return nil
+		return fmt.Errorf("stat protocol guard DLL %s: %w", dllPath, err)
 	}
 	absDLLPath, err := filepath.Abs(dllPath)
 	if err != nil {
@@ -69,16 +71,45 @@ func injectProtocolGuardWindows(userDataDir, dllPath string) error {
 		return fmt.Errorf("protocol guard user data directory is empty")
 	}
 
+	const maxSnapshotAttempts = 6
+	var matchedPIDs []uint32
+	for attempt := 0; attempt < maxSnapshotAttempts; attempt++ {
+		if attempt > 0 {
+			time.Sleep(100 * time.Millisecond)
+		}
+		pids, err := findProtocolGuardChromePIDsWindows(normalizedUserDataDir)
+		if err != nil {
+			return err
+		}
+		matchedPIDs = pids
+		if len(matchedPIDs) > 0 {
+			break
+		}
+	}
+	if len(matchedPIDs) == 0 {
+		return fmt.Errorf("protocol guard found no chrome.exe process for user data directory %s", normalizedUserDataDir)
+	}
+
+	var firstErr error
+	for _, pid := range matchedPIDs {
+		if err := injectDLLIntoProcessWindows(pid, absDLLPath, normalizedUserDataDir); err != nil && firstErr == nil {
+			firstErr = fmt.Errorf("inject protocol guard into pid %d: %w", pid, err)
+		}
+	}
+	return firstErr
+}
+
+func findProtocolGuardChromePIDsWindows(normalizedUserDataDir string) ([]uint32, error) {
 	snapshot, err := syscall.CreateToolhelp32Snapshot(th32csSnapProcess, 0)
 	if err != nil {
-		return fmt.Errorf("create process snapshot: %w", err)
+		return nil, fmt.Errorf("create process snapshot: %w", err)
 	}
 	defer syscall.CloseHandle(snapshot)
 
 	var entry syscall.ProcessEntry32
 	entry.Size = uint32(unsafe.Sizeof(entry))
 	if err := syscall.Process32First(snapshot, &entry); err != nil {
-		return fmt.Errorf("enumerate first process: %w", err)
+		return nil, fmt.Errorf("enumerate first process: %w", err)
 	}
 
 	var matchedPIDs []uint32
@@ -93,13 +124,8 @@ func injectProtocolGuardWindows(userDataDir, dllPath string) error {
 			if openErr == nil {
 				commandLine, cmdErr := queryProcessCommandLineWindows(processHandle)
 				_ = syscall.CloseHandle(processHandle)
-				if cmdErr == nil {
-					normalizedCommandLine := strings.ToLower(commandLine)
-					normalizedCommandLine = strings.ReplaceAll(normalizedCommandLine, "/", "\\")
-					if strings.Contains(normalizedCommandLine, normalizedUserDataDir) &&
-						!strings.Contains(normalizedCommandLine, "--type=") {
-						matchedPIDs = append(matchedPIDs, entry.ProcessID)
-					}
+				if cmdErr == nil && commandLineMatchesProtocolGuard(commandLine, normalizedUserDataDir) {
+					matchedPIDs = append(matchedPIDs, entry.ProcessID)
 				}
 			}
 		}
@@ -108,17 +134,20 @@ func injectProtocolGuardWindows(userDataDir, dllPath string) error {
 			if err == errorNoMoreFiles {
 				break
 			}
-			return fmt.Errorf("enumerate next process: %w", err)
+			return nil, fmt.Errorf("enumerate next process: %w", err)
 		}
 	}
+	return matchedPIDs, nil
+}
 
-	var firstErr error
-	for _, pid := range matchedPIDs {
-		if err := injectDLLIntoProcessWindows(pid, absDLLPath); err != nil && firstErr == nil {
-			firstErr = fmt.Errorf("inject protocol guard into pid %d: %w", pid, err)
-		}
+func commandLineMatchesProtocolGuard(commandLine, normalizedUserDataDir string) bool {
+	if normalizedUserDataDir == "" {
+		return false
 	}
-	return firstErr
+	normalizedCommandLine := strings.ToLower(commandLine)
+	normalizedCommandLine = strings.ReplaceAll(normalizedCommandLine, "/", "\\")
+	return strings.Contains(normalizedCommandLine, normalizedUserDataDir) &&
+		!strings.Contains(normalizedCommandLine, "--type=")
 }
 
 func normalizeWindowsCommandLinePath(value string) string {
@@ -205,7 +234,7 @@ func readProcessMemoryWindows(processHandle syscall.Handle, address uintptr, des
 	return nil
 }
 
-func injectDLLIntoProcessWindows(pid uint32, dllPath string) error {
+func injectDLLIntoProcessWindows(pid uint32, dllPath, normalizedUserDataDir string) error {
 	processHandle, err := syscall.OpenProcess(
 		processCreateThread|
 			processQueryInfo|
@@ -219,6 +248,14 @@ func injectDLLIntoProcessWindows(pid uint32, dllPath string) error {
 		return fmt.Errorf("OpenProcess: %w", err)
 	}
 	defer syscall.CloseHandle(processHandle)
+
+	commandLine, err := queryProcessCommandLineWindows(processHandle)
+	if err != nil {
+		return fmt.Errorf("re-verify process command line: %w", err)
+	}
+	if !commandLineMatchesProtocolGuard(commandLine, normalizedUserDataDir) {
+		return fmt.Errorf("process %d no longer hosts user data directory %s", pid, normalizedUserDataDir)
+	}
 
 	dllPathUTF16, err := syscall.UTF16FromString(dllPath)
 	if err != nil {
@@ -271,10 +308,35 @@ func injectDLLIntoProcessWindows(pid uint32, dllPath string) error {
 
 	waitResult, err := syscall.WaitForSingleObject(threadHandle, 3000)
 	if err != nil {
+		// The remote thread may still be reading the DLL path buffer.
+		freeRemoteMemory = false
 		return fmt.Errorf("WaitForSingleObject: %w", err)
 	}
-	if waitResult == uint32(syscall.WAIT_TIMEOUT) {
-		return fmt.Errorf("WaitForSingleObject timed out")
+	if waitResult != syscall.WAIT_OBJECT_0 {
+		// The remote thread may still be reading the DLL path buffer.
+		freeRemoteMemory = false
+		if waitResult == uint32(syscall.WAIT_TIMEOUT) {
+			return fmt.Errorf("WaitForSingleObject timed out")
+		}
+		return fmt.Errorf("WaitForSingleObject returned %d", waitResult)
+	}
+
+	if err := procGetExitCodeThreadWindows.Find(); err != nil {
+		return fmt.Errorf("find GetExitCodeThread: %w", err)
+	}
+	var exitCode uint32
+	getExitOK, _, getExitErr := procGetExitCodeThreadWindows.Call(
+		uintptr(threadHandle),
+		uintptr(unsafe.Pointer(&exitCode)),
+	)
+	if getExitOK == 0 {
+		if getExitErr != nil {
+			return fmt.Errorf("GetExitCodeThread: %w", getExitErr)
+		}
+		return fmt.Errorf("GetExitCodeThread returned false")
+	}
+	if exitCode == 0 {
+		return fmt.Errorf("LoadLibraryW returned NULL")
 	}
 
 	if err := virtualFreeExWindows(processHandle, remoteMemory); err != nil {

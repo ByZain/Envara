@@ -83,6 +83,7 @@ void* g_rawGetProcAddress = nullptr;
 HMODULE g_selfModule = nullptr;
 SRWLOCK g_notifyLock = SRWLOCK_INIT;
 bool g_dllNotificationRegistered = false;
+SRWLOCK g_patchLock = SRWLOCK_INIT;
 
 using EnvaraGetProcAddressFn = FARPROC (WINAPI *)(HMODULE, LPCSTR);
 using EnvaraEnumProcessModulesFn = BOOL (WINAPI *)(HANDLE, HMODULE*, DWORD, LPDWORD);
@@ -1138,23 +1139,23 @@ void PatchModuleIatUnsafe(HMODULE module, ImportHook* localHooks)
 void PatchModuleIatSeh(HMODULE module, ImportHook* localHooks)
 {
     __try {
-        PatchModuleIatUnsafe(module, localHooks);
+        if (!ShouldSkipPatchingModule(module)) {
+            PatchModuleIatUnsafe(module, localHooks);
+        }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
 }
 
 void PatchModuleIat(HMODULE module)
 {
-    if (ShouldSkipPatchingModule(module)) {
-        return;
-    }
+    AcquireSRWLockExclusive(&g_patchLock);
     ImportHook* localHooks = static_cast<ImportHook*>(
         HeapAlloc(GetProcessHeap(), 0, sizeof(ImportHook) * kMaxHooks));
-    if (!localHooks) {
-        return;
+    if (localHooks) {
+        PatchModuleIatSeh(module, localHooks);
+        HeapFree(GetProcessHeap(), 0, localHooks);
     }
-    PatchModuleIatSeh(module, localHooks);
-    HeapFree(GetProcessHeap(), 0, localHooks);
+    ReleaseSRWLockExclusive(&g_patchLock);
 }
 
 struct EnvaraPebLdrData {
@@ -1312,10 +1313,8 @@ void CALLBACK DllNotificationCallback(
     ImportHook moduleHooks[1];
     const bool moduleHasHooks = SnapshotImportHooks(moduleName, moduleHooks, 1) > 0;
     HMODULE mainExe = GetModuleHandleW(nullptr);
-    if (moduleHasHooks || (mainExe && mainExe != module)) {
-        if (mainExe) {
-            PatchModuleIat(mainExe);
-        }
+    if (moduleHasHooks && mainExe && mainExe != module) {
+        PatchModuleIat(mainExe);
     }
 }
 
@@ -1334,10 +1333,16 @@ void EnsureDllNotificationRegistered()
         if (proc) {
             EnvaraLdrRegisterDllNotificationFn registerNotification =
                 VoidToFunction<EnvaraLdrRegisterDllNotificationFn>(FunctionToVoid(proc));
-            PVOID cookie = nullptr;
-            LONG status = registerNotification(0, &DllNotificationCallback, nullptr, &cookie);
-            if (status >= 0) {
-                g_dllNotificationRegistered = true;
+            HMODULE pinnedModule = nullptr;
+            if (GetModuleHandleExW(
+                    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                    reinterpret_cast<LPCWSTR>(&InstallAllApiHooks),
+                    &pinnedModule) && pinnedModule) {
+                PVOID cookie = nullptr;
+                LONG status = registerNotification(0, &DllNotificationCallback, nullptr, &cookie);
+                if (status >= 0) {
+                    g_dllNotificationRegistered = true;
+                }
             }
         }
     }

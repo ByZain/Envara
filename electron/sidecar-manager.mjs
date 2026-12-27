@@ -108,7 +108,7 @@ function waitForChildExit(child, timeoutMs) {
 
 /** Owns only this app's loopback backend and explicitly requested engine downloads. */
 export class SidecarManager {
-  constructor({ dataDir, resourcesDir, onChange = () => {}, legacyCacheDir, commandGraceMs = 1500, startupStep = async (_name, operation) => await operation() }) {
+  constructor({ dataDir, resourcesDir, onChange = () => {}, legacyCacheDir, commandGraceMs = 1500, startupStep = async (_name, operation) => await operation(), extraEnv = null }) {
     if (!Number.isInteger(commandGraceMs) || commandGraceMs < 1 || commandGraceMs > 60000) throw new TypeError('Invalid sidecar command stop deadline.');
     this.dataDir = dataDir;
     this.baseDir = path.join(dataDir, 'browseforge');
@@ -119,6 +119,7 @@ export class SidecarManager {
     this.states = {};
     this.onChange = onChange;
     this.startupStep = startupStep;
+    this.extraEnv = extraEnv && typeof extraEnv === 'object' ? { ...extraEnv } : null;
     this.legacy = new BrowserRuntime({ cacheDir: legacyCacheDir ?? path.join(dataDir, 'engines'), collectMetrics: false });
     this.client = new BrowseForgeClient({ baseUrl: () => this.baseUrl, token: () => this.token });
     this.process = null;
@@ -129,7 +130,7 @@ export class SidecarManager {
     this.closed = false;
   }
   env() {
-    return { ...this.systemProxy, ...process.env, NO_PROXY: [process.env.NO_PROXY, '127.0.0.1', 'localhost', '::1'].filter(Boolean).join(','), BROWSEFORGE_TOKEN: this.token,
+    return { ...this.systemProxy, ...process.env, ...(this.extraEnv ?? {}), NO_PROXY: [process.env.NO_PROXY, '127.0.0.1', 'localhost', '::1'].filter(Boolean).join(','), BROWSEFORGE_TOKEN: this.token,
       BROWSEFORGE_SKIP_BROWSER_AUTO_UPDATE: 'true', PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1', ENVARA_DESKTOP_BUNDLED_DRIVER: '1',
       PLAYWRIGHT_DRIVER_PATH: this.driver, PLAYWRIGHT_CLI_PATH: path.join(this.driver, 'package/cli.js'), PLAYWRIGHT_NODEJS_PATH: path.join(this.driver, process.platform === 'win32' ? 'node.exe' : 'node'),
       ELECTRON_RUN_AS_NODE: undefined };

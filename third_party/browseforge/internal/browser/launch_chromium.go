@@ -271,15 +271,31 @@ func (m *Manager) launchChromium(p *profile.Profile) (*Session, error) {
 			IgnoreDefaultArgs: ignoreArgs,
 		}
 		if runtime.GOOS == "windows" && os.Getenv("ENVARA_BROWSER_PROTOCOL_GUARD_DLL") != "" {
-			if opts.Env == nil {
-				opts.Env = browseForgeChromiumEnv(persona)
+			// Playwright treats a non-nil Env map as the complete child environment on Windows,
+			// so seed it from the host environment and overlay persona values.
+			envMap := make(map[string]string, len(os.Environ())+8)
+			for _, entry := range os.Environ() {
+				key, value, ok := strings.Cut(entry, "=")
+				if !ok || key == "" {
+					continue
+				}
+				if strings.EqualFold(key, "ENVARA_BROWSER_PROTOCOL_GUARD_DLL") {
+					continue
+				}
+				envMap[key] = value
 			}
-			opts.Env["ENVARA_PROTOCOL_GUARD_ONLY"] = "1"
-			opts.Env["ENVARA_PROFILE_ID"] = p.ID
+			for key, value := range browseForgeChromiumEnv(persona) {
+				if value != "" {
+					envMap[key] = value
+				}
+			}
+			envMap["ENVARA_PROTOCOL_GUARD_ONLY"] = "1"
+			envMap["ENVARA_PROFILE_ID"] = p.ID
 			if linkPipe := os.Getenv("ENVARA_LINK_PIPE"); linkPipe != "" {
-				opts.Env["ENVARA_LINK_PIPE"] = linkPipe
-				opts.Env["ENVARA_LINK_TOKEN"] = os.Getenv("ENVARA_LINK_TOKEN")
+				envMap["ENVARA_LINK_PIPE"] = linkPipe
+				envMap["ENVARA_LINK_TOKEN"] = os.Getenv("ENVARA_LINK_TOKEN")
 			}
+			opts.Env = envMap
 		}
 		if privacyMode != "off" {
 			opts.ServiceWorkers = playwright.ServiceWorkerPolicyBlock

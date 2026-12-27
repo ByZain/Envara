@@ -491,7 +491,12 @@ func (d *daemonState) runConflictCheck() {
 	}
 	d.conflictEmitted = true
 	d.conflictMu.Unlock()
-	d.handler.terminateAllSessions()
+	sessionIDs, _ := d.handler.terminateAllSessionsWithIDs()
+	for _, sessionID := range sessionIDs {
+		if d.wfp != nil {
+			d.wfp.removeSession(sessionID)
+		}
+	}
 	if d.pipe != nil {
 		d.pipe.broadcast(map[string]any{
 			"type":        "route-conflict",
@@ -542,7 +547,7 @@ func (d *daemonState) attachSession(sessionID string, pid uint32, creationTime u
 			return "WFP_LOOPBACK_FENCE_FAILED", err
 		}
 	}
-	if err := d.handler.addSession(sessionID, job, route); err != nil {
+	if err := d.handler.addSession(sessionID, job, route, executablePath); err != nil {
 		if d.wfp != nil {
 			d.wfp.unblockSession(sessionID)
 		}

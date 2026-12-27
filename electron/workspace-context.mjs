@@ -83,8 +83,8 @@ async function usableDirectory(cwd) {
     await access(cwd, process.platform === 'win32' ? constants.R_OK : constants.R_OK | constants.X_OK); return true;
   } catch { return false; }
 }
-export async function applicationWorkspaceContext(profileId, { service, terminal, directoryUsable = usableDirectory }) {
-  const context = await service.resolveWorkspaceContext(profileId, { force: true, requireManagedRoute: true });
+export async function applicationWorkspaceContext(profileId, { service, terminal, force = false, directoryUsable = usableDirectory }) {
+  const context = await service.resolveWorkspaceContext(profileId, { force, requireManagedRoute: true });
   const state = await terminal.snapshot({ id: profileId });
   const cwd = state.profiles?.find(item => item.profileId === profileId)?.cwd;
   if (!cwd || !path.isAbsolute(cwd)) throw Object.assign(new Error('请先为此境舱选择工作目录。'), { code: 'APPLICATION_DIRECTORY_REQUIRED' });

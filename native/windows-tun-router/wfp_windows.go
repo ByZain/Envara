@@ -5,7 +5,6 @@ package main
 import (
 	"errors"
 	"fmt"
-	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
@@ -147,10 +146,9 @@ func makeWFPDisplayData(name, desc string) wfpDisplayData0 {
 	return wfpDisplayData0{Name: n, Description: d}
 }
 
-// collectAppExecutables returns the target executable and sibling/Squirrel
-// app-* executables under its install folder (up to depth 2, capped at 32)
-// so WFP loopback blocking covers launcher stubs and spawned child binaries
-// like Claude Desktop's app-x.y.z\claude.exe.
+// collectAppExecutables returns the target executable, its Squirrel
+// app-* counterpart, and helper executables inside the dedicated app
+// directory without walking unrelated executables in a shared parent folder.
 func collectAppExecutables(executablePath string) []string {
 	cleaned := filepath.Clean(strings.TrimSpace(executablePath))
 	if cleaned == "" || !filepath.IsAbs(cleaned) {
@@ -165,36 +163,87 @@ func collectAppExecutables(executablePath string) []string {
 		if len(out) >= 32 {
 			return
 		}
-		key := strings.ToLower(p)
+		cleanedPath := filepath.Clean(p)
+		key := strings.ToLower(cleanedPath)
 		if _, ok := seen[key]; ok {
 			return
 		}
 		seen[key] = struct{}{}
-		out = append(out, p)
+		out = append(out, cleanedPath)
 	}
-	if info, err := os.Stat(cleaned); err == nil && !info.IsDir() {
-		add(cleaned)
-	}
-	baseDir := filepath.Dir(cleaned)
-	baseDepth := strings.Count(baseDir, string(os.PathSeparator))
-	_ = filepath.WalkDir(baseDir, func(p string, d fs.DirEntry, err error) error {
-		if err != nil || len(out) >= 32 {
-			return nil
+	addExistingFile := func(p string) {
+		if len(out) >= 32 {
+			return
 		}
-		depth := strings.Count(p, string(os.PathSeparator)) - baseDepth
-		if d.IsDir() {
-			if depth > 2 {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if depth <= 3 && strings.HasSuffix(strings.ToLower(d.Name()), ".exe") {
+		if info, err := os.Stat(p); err == nil && !info.IsDir() {
 			add(p)
 		}
-		return nil
-	})
+	}
+	addDirectoryExecutables := func(dir string) {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return
+		}
+		names := make([]string, 0, len(entries))
+		for _, entry := range entries {
+			if entry.IsDir() || !strings.HasSuffix(strings.ToLower(entry.Name()), ".exe") {
+				continue
+			}
+			names = append(names, entry.Name())
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			addExistingFile(filepath.Join(dir, name))
+		}
+	}
+
+	addExistingFile(cleaned)
+	baseName := filepath.Base(cleaned)
+	baseStem := strings.TrimSuffix(baseName, filepath.Ext(baseName))
+	parentDir := filepath.Dir(cleaned)
+	parentName := filepath.Base(parentDir)
+	if strings.HasPrefix(strings.ToLower(parentName), "app-") {
+		addExistingFile(filepath.Join(filepath.Dir(parentDir), baseName))
+		addDirectoryExecutables(parentDir)
+		sort.Strings(out)
+		return out
+	}
+
+	entries, err := os.ReadDir(parentDir)
+	if err == nil {
+		var appDirs []string
+		for _, entry := range entries {
+			if !entry.IsDir() || !strings.HasPrefix(strings.ToLower(entry.Name()), "app-") {
+				continue
+			}
+			appDir := filepath.Join(parentDir, entry.Name())
+			candidate := filepath.Join(appDir, baseName)
+			if info, statErr := os.Stat(candidate); statErr == nil && !info.IsDir() {
+				appDirs = append(appDirs, appDir)
+			}
+		}
+		sort.Strings(appDirs)
+		for _, appDir := range appDirs {
+			addExistingFile(filepath.Join(appDir, baseName))
+			addDirectoryExecutables(appDir)
+		}
+	}
+	if isDedicatedAppDirectory(parentDir, baseStem) {
+		addDirectoryExecutables(parentDir)
+	}
 	sort.Strings(out)
 	return out
+}
+
+func isDedicatedAppDirectory(dir, executableStem string) bool {
+	stem := strings.ToLower(strings.TrimSpace(executableStem))
+	if stem == "" {
+		return false
+	}
+	if strings.ToLower(filepath.Base(dir)) == stem {
+		return true
+	}
+	return strings.ToLower(filepath.Base(filepath.Dir(dir))) == stem
 }
 
 // wfpLoopbackFence manages a dynamic Windows Filtering Platform (WFP) session
@@ -384,6 +433,10 @@ func (f *wfpLoopbackFence) unblockSession(sessionID string) {
 	for _, id := range ids {
 		procFwpmFilterDeleteById0.Call(engine, uintptr(id))
 	}
+}
+
+func (f *wfpLoopbackFence) removeSession(sessionID string) {
+	f.unblockSession(sessionID)
 }
 
 func (f *wfpLoopbackFence) close() {
