@@ -7,6 +7,7 @@ import ipaddr from 'ipaddr.js';
 import { EnvaraStore } from './store.mjs';
 import { isPublicIP, ProxyNetworkProbe, proxyFingerprint } from './proxy-network.mjs';
 import { probeDirectEgressIp } from './china-direct-rules.mjs';
+import { createTerminalHostGrantBridge } from './terminal-proxy-bridge.mjs';
 import { initialNetworkRecoveryState } from './network-recovery.mjs';
 import { AddressGeocoder, addressQuery } from './address-geocoder.mjs';
 import { normalizePrivacy } from './privacy-policy.mjs';
@@ -167,6 +168,8 @@ export class BrowseForgeService {
     this.managedProxyRevisions = new Map();
     this.locationPreviews = new Map();
     this.directEgressProbe = options.directEgressProbe ?? probeDirectEgressIp;
+    this.chinaDirectRules = options.chinaDirectRules ?? null;
+    this.browserSplitBridges = new Map();
     this.linkEgressCache = new Map();
     this.linkEgressDiagnostics = [];
     this.networkRevision = 0; this.checkedProxyIds = new Set(); this.networkRecovery = null; this.networkRecoveryFailures = new Set();
@@ -480,7 +483,7 @@ export class BrowseForgeService {
       const receipt = this.browserLaunchReceipts.get(profileId);
       const targetProfile = this.find(remote, profileId);
       return { profileId, profile: targetProfile.name, engineId: targetProfile.runtime_id, sessionId: bound.session_id,
-        instanceId: receipt.instanceId, routeDigest: launchRouteDigest(context.proxy), proxied: !!context.proxy,
+        instanceId: receipt.instanceId, routeDigest: launchRouteDigest(this.browserLaunchProxyFor(profileId, context)), proxied: !!context.proxy,
         networkRevision, expectedIp: context.network?.ok === true ? context.network.ip ?? null : null,
         expectedCountry: context.network?.ok === true ? context.network.countryCode ?? null : null };
     }));
@@ -574,12 +577,28 @@ export class BrowseForgeService {
     this.starting.add(profileId); this.lastErrors.delete(profileId); this.resetPreview(profileId);
     return { profile, remote };
   }
+  setChinaDirectRules(manager) { this.chinaDirectRules = manager ?? null; }
+  browserLaunchProxyFor(profileId, context) { return this.browserSplitBridges.get(profileId)?.proxy ?? context?.proxy ?? null; }
+  async closeBrowserSplitBridge(profileId) { const entry = this.browserSplitBridges.get(profileId); if (!entry) return; this.browserSplitBridges.delete(profileId); try { await entry.bridge?.close?.(); } catch {} }
+  async closeAllBrowserSplitBridges() { const ids = [...this.browserSplitBridges.keys()]; await Promise.all(ids.map((id) => this.closeBrowserSplitBridge(id))); }
+  async prepareBrowserLaunchProxy(profileId, context) {
+    await this.closeBrowserSplitBridge(profileId);
+    if (!context?.proxy) return null;
+    if (!this.chinaDirectRules) return context.managedProxy ? upstreamProxy(context.proxy) : null;
+    const bridge = await createTerminalHostGrantBridge(context.proxy, { maxConnections: 256, maxRequests: 256, connectTimeoutMs: 20_000 });
+    bridge.setExtraDirectMatcher?.((host) => this.chinaDirectRules?.matchesHost?.(host) === true);
+    const parsed = new URL(bridge.url);
+    const proxy = { type: 'http', protocol: 'http', host: '127.0.0.1', port: bridge.port, username: decodeURIComponent(parsed.username), password: decodeURIComponent(parsed.password) };
+    this.browserSplitBridges.set(profileId, { bridge, proxy });
+    return upstreamProxy(proxy);
+  }
   async launchReservedProfile(reservation) {
     const { profile } = reservation, profileId = profile.id;
     this.changed();
     try {
       const context = await this.resolveWorkspaceContext(profileId, { remote: reservation.remote, force: false });
-      const session = unwrap(await this.request('POST', '/api/sessions', { profile_id: profileId, launch_overrides: { timezone: context.timezone, ...(context.locale ? { locale: context.locale } : {}), ...(context.network?.ok === true && context.network.countryCode ? { country_code: context.network.countryCode } : {}), privacy: context.privacy, geolocation: context.geolocation, ...(context.managedProxy ? { proxy: upstreamProxy(context.proxy) } : {}) } }, { timeoutMs: 180000 }));
+      const launchProxyOverride = await this.prepareBrowserLaunchProxy(profileId, context);
+      const session = unwrap(await this.request('POST', '/api/sessions', { profile_id: profileId, launch_overrides: { timezone: context.timezone, ...(context.locale ? { locale: context.locale } : {}), ...(context.network?.ok === true && context.network.countryCode ? { country_code: context.network.countryCode } : {}), privacy: context.privacy, geolocation: context.geolocation, ...(launchProxyOverride ? { proxy: launchProxyOverride } : {}) } }, { timeoutMs: 180000 }));
       const launchValues = { timezone: context.timezone ?? null, locale: context.locale ?? null, network: { ip: context.network?.ip ?? null } };
       context.launch = structuredClone(launchValues);
       context.restartRequired = false;
@@ -602,13 +621,13 @@ export class BrowseForgeService {
       if (metadata?.startUrl && metadata.startUrl !== 'about:blank') { try { await this.request('POST', `/api/sessions/${encoded(session.session_id)}/navigate`, { url: metadata.startUrl, wait_until: 'domcontentloaded' }); } catch (value) { this.lastErrors.set(profileId, `页面未加载完成：${value.message}`); } }
       await this.store.transaction((next) => { const metadata = next.profiles.find((item) => item.id === profileId); if (metadata) metadata.lastLaunchedAt = now(); event(next, 'browser', `启动环境「${profile.name}」`, profileId); });
       await this.capture(profileId, session.session_id);
-    } catch (value) { this.lastErrors.set(profileId, value.message); await this.store.transaction((next) => event(next, 'error', `环境「${profile.name}」启动失败：${value.message}`, profileId)); throw value; }
+    } catch (value) { this.lastErrors.set(profileId, value.message); await this.closeBrowserSplitBridge(profileId).catch(() => {}); await this.store.transaction((next) => event(next, 'error', `环境「${profile.name}」启动失败：${value.message}`, profileId)); throw value; }
     finally { this.starting.delete(profileId); this.changed(); }
   }
-  async stopProfile({ id: profileId }) { const remote = await this.remote(); const profile = this.find(remote, profileId); const session = remote.sessions.find((item) => item.profile_id === profileId); if (session) await this.request('DELETE', `/api/sessions/${encoded(session.session_id)}`); this.browserLaunchReceipts.delete(profileId); this.resetPreview(profileId); this.lastErrors.delete(profileId); await this.store.transaction((next) => event(next, 'browser', `停止环境「${profile.name}」`, profileId)); }
+  async stopProfile({ id: profileId }) { const remote = await this.remote(); const profile = this.find(remote, profileId); const session = remote.sessions.find((item) => item.profile_id === profileId); if (session) await this.request('DELETE', `/api/sessions/${encoded(session.session_id)}`); await this.closeBrowserSplitBridge(profileId).catch(() => {}); this.browserLaunchReceipts.delete(profileId); this.resetPreview(profileId); this.lastErrors.delete(profileId); await this.store.transaction((next) => event(next, 'browser', `停止环境「${profile.name}」`, profileId)); }
   async browserSessionIdentity(session, context) {
     const identity = unwrap(await this.request('GET', `/api/sessions/${encoded(session.session_id)}/identity`));
-    if (!/^[a-f0-9]{32}$/.test(session.instance_id ?? '') || identity?.instance_id !== session.instance_id || identity?.route_digest !== launchRouteDigest(context.proxy)) {
+    if (!/^[a-f0-9]{32}$/.test(session.instance_id ?? '') || identity?.instance_id !== session.instance_id || identity?.route_digest !== launchRouteDigest(this.browserLaunchProxyFor(session.profile_id, context))) {
       throw error('当前浏览器的实际启动线路已改变，请停止后重新启动。', 'CLAUDE_BROWSER_ROUTE_UNVERIFIED');
     }
     return identity;
@@ -1385,6 +1404,7 @@ export class BrowseForgeService {
     await this.ready; this.closed = true; this.startupEgressAbort?.abort(); this.networkRecoveryAbort?.abort(); this.locationPreviews.clear();
     this.networkProbe.close?.(); this.addressGeocoder.close?.(); await this.options.cancelInstall?.();
     await Promise.allSettled([this.queue, ...(this.networkRecovery ? [this.networkRecovery] : []), ...this.profileQueues.values(), ...(this.pendingInstall ? [this.pendingInstall] : [])]);
+    await this.closeAllBrowserSplitBridges().catch(() => {});
     const closeBackend = () => this.options.shutdown ? this.options.shutdown() : this.request('POST', '/api/shutdown');
     const closeProxy = async () => { await this.options.proxyCore?.close?.(); this.proxyWires.clear(); };
     if (strict) { await closeBackend(); await closeProxy(); }

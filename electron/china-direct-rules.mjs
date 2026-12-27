@@ -425,7 +425,12 @@ export class ChinaDirectRulesManager {
     };
     if (cleaned.startsWith('ipv4:')) return matchIp(cleaned.slice(5));
     if (cleaned.startsWith('ipv6:')) return { matched: false };
+    if (cleaned.startsWith('ip:')) {
+      const bare = cleaned.slice(3);
+      return net.isIP(bare) === 4 ? matchIp(bare) : { matched: false };
+    }
     if (cleaned.startsWith('host:')) return matchDom(cleaned.slice(5));
+    if (cleaned.startsWith('name:')) return matchDom(cleaned.slice(5));
     if (net.isIP(cleaned) === 4) return matchIp(cleaned);
     if (net.isIP(cleaned) === 6) return { matched: false };
     return matchDom(cleaned);

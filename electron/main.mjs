@@ -1033,6 +1033,7 @@ async function initializeDesktopServices({ checkOpen }) {
     });
     await initializeStep('china-direct-rules', () => chinaDirectRules.ready);
     chinaDirectRules.startDailyUpdater();
+    service?.setChinaDirectRules?.(chinaDirectRules);
     terminal = new TerminalService({
       dataDir,
       openLink: request => reportLink(request, '终端'),
