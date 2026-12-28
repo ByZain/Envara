@@ -1,12 +1,22 @@
+## Status
+
+The shared loopback SOCKS5 reader (`notion-socks-reader.mjs`) is used by the
+current `transparent-pf`, `seatbelt` and Windows transparent TUN routes. The
+SOCKS front (`notion-socks-front.mjs`) and `notion-front-service.mjs` are
+packaged in the optional `pf-utun` helper runtime and launched by
+`app-transport.c` with `native-kernel-gid` admission. The tuple-witness
+attestor `notion-socks-attestor.c` remains prototype-only and is not part of
+the packaged runtime.
+
 ## Prototype scope
 
-This unintegrated Notion-specific candidate accepts loopback SOCKS5 no-auth **CONNECT** and bridges to an independent, authenticated loopback SOCKS5 upstream. It offers only RFC1929 username/password authentication upstream, refuses downgrade/auth failure, and preserves DOMAIN ATYP bytes exactly. It never calls a host DNS resolver, opens a destination directly, retries via DIRECT, modifies the managed core's authentication, or logs/persists upstream credentials. BIND and UDP ASSOCIATE are unsupported.
+The front accepts loopback SOCKS5 no-auth **CONNECT** and bridges to an independent, authenticated loopback SOCKS5 upstream. It offers only RFC1929 username/password authentication upstream, refuses downgrade/auth failure, and preserves DOMAIN ATYP bytes exactly. It never calls a host DNS resolver, opens a destination directly, retries via DIRECT, modifies the managed core's authentication, or logs/persists upstream credentials. BIND and UDP ASSOCIATE are unsupported.
 
-The front requires an injected ownership authorizer; there is no permissive default. Each authorization checks immutable route ID/registry epoch, registered PID/birth/UID/GID, and a native connected TCP tuple witness before any method/CONNECT success and before upstream connection. It rechecks during upstream setup and streaming. Revocation/timeout cancels pending operations and closes both sockets. TCP half-close preserves the opposite read direction and buffered tail.
+The front requires an injected ownership authorizer; there is no permissive default. In the prototype-tuple mode, each authorization checks immutable route ID/registry epoch, registered PID/birth/UID/GID, and a native connected TCP tuple witness before any method/CONNECT success and before upstream connection. The packaged `native-kernel-gid` admission mode instead validates a native admission receipt bound to the run/lease/GID, front port and held listener/utun proof; it never invents a per-connection PID or upgrades the tuple observation. Authorizations are rechecked during upstream setup and streaming. Revocation/timeout cancels pending operations and closes both sockets. TCP half-close preserves the opposite read direction and buffered tail.
 
 `notion-socks-attestor.c` uses unprivileged Darwin `proc_pidfdinfo(PROC_PIDFDSOCKETINFO)` on registered owned processes, with two bounded descriptor scans, process birth/UID/GID rechecks, an exact held-open IPv4 loopback tuple, unique FD match and stable nonzero PCB generation. Unknown, ambiguous, stale, unstable, unreadable, or revoked observations refuse access. The test authorizer is expressly **not a sealed production controller**.
 
-**Every snapshot remains `ready:false`, `productionReady:false`, `raceFreeOwnership:false`, and `automaticChildren:false`.** Tuple snapshots cannot prevent every concurrent FD transfer/inheritance/reuse or guarantee atomic kernel authorization. No production resource map, controller, installer, launcher, PF/tunnel gate, app binary/signature, VPN, system resolver, or host setting is changed.
+**Every snapshot remains `ready:false`, `productionReady:false`, `raceFreeOwnership:false`, and `automaticChildren:false`.** Tuple snapshots cannot prevent every concurrent FD transfer/inheritance/reuse or guarantee atomic kernel authorization. The front and attestor do not open the production controller, launcher or PF/tunnel gate, and they do not modify the VPN, system resolver, signed application binaries or host settings.
 
 ## Required production gates
 

@@ -1,5 +1,7 @@
 # Opt-in Windows capture component lab
 
+**Status:** This is the WinDivert capture lab for the retained `native/windows-app-routing` candidate, not the current `WindowsTransparentTunRouting` Wintun + privacy-hook route (`native/windows-tun-router`, `native/windows-privacy-hook`).
+
 The same-package Go test calls the actual installed capture DLL and official
 signed WinDivert driver, with private authenticated SOCKS and loopback-only
 traffic. It never sets product readiness and never exposes a launch override.

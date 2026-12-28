@@ -1,10 +1,10 @@
 # macOS 发布流程
 
-维护者在本地准备并验证制品，再手动上传 GitHub。源码推送不会触发自动编译或自动发布。当前发布目标为 macOS Apple Silicon；其他平台的源码不代表已有经过实机验证的安装包。
+维护者在本地准备并验证制品，再手动上传 GitHub。源码推送不会触发自动编译或自动发布。当前发布目标为 **Windows x64** 与 **macOS Apple Silicon（arm64）**；本文记录 macOS 制品流程，Windows x64 已有打包与候选构建路径，但当前 HEAD 尚未完成原生验收，见[Windows x64 桌面打包](windows-desktop-packaging.md)及[验证说明](verification.md)。其他平台的源码不代表已有经过实机验证的安装包。
 
 ## 冻结源码
 
-1. 更新 `package.json` 与 `package-lock.json` 的同一版本，以及九语言 README 的下载说明。
+1. 更新 `package.json` 与 `package-lock.json` 的同一版本，以及根目录 `README.md` 的下载说明。
 2. 检查改动、依赖来源与许可证。公共源码只包含可复现的实现、测试和文档；排除用户资料、私密配置、本机诊断与生成制品。
 3. 运行检查；并发受限的机器可用 `node --test --test-concurrency=4 tests/*.test.mjs` 完整执行同一套测试。
 
@@ -31,6 +31,7 @@ npm run routing:build:mac:local
 npm run routing:build:mac:acceptance
 npm run routing:build:mac:pf
 npm run routing:test:mac:pf
+npm run routing:build:mac:transparent-pf
 npm run routing:prepare:mac:package
 npm run routing:build:mac:link-router
 ```

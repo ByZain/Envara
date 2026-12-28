@@ -1,8 +1,10 @@
 # Windows application routing
 
-The default Windows capture source uses the unmodified, officially signed **WinDivert 2.2.2-A x64** driver and a separate Envara user-mode DLL/Go service. The old custom WFP kernel driver remains under `driver/` as an inactive alternative; it is not built, installed or required by this route. This avoids applying for our own kernel-driver signing certificate merely to build this candidate. Administrator permission and native driver-trust checks are still necessary for eventual installation.
+**Status:** This directory is the retained **WinDivert 2.2.2-A x64 capture + Go service candidate**, not the current Windows attached-application route. The current route is `WindowsTransparentTunRouting` (`electron/windows-transparent-tun-routing.mjs`), which uses the Wintun + Job Object router in `native/windows-tun-router` (`EnvaraWinTunRouter.exe`) and the privacy hook in `native/windows-privacy-hook` (`EnvaraPrivacyHook.dll`); `npm run dist:win` builds `routing:build:win:tun` and `routing:build:win:hook`. That route also reports `ready:false` and `productionReady:false` pending native Windows acceptance. The WinDivert candidate is still built by `npm run routing:build:win` and staged by `scripts/prepare-windows-desktop.mjs`.
 
-## Current acceptance boundary
+Within this retained WinDivert component, the capture source uses the unmodified, officially signed **WinDivert 2.2.2-A x64** driver and a separate Envara user-mode DLL/Go service. The old custom WFP kernel driver remains under `driver/` as an inactive alternative; it is not built, installed or required by this route. This avoids applying for our own kernel-driver signing certificate merely to build this candidate. Administrator permission and native driver-trust checks are still necessary for eventual installation.
+
+## Candidate acceptance boundary
 
 **Application routing is not ready for arbitrary software.** `ready`, `dns`, `failClosed` and `verification.passed` remain false. `prepareRoute` and `launch` refuse to run. There is no command, RPC, environment variable or editable acceptance file that overrides this gate. Status/setup inspect protected files and hashes; they do not load a DLL, install a service or open a driver. Cross-compilation is source/build evidence only.
 
@@ -37,7 +39,7 @@ Software using an already-running single-instance process, an existing system se
 - `x64/EnvaraAppRouting.exe`, `EnvaraCapture.dll`, `WinDivert.dll`, `WinDivert64.sys`, `capture-provenance.json`, full WinDivert corresponding source, licenses and provenance.
 - `arm64/EnvaraAppRouting.exe` and an explicit `CAPTURE-UNAVAILABLE.txt`; there are no falsely labelled ARM64 driver resources.
 
-The Electron application packages these under `resources/app-routing/win32/<arch>/`. RPC version 1 uses stdin/stdout and the installed local named pipe. `setup` does not implicitly install or activate a privileged component. Build artifacts cannot create a passing acceptance record. Publication is paused.
+The retained cross-host preparation (`scripts/prepare-windows-desktop.mjs`) stages this WinDivert candidate under `resources/app-routing/win32/<arch>/`; the current `npm run dist:win` package path instead builds the Wintun router and privacy hook described in the status above. RPC version 1 uses stdin/stdout and the installed local named pipe. `setup` does not implicitly install or activate a privileged component. Build artifacts cannot create a passing acceptance record. Publication is paused.
 
 ## Source checks and primary sources
 
@@ -51,4 +53,4 @@ The Electron application packages these under `resources/app-routing/win32/<arch
 - [DNS application settings apply to the current process, Windows 11+](https://learn.microsoft.com/en-us/windows/win32/api/windns/nf-windns-dnssetapplicationsettings)
 - [DoH cache age and DNS TTL](https://www.rfc-editor.org/rfc/rfc8484.html#section-5.1)
 
-Envara's own source is MIT; ProxyBridge's retained MIT attribution and WinDivert's original LGPLv3/GPLv2 licensing apply to their respective components. The Go helper retains Go/x/sys BSD notices. The MIT application license does not replace third-party licenses. The custom driver source under `driver/` would still require its own Microsoft-signing/deployment process if selected later; it is not the default implemented route.
+Envara's own source is MIT; ProxyBridge's retained MIT attribution and WinDivert's original LGPLv3/GPLv2 licensing apply to their respective components. The Go helper retains Go/x/sys BSD notices. The MIT application license does not replace third-party licenses. The custom driver source under `driver/` would still require its own Microsoft-signing/deployment process if selected later; it is not built, installed or required by this candidate or by the current Wintun/privacy-hook route.

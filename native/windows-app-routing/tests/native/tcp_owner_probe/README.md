@@ -1,5 +1,9 @@
 # TCP owner observation probe
 
+**Status:** Standalone research probe for TCP owner observation. The current
+`WindowsTransparentTunRouting` Wintun + Job Object route (`native/windows-tun-router`)
+does not consume its output.
+
 This standalone probe never loads WinDivert, installs a service, changes routing
 or DNS, or authorizes a captured packet. With no arguments it creates no traffic.
 `--run-local` creates only its own IPv4 loopback listener and client sockets.

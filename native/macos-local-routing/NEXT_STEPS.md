@@ -1,5 +1,7 @@
 # 可以实际落地的三个补齐方向
 
+**现状：** 本文是可选 `ENVARA_MAC_ROUTING_BACKEND=app-proxy` 诊断路线的后续计划，属于历史方案，不是当前默认 `transparent-pf` 路线的实现说明。该路线当前默认使用零 PF 的 `transparent-pf`（`native/macos-transparent-pf`、`electron/macos-transparent-pf-routing.mjs`），本目录的 `launch()` 仍拒绝生产启动。
+
 本目录的诊断接口已经可供既有、唯一的 capture 使用。先把明确 PID、UDP 与上游失联矩阵验收做好，再扩大到 Notion。该步骤不需要重新安装、申请签名或开启第二个 capture。
 
 ## 冷启动：同 PID 预 exec 探针

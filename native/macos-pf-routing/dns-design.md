@@ -1,6 +1,6 @@
 # PF/GID/owned-utun DNS boundary
 
-This document describes a diagnostic and a restricted launch candidate. It does not qualify the attached-application adapter.
+**Status:** This is the DNS diagnostic and restricted-launch design for the optional `pf-utun` backend, not the current default `transparent-pf` route (`native/macos-transparent-pf`, `electron/macos-transparent-pf-routing.mjs`). It describes a diagnostic and a restricted launch candidate. It does not qualify the attached-application adapter.
 
 ## What PF can identify
 

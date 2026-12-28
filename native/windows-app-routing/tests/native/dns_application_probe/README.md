@@ -1,5 +1,7 @@
 # Windows application DNS probe (driver-free, x64)
 
+**现状：** 本探针是独立的 Windows DNS API 实验，不属于当前 Windows 透明 TUN/隐私 Hook 路线（`electron/windows-transparent-tun-routing.mjs`、`native/windows-tun-router`、`native/windows-privacy-hook`）。当前 `dns_hooks.cpp` 通过 `RegisterSplitDnsHooks()` 拦截 `GetAddrInfo`、`GetAddrInfoW` 和 `GetAddrInfoExW`，并不调用 `DnsSetApplicationSettings`；本探针结果不能作为当前路线的保护证明。
+
 独立的受控实验程序，只研究 Windows DNS API 的实际行为。它不依赖 Envara、WinDivert 或服务，不改接口 DNS、注册表、hosts 或 NRPT，不注入第三方进程。当前只支持 Windows x64，应用 DNS API 的官方最低版本为 **build 22000**。它不是保护适配器，JSON 中所有 `ready`、`coverage`、`fail_closed` 始终为 `false`。
 
 ## 编译与运行

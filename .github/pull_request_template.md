@@ -7,6 +7,9 @@
 写明执行的检查、平台和源码/打包路径；区分模拟、原生测试与未验收部分。
 List the checks, platform and source/packaged path; distinguish fixtures from native acceptance.
 
+界面改动请说明固定简体中文界面及 `跟随系统` / `浅色` / `深色` 外观检查；路由或链接改动请写明 Windows Wintun/隐私钩子、macOS 路由和打开链接前实际出口检测的验证范围，不要把源码改动写成平台实机验收。
+For UI changes, note the Simplified Chinese-only interface and checked `跟随系统` / `浅色` / `深色` appearance modes. For routing or link changes, state the Windows Wintun/privacy-hook, macOS routing and pre-open egress-check scope; do not present source changes as native platform acceptance.
+
 ## 截图与边界 / Screenshots and limits
 
 界面变化附脱敏截图；说明仍未验证的范围。 / Include redacted screenshots for UI changes and any unverified scope.

@@ -1,7 +1,18 @@
 # macOS PF native primitives
 
-This directory implements per-environment PF group routing without a Network
-Extension entitlement. This document describes the low-level primitives; the
+**Status:** This directory is the retained optional `pf-utun` backend and its
+shared native primitives, selected only when
+`ENVARA_MAC_ROUTING_BACKEND=pf-utun` (see `electron/main.mjs`). The current
+default macOS attached-application route is `transparent-pf`: a userspace utun
+with a dedicated GID in `native/macos-transparent-pf` and
+`electron/macos-transparent-pf-routing.mjs`, with zero PF rules and zero
+`pfctl` calls. Shared modules such as `policy.mjs` and
+`notion-socks-reader.mjs` remain used by the current routes; `gui-contract.md`
+and `INSTALLATION_CONTRACT.md` are the optional PF helper contracts.
+
+This directory implements PF group routing for an attached application selected
+by an environment, without a Network Extension entitlement. This document
+describes the low-level primitives; the
 [application adapter contract](gui-contract.md) and
 [installation contract](INSTALLATION_CONTRACT.md) define their integration.
 Generic `ready` and `protected` claims remain false without native acceptance.

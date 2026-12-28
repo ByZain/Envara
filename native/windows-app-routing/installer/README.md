@@ -1,5 +1,7 @@
 # Windows component installer candidate
 
+**Status:** This installer targets the retained WinDivert `EnvaraAppRouting.exe` / `EnvaraCapture.dll` bundle only. It does not install the current `WindowsTransparentTunRouting` route (`EnvaraWinTunRouter.exe` from `native/windows-tun-router` plus `EnvaraPrivacyHook.dll` from `native/windows-privacy-hook`).
+
 `Install-AppRouting.ps1` is a reviewable Windows x64 component installer. Its default command is **Validate**, which reads the selected bundle, signatures, ACLs and service registration. `Plan` is also read-only. Neither command executes bundle code, loads a DLL/driver, starts capture, registers a service or changes network configuration.
 
 This script and the source-built `EnvaraAppRouting.exe`/`EnvaraCapture.dll` are candidates. An unsigned service EXE is reported as `NotSigned`; it is not a production-signed release. Package validation and a running service do not establish DNS isolation, crash protection, Secure Boot/HVCI compatibility or Windows routing acceptance. All results keep `captureActivated`, `acceptanceVerified` and `launchEnabled` false. The service's existing acceptance gate remains authoritative.

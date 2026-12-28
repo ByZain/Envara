@@ -1,10 +1,20 @@
 # Native launch guardian slice
 
+**Status:** This library belongs to the optional `pf-utun` native helper, not the
+current default `transparent-pf` route. The current source is compiled into
+`envara-pf-native` (`native/macos-pf-routing/Makefile` and
+`scripts/build-macos-pf-routing.mjs`) and called by `app-supervisor.c` with
+authority supplied by `app-native-factory.m`; the earlier frozen-832 snapshot
+did not include it. Production readiness and whole-guard crash acceptance
+remain false.
+
 `launch-guardian.c` is a linkable blocking C library for the **actual parent** of
 a staged application. It is independent of the Node controller. It creates no
-groups, PF rules, route, DNS settings or tunnel, and never resumes a child.
-All reports keep `ready`, `protected_ready` and `whole_guard_crash_verified`
-false. It is not installed or linked into the frozen 832 component.
+groups, PF rules, route, DNS settings or tunnel. It does not resume a child on
+its own: it sends `SIGCONT` only to the verified stopped direct child after an
+explicit `B` resume byte passes fresh persistent-deny, resume-authority and
+stopped-child identity checks. All reports keep `ready`, `protected_ready` and
+`whole_guard_crash_verified` false.
 
 The loop registers birth-bound `kqueue` watches for the controller, managed core
 and owned front. Dependency exit or exec, identity change, nonrenewable monotonic
@@ -25,16 +35,15 @@ native callbacks** must freshly verify persistent denial and scope quiescence.
 Missing checks refuse arming. Failed or absent recovery leaves FD custody held.
 Observers/checkers must be bounded and run only in the isolated native process.
 
-Concrete integration point: the future fixed native GUI launch entry must obtain
-its sealed registration/lease, own the original utun FD or verified SCM_RIGHTS
-duplicate, commit denial, stage with `envara_gui_stage`, and call
+The current fixed parent path is `app-supervisor.c`, which calls
 `envara_launch_guard_run` **in the same process that forked the GUI child**. The
-root controller, authenticated managed core, and owned front supply its watched
-identities. Connect the compiled checks to the sealed lease and live PF ownership
-reader, and to complete owned-GID/descendant/helper inventory. The existing
-`launch-fixture` and `tunnel-core` entries are not patched. The controller still
-needs a fixed native entry, independent recovery channel, before-resume barrier,
-durable revocation checks, installer/source inventory and readiness integration.
+native factory supplies the sealed registration/lease, the original utun FD or
+verified duplicate, the watched controller/core/front identities, and the live
+persistent-deny and scope-quiescence callbacks. Production readiness, a fixed
+GUI entry through `main.c` dispatch (which still passes a `NULL` provider),
+whole-guard crash protection and actual native application/DNS/routing
+acceptance remain open. The existing `launch-fixture` and `tunnel-core` entries
+are not patched.
 
 `envara_launch_guard_isolate_descriptors` is a child-side boundary for that
 isolated entry: close descriptors >=3 except the explicit held set and mark the
@@ -45,13 +54,14 @@ any multithreaded process. The normal application exec also needs the existing
 POSIX_SPAWN_CLOEXEC_DEFAULT boundary.
 
 Tests compile the native library with Clang `-Wall -Wextra -Werror` in an own
-temporary directory and execute 18 real non-root scenarios. They cover abrupt
-controller SIGKILL, dependency death and live same-birth exec, lease expiry despite
-KEEP, signal/EOF/malformed revocation, FD closure/custody, premature release,
-actual descendant-held scope, denial-check failure, wrong birth/parent, duplicate
-peer, missing authority, unprivileged production, aliased pipes and wrong custody
-type. FD tests include a descriptor above the lowered soft limit. The denial
-callback is explicitly a fixture stub: no kernel policy exists.
+temporary directory and run real non-root scenarios (plus separate custody and
+typed-retry fixtures). They cover abrupt controller SIGKILL, dependency death
+and live same-birth exec, lease expiry despite KEEP, signal/EOF/malformed
+revocation, FD closure/custody, premature release, actual descendant-held scope,
+denial-check failure, wrong birth/parent, duplicate peer, missing authority,
+unprivileged production, aliased pipes and wrong custody type. FD tests include
+a descriptor above the lowered soft limit. The denial callback is explicitly a
+fixture stub: no kernel policy exists.
 Fixture scope proof is an anonymous pipe whose writer is held by every test child,
 not a substitute for production process inventory. The own child exits on parent
 death only to prevent orphan fixtures; arbitrary apps do not have that behavior.

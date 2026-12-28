@@ -1,5 +1,7 @@
 # 原版 macOS Redirector 外部组件候选
 
+**现状：** 本目录是可选 `ENVARA_MAC_ROUTING_BACKEND=app-proxy` 路线（`electron/macos-application-routing.mjs` 接入 `MacOSLocalRoutingAdapter`）的诊断组件。当前默认的 macOS 附加软件路线是零 PF 的 `transparent-pf`（`native/macos-transparent-pf`、`electron/macos-transparent-pf-routing.mjs`）。
+
 本目录实现 `mitmproxy-macos 0.12.11` 原版签名组件的依赖核验、真实 Unix peer 核验、精确 PID 流转发和私有控制协议。`launch()` 仍拒绝生产保护启动；`ready`、`protectedLaunchAllowed`、`verification.passed` 和全部验收 `verification.checks` 保持 false。
 
 原版组件保持 `Mitmproxy Redirector.app` 名称、bundle ID、签名和 Team `S8XHQB96PW`。Envara 不把它的系统扩展重新嵌入自有签名 app，也不安装 CA 或解密 TLS。TLS 字节通过认证 SOCKS CONNECT 原样转发，证书验证由被接入的软件执行。原版 app 的独立安装和系统许可是另外的显式步骤；本目录的 `setup()` 只读核验。

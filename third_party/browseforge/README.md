@@ -2,6 +2,8 @@
 
 [繁體中文](README.zh-TW.md)
 
+> **Envara vendoring note:** This directory vendors BrowseForge v2.1.15 from commit `fa9e0bb670e749706a9c8f2d4095333347d6c521` (MIT; original `LICENSE` preserved); Envara's desktop-specific patches are recorded in [`ENVARA_UPSTREAM.md`](ENVARA_UPSTREAM.md). With `ENVARA_DESKTOP_BUNDLED_DRIVER=1`, Envara uses its pre-packaged read-only Playwright driver and does not download replacements (`internal/browser/manager.go`). A profile that requires an Envara-managed proxy, or an enforced HTTP(S) bridge, refuses standalone REST/MCP/Playwright launches with `MANAGED_PROXY_REQUIRED` and must be started through Envara (`internal/browser/manager.go`). The remainder of this file is upstream documentation.
+
 BrowseForge is an automation-ready anti-detect browser workspace for teams that need repeatable, isolated browser identities across desktop, server, Docker, REST API, MCP, and Playwright workflows.
 
 It combines Firefox/Camoufox, Chromium/CloakBrowser, and the source-level BrowseForge Chromium runtime with profile isolation, fingerprint management, remote control, backup/restore, and agent-friendly automation surfaces.

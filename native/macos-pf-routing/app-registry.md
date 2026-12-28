@@ -1,5 +1,10 @@
 # Native application registry source
 
+**Status:** This registry belongs to the optional `pf-utun` native helper
+(`envara-pf-native`), not the current default `transparent-pf` route.
+Production signature, privileges and live PF behavior require separate
+acceptance.
+
 `app-registry.c` implements registration, immutable snapshot copying, current
 version resolution and storage retirement for the native PF helper. Its
 inspection results always have `ready=false` and `protected_ready=false`.

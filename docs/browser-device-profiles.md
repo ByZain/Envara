@@ -1,12 +1,14 @@
 # 浏览器设备档案与语言
 
-本文描述 Envara 1.1.1 的当前实现，发布目标为 macOS arm64；版本化验收范围见[验证说明](verification.md#111-发布验证)。维护者付款、三内核身份与资料迁移等历史实测保留各自版本归属。基本设置选择名称、网络和内核；设备覆盖与手动参数位于 **高级设置**。
+本文描述 Envara 1.3.3 的当前源码实现，发布目标为 Windows x64 与 macOS Apple Silicon（arm64）；版本化验收范围见[验证说明](verification.md)。维护者付款、三内核身份与资料迁移等历史实测保留各自版本归属；源码核对不代表 1.3.3 安装包验收。基本设置选择名称、引用的网络出口和内核；设备覆盖与手动参数位于 **高级设置**。
 
 ## 自动与固定档案
 
 三个 provider 的新环境在创建时生成并保存身份：Chromium provider 保存种子及一组相容的设备参数，Camoufox 保存按目标 OS 生成的完整结构化模板与其支持的噪声参数。重新打开复用已保存身份，不在启动时重新随机。有限模板不保证每个硬件字段唯一，也不表示所有浏览器信号都已随机化。
 
 复制创建新身份，保留显式设备约束，不复制原浏览资料；导入保留已有身份配置，不把它作为新环境重新生成。旧环境保留既有档案、种子、手动设置和浏览资料，不进行隐式迁移。旧 BrowseForge Chromium 档案若种子为零、依赖原 profile ID 派生身份，导入后新 ID 可能改变派生结果，不能承诺完整身份一致；正常新生成身份及已保存的非零旧种子在已测范围内保留。
+
+固定模板只对 `cloakbrowser`、`camoufox` 和 `browseforge-chromium` 开放，并且必须匹配本机平台；跨平台配置需要明确改用自定义。普通编辑、保留同一模板的保存以及导入不会重新套用几何参数；旧自定义和已导入身份继续保留。
 
 | Provider | 0.5.24 基线真实内核观测与边界 |
 | --- | --- |
@@ -35,9 +37,17 @@
 | BrowseForge Chromium | 屏幕宽高、像素比、逻辑线程、网页可见内存 | 可用屏幕区域、窗口和 viewport 由原生 persona 派生；GPU、字体与内核身份不由此模板替换 |
 | Camoufox | 屏幕和可用区域、外层窗口尺寸与位置、像素比、逻辑线程 | Firefox 没有对应的网页内存参数，不映射 RAM；内层 viewport 保留原生行为。外层窗口尺寸固定，不能承诺随用户拖动更新 |
 
-仅在新环境明确选择固定模板，或旧环境明确切换模板时应用相应字段。普通编辑、保留同一模板的保存以及导入不会重新套用几何参数；旧自定义和已导入身份继续保留。固定标签的导入必须具备一致的完整字段，缺失或冲突时拒绝，不补造另一套身份。
+仅在新环境明确选择固定模板，或旧环境明确切换模板时应用相应字段。固定标签的导入必须具备一致的完整字段，缺失或冲突时拒绝，不补造另一套身份。复制保留选定的固定规格并生成新身份；导入保留导出的指纹、来源记录和种子。Camoufox 的模板转换还核对已保存的 OS 身份：旧身份跨 OS，或包含 GPU/字体但无法确认来源时，要求保留自定义配置，不能只更换平台标签。以上是 1.0.0 的实现规则，最终安装包中的真实内核与窗口行为仍需验证；已完成的实测范围见[验证说明](verification.md)。
 
-复制保留选定的固定规格并生成新身份；导入保留导出的指纹、来源记录和种子。Camoufox 的模板转换还核对已保存的 OS 身份：旧身份跨 OS，或包含 GPU/字体但无法确认来源时，要求保留自定义配置，不能只更换平台标签。以上是 1.0.0 的实现规则，最终安装包中的真实内核与窗口行为仍需验证；已完成的实测范围见[验证说明](verification.md)。
+### 高级设置字段
+
+高级区域按 provider 提供“设备模板（可选）”（内核自动生成或本机平台模板）、“隐私防护”（标准/严格/停用）、“语言”（跟随网络出口/固定语言）、“时区”（跟随网络出口/固定时区，或显示已保存配置）、“指纹平台”、“指纹种子”、“随机生成种子”、“屏幕宽度/高度”、“启动页面”和“备注”。Camoufox 会显示“Camoufox 自动管理设备指纹，无需设置内存。固定模板会固定外层窗口尺寸。”；语言字段说明“浏览器语言与 Envara 界面语言独立；网站可能自行选择语言。”。
+
+## 生产浏览器启动路径
+
+桌面浏览器服务调用固定 BrowseForge Go sidecar。`third_party/browseforge/internal/browser/manager.go` 根据内核选择启动器：CloakBrowser 与 BrowseForge Chromium 走 `launchChromium`，Camoufox 走 `launchFirefox`；`electron/runtime.mjs` 只服务 smoke、旧版或兼容路径，不是生产浏览器的主启动路径。
+
+生产 Chromium 启动配置指纹种子（`--fingerprint=<seed>`）、非代理 UDP 阻断、隐私参数和所选时区/locale。Windows 上还可注入只处理链接的浏览器协议 guard；该注入失败时只记录 `slog.Warn` 并继续启动，因此不能把浏览器侧协议 guard 描述为所有路径 fail-closed。附加软件透明路由中的协议 guard 限制见[附加软件路由](application-routing-options.md)。
 
 ## UA、GPU 与字体
 
@@ -61,13 +71,14 @@ Camoufox 启动时通过扩展目录内的自有本地页面验证扩展已就�
 
 BrowseForge Chromium 与 CloakBrowser 的当前接入范围是页面和 frame，不覆盖 worker WebSocket；Camoufox 临时扩展的 worker 行为尚未实测，不宣称已覆盖。上述机制不代表无法绕过的网络安全边界、完整遥测过滤或服务端账户关联防护。不同 provider 的接入与真实内核验收分别记录在[验证说明](verification.md)，不能从页面测试推断 worker 或所有内核已通过。
 
-## 语言的不同层次
+## 界面外观与语言
 
-- **界面语言：** Envara 的界面选择，与环境无关；首次启动推荐系统语言并由用户确认。
-- **浏览器：** 自动模式按网络地区推荐 locale，也可手动指定。请求语言、JavaScript 和 Intl 由对应内核接入处理。网站仍可按账户、Cookie、URL或服务端规则显示其他语言。
-- **终端与 Claude：** 从宿主实际可用 locale 中选择有效 UTF-8 值，缺少请求 locale 时显示回退结果。LANG/LC_ALL 只传给自有子进程。
-- **附加软件：** 接收同一有效子进程环境，但原生软件可能忽略语言提示。这不覆盖系统语言、字体或任意定位 API。
+- **界面语言：** Envara 固定为简体中文，没有语言选择器或首次启动语言步骤；旧版本保存的其他语言值会被接受并忽略。界面语言与环境、浏览器 locale 相互独立。
+- **外观：** 支持跟随系统、浅色和深色；缺少设置的旧工作区沿用深色。`nativeTheme.themeSource` 只作用于 Envara，不修改宿主外观，也不改变受管浏览器、终端或附加软件的语言与时区。
+- **浏览器：** 自动模式按网络地区推荐 locale，也可手动指定。请求语言、JavaScript 和 Intl 由对应内核接入处理。网站仍可按账户、Cookie、URL 或服务端规则显示其他语言。
+- **终端与 Claude：** 从宿主实际可用 locale 中选择有效 UTF-8 值，缺少请求 locale 时显示回退结果。`LANG`/`LC_ALL` 只传给自有子进程；保存的坐标不替换系统定位。
+- **附加软件：** macOS 透明路线传递规范化后的上下文 BCP47/POSIX locale（并设 `-AppleLanguages`/`-AppleLocale`）；Windows 子进程环境固定使用 `en-US`/`en_US.UTF-8`，再由隐私 Hook 按所选上下文处理 locale、时区与标识。不能笼统认为所有平台都把同一个有效 locale 直接传给附加软件。
 
 0.5.24 基线的地区测试使用明确标注的合成网络位置，核对传入坐标、语言与时区是否被内核消费；它不证明真实公网 IP、国家或住宅地址。真实出口需要另经指定代理检测。
 
-实现依据：[档案规范](../shared/browser-device-profile.mjs)、[表单规则](../src/browser-device-form.mjs)、[服务映射](../electron/browseforge-service.mjs)、[子进程 locale](../electron/workspace-context.mjs)。受控浏览器检查脚本见[设备验收](../scripts/verify-browser-device-profile.mjs)；其结果不能替代真实账户、所有内核或跨平台验收。
+实现依据：[档案规范](../shared/browser-device-profile.mjs)、[表单](../src/ProfileForm.jsx)、[表单规则](../src/browser-device-form.mjs)、[界面语言](../shared/interface-languages.mjs)、[外观](../shared/appearance.mjs)、[服务映射](../electron/browseforge-service.mjs)、[生产启动器](../third_party/browseforge/internal/browser/manager.go)、[Chromium 启动与隐私参数](../third_party/browseforge/internal/browser/launch_chromium.go)、[WebSocket 隐私](../third_party/browseforge/internal/browser/privacy.go)、[子进程 locale](../electron/workspace-context.mjs)。受控浏览器检查脚本见[设备验收](../scripts/verify-browser-device-profile.mjs)；其结果不能替代真实账户、所有内核或跨平台验收。

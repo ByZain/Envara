@@ -7,26 +7,28 @@ Envara's original application code is licensed under the MIT License. Third-part
 | Component | License | Copyright / source |
 | --- | --- | --- |
 | Electron 44.6.0 | MIT | Electron contributors; 2013–2020 GitHub Inc. · [source](https://github.com/electron/electron) |
-| React and React DOM | MIT | Meta Platforms, Inc. and affiliates · [source](https://github.com/facebook/react) |
-| Vite | MIT | 2019–present VoidZero Inc. and Vite contributors · [source](https://github.com/vitejs/vite) |
-| @vitejs/plugin-react | MIT | 2019–present Yuxi (Evan) You and Vite contributors · [source](https://github.com/vitejs/vite-plugin-react) |
-| Phosphor Icons | MIT | 2020 Phosphor Icons · [source](https://github.com/phosphor-icons/react) |
-| BrowseForge vendored backend | MIT | 2026 BrowseForge contributors · [preserved license](third_party/browseforge/LICENSE) |
+| React and React DOM 19.2.0 | MIT | Meta Platforms, Inc. and affiliates · [source](https://github.com/facebook/react) |
+| Vite 6.4.2 | MIT | 2019–present VoidZero Inc. and Vite contributors · [source](https://github.com/vitejs/vite) |
+| @vitejs/plugin-react 5.0.4 | MIT | 2019–present Yuxi (Evan) You and Vite contributors · [source](https://github.com/vitejs/vite-plugin-react) |
+| @phosphor-icons/react 2.1.10 | MIT | 2020 Phosphor Icons · [source](https://github.com/phosphor-icons/react) |
+| BrowseForge vendored backend v2.1.15 | MIT | 2026 BrowseForge contributors · [preserved license](third_party/browseforge/LICENSE) |
 | EasyPrivacy tracker list (unmodified, commit `93c1d90`) | GPLv3+ or CC BY-SA 3.0+ (dual) | The EasyList authors (https://easylist.to/) · [notice and licence](third_party/browseforge/internal/browser/trackerlists/easyprivacy/NOTICE.md) · [pinned files and hashes](third_party/browseforge/internal/browser/trackerlists/easyprivacy/provenance.json) |
 | Mihomo v1.19.32 proxy core | GPLv3 | Upstream authors and contributors · [preserved license](third_party/proxy-core/LICENSE) · [fixed source record](third_party/proxy-core/SOURCE.md) |
 | WinDivert 2.2.2-A x64 DLL / original signed driver | LGPLv3 / GPLv2 upstream choice | Basil and contributors · [retained full license](native/windows-app-routing/capture/vendor/WinDivert-LICENSE) · [pinned preparation](scripts/prepare-windivert.mjs) |
 | ProxyBridge TCP NAT technique | MIT | 2025 Anof-cyber/InterceptSuite · [retained license](native/windows-app-routing/capture/LICENSE) · [fixed source attribution](native/windows-app-routing/capture/PROVENANCE.md) |
-| Playwright Go binding | MIT | 2020 Max Schmitt · [license](https://github.com/mxschmitt/playwright-go/blob/main/LICENSE) |
-| CloakBrowser JavaScript wrapper | MIT | 2026 CloakHQ · [license](https://github.com/CloakHQ/CloakBrowser/blob/main/LICENSE) |
-| Playwright client and official driver | Apache-2.0 | Microsoft Corporation · [license](https://github.com/microsoft/playwright/blob/main/LICENSE) |
-| electron-builder | MIT | 2015 Loopline Systems · [source](https://github.com/electron-userland/electron-builder) |
+| Playwright Go binding v0.6000.0 | MIT | 2020 Max Schmitt · [license](https://github.com/mxschmitt/playwright-go/blob/main/LICENSE) |
+| CloakBrowser JavaScript wrapper 0.5.12 | MIT | 2026 CloakHQ · [license](https://github.com/CloakHQ/CloakBrowser/blob/main/LICENSE) |
+| Playwright client and official driver 1.60.0 | Apache-2.0 | Microsoft Corporation · [license](https://github.com/microsoft/playwright/blob/main/LICENSE) |
+| electron-builder 26.15.3 | MIT | 2015 Loopline Systems · [source](https://github.com/electron-userland/electron-builder) |
 | node-pty 1.1.0 | MIT | 2012–2015 Christopher Jeffrey · [source](https://github.com/microsoft/node-pty/tree/v1.1.0) |
 | @xterm/xterm 6.0.0 | MIT | xterm.js authors; SourceLair; Christopher Jeffrey · [source](https://github.com/xtermjs/xterm.js) |
 | @xterm/headless 6.0.0 | MIT | xterm.js authors; SourceLair; Christopher Jeffrey · [source](https://github.com/xtermjs/xterm.js/tree/6.0.0) |
 | @xterm/addon-fit 0.11.0 | MIT | 2019 xterm.js authors · [source](https://github.com/xtermjs/xterm.js/tree/master/addons/addon-fit) |
+| @xterm/addon-webgl 0.19.0 | MIT | 2018 xterm.js authors · [source](https://github.com/xtermjs/xterm.js/tree/master/addons/addon-webgl) |
 | socks 2.8.10 | MIT | 2013 Josh Glazebrook · [source](https://github.com/JoshGlazebrook/socks) |
 | https-proxy-agent 9.1.0 / socks-proxy-agent 10.1.0 | MIT | 2013 Nathan Rajlich · [source](https://github.com/TooTallNate/proxy-agents) |
 | ipaddr.js 2.5.0 | MIT | 2011–2017 whitequark · [source](https://github.com/whitequark/ipaddr.js) |
+| unzipper 0.12.5 | MIT | 2012–2013 Near Infinity Corporation · [source](https://github.com/ZJONSSON/node-unzipper) |
 
 Desktop package resources retain Electron 44.6.0's unmodified MIT license at `licenses/electron/LICENSE` and its runtime distribution's Chromium and third-party notices at `licenses/electron/LICENSES.chromium.html`. Electron includes Chromium, Node.js and additional components that retain their respective licenses. Transitive dependencies and build tools may carry additional licenses; their notices are retained in their distributions.
 
@@ -34,7 +36,7 @@ Desktop package resources retain Electron 44.6.0's unmodified MIT license at `li
 
 BrowseForge v2.1.15 is incorporated at commit `fa9e0bb670e749706a9c8f2d4095333347d6c521`. Its original MIT copyright and license are preserved under `third_party/browseforge/`. Envara applies local desktop lifecycle, manual identity, and integration patches. The source baseline is recorded in [ENVARA_UPSTREAM.md](third_party/browseforge/ENVARA_UPSTREAM.md).
 
-The prepared backend resources include a compiled Go sidecar, the official Playwright driver 1.60.0 and its Node.js runtime. The Go standard library uses the Go project's BSD-style license; Node.js carries its own MIT and third-party notices. The resource builders retain the Go runtime and module licenses in `build/backend/licenses/`, and the driver, binding, Node and bundled dependency notices beside the prepared driver. Build provenance records exact versions and checksums. These generated resources are excluded from the source repository and are separate from browser-engine binaries.
+The prepared backend resources include a compiled Go 1.25.0 sidecar, the official Playwright driver 1.60.0 and its Node.js 24.18.0 runtime. The Go standard library uses the Go project's BSD-style license; Node.js carries its own MIT and third-party notices. The resource builders retain the Go runtime and module licenses in `build/backend/licenses/`, and the driver, binding, Node and bundled dependency notices beside the prepared driver. Build provenance records exact versions and checksums. These generated resources are excluded from the source repository and are separate from browser-engine binaries.
 
 ### Build-time Camoufox identity data
 

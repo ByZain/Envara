@@ -1,5 +1,7 @@
 ## Scope
 
+**Status:** This is a standalone prototype for the optional PF/owned-utun experiments; the current default `transparent-pf` route does not use this broker.
+
 This is a bounded, unprivileged **independent DNS-SD IPC prototype**. It is not connected to the production PF helper, installer, adapter, or launch gates. `ready`, `productionReady`, and `systemDNSRouteSupported` remain false.
 
 The native Unix front accepts only registered owned fixture processes. It checks kernel Unix peer PID/UID, process birth time, fixture executable path, and the owning Node process as parent, then rechecks identity before each request/reply. Each private socket has one immutable route/environment context. The JavaScript resolver is injected; this implementation contains no host DNS resolver or direct network fallback.

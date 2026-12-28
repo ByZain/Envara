@@ -1,11 +1,17 @@
 # Fixed native application commands
 
-This source slice implements a standalone command dispatcher and a private
-native preparation-ticket store. It directly uses `app-registry` for real
-registration, current-version resolution and retirement. No installation or
-frozen routing resource includes these new files yet.
+**Status:** These commands are part of the optional `pf-utun` native helper,
+not the current default `transparent-pf` route. The source is compiled into
+`envara-pf-native` (`native/macos-pf-routing/Makefile` and
+`scripts/build-macos-pf-routing.mjs`) and dispatched from `main.c`. Every
+response keeps readiness and protection false; production readiness and live
+native acceptance remain incomplete.
 
-Exact commands for future dispatch from the fixed `envara-pf-native` entry:
+This source implements a standalone command dispatcher and a private native
+preparation-ticket store. It directly uses `app-registry` for real
+registration, current-version resolution and retirement.
+
+Exact commands dispatched from the fixed `envara-pf-native` entry:
 
 ```text
 app-register REGISTRATION_UUID VERSION_UUID ORIGINAL.app PREVIOUS_VERSION_UUID_OR_-
@@ -13,6 +19,12 @@ app-plan REGISTRATION_UUID VERSION_UUID ENVIRONMENT_UUID RUN_UUID
 app-retire REGISTRATION_UUID
 app-ticket-prepare TICKET_UUID REGISTRATION_UUID VERSION_UUID ENVIRONMENT_UUID RUN_UUID
 app-ticket-inspect TICKET_UUID
+app-current REGISTRATION_UUID
+app-delete REGISTRATION_UUID
+app-data-delete REGISTRATION_UUID
+app-storage-inventory
+app-reclaim-generations REGISTRATION_UUID VERSION_UUID RUN_UUID
+gui-launch-lease TICKET_UUID
 ```
 
 Production refuses outside the fixed root-owned native entry. There is no
@@ -20,8 +32,14 @@ fixture CLI, arbitrary command/argv/environment, proxy password, UID/GID or
 caller-manifest override. `app-plan` and ticket inspection open existing stores
 read-only. Plan can report a verified registered app while honestly reporting
 the unavailable environment authority. Every response keeps readiness and
-protection false. `gui-launch-lease` deliberately refuses in the transient
-dispatcher: it requires a persistent native supervisor entry.
+protection false. `app-reclaim-generations` requires the authenticated
+controller's sealed lease after confirmed native stop (see `app-registry.md`).
+`gui-launch-lease` is routed to `envara_app_supervisor_run` by `app-command.c`;
+`main.c` passes a `NULL` provider, so that dispatch refuses with
+`LIVE_FIXED_NATIVE_SUPERVISOR_AUTHORITY_REQUIRED`. The live supervisor path runs
+inside `app-transport.c` for the staged `app-tunnel-run` route with the compiled
+native factory provider; the standalone `app-supervisor-main.c` entry is
+fixture-tested only.
 
 The separate root-`0700` store is
 `/Library/PrivilegedHelperTools/io.envara.pf-app-tickets`. Its immutable records
@@ -43,12 +61,10 @@ stopped child before returning. Failed adoption cancels only the known leader,
 retains the consumed ticket and deny, and marks the lifecycle uncertain; it
 does not claim family quiescence or release protection.
 
-Required integration remains concrete: add this dispatcher to authenticated
-fixed native `main`, install the new source/resources through the ordinary
-reviewed build, provide native read-only environment lease inspection and live
-deny/route/front/DNS/independent-guardian verification, and implement the
-persistent `gui-launch-lease` keeper with exact child custody. Connect UI app
-selection/registration IDs and the production coordinator to these commands.
-Root-store/signature operation, real console bootstrap, helper boundaries,
-whole-guard and live network acceptance remain unverified. No production
-resume implementation is added by this slice.
+Remaining integration: provide native read-only environment lease inspection and
+live deny/route/front/DNS/independent-guardian verification, wire the persistent
+`gui-launch-lease` keeper/provider into the fixed production entry, and connect
+UI app selection/registration IDs and the production coordinator to these
+commands. Root-store/signature operation, real console bootstrap, helper
+boundaries, whole-guard and live network acceptance remain unverified. The
+`main.c` dispatch still opens no production resume path.

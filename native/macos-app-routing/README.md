@@ -1,5 +1,14 @@
 # macOS application routing
 
+**Status:** This is the retained optional `app-proxy` Network Extension backend,
+selected only when `ENVARA_MAC_ROUTING_BACKEND=app-proxy` (see
+`electron/main.mjs`). The current default macOS attached-application route is
+`transparent-pf`: a zero-PF userspace utun with a dedicated GID in
+`native/macos-transparent-pf` and `electron/macos-transparent-pf-routing.mjs`.
+This Network Extension path requires Apple Developer signing/provisioning and
+native acceptance; the unsigned build is refused at authorization with all
+native checks false.
+
 This is a native source implementation for Envara's attached applications. It is
 not a global TUN, system proxy, or a wrapper that relies on `HTTP_PROXY`.
 
@@ -352,14 +361,14 @@ activation, never starts capture as a side effect of status.
 owned native subset only after build-byte and native authorization checks.
 The work and cleanup budget is 115 seconds, with at most two additional seconds
 for unconfirmed helper teardown; uncertainty prevents later mutations. It
-cannot launch user software or generate a production receipt. The current
-unsigned build was actually refused at authorization before opening fixture
-listeners or starting fixture processes; all native checks remain false.
-Current source verification is 157 Swift tests and 281 Node tests (279 pass and
-two explicit Chromium skips). The earlier lease snapshot also verified 12
-rebuilt native refusal gates; the latest default plan remains read-only. These do not
-prove first-packet, whole guardian/provider crash, unrelated desktop software,
-or Notion routing.
+cannot launch user software or generate a production receipt. The recorded
+unsigned build was refused at authorization before opening fixture listeners or
+starting fixture processes; all native checks remain false.
+The historical snapshot at commit `cbfe241` (2026-10-10) recorded 157 Swift tests
+and 281 Node tests (279 pass and two explicit Chromium skips), plus 12 rebuilt
+native refusal gates from an earlier lease snapshot. Those counts are historical
+and must be rerun for the current source; they do not prove first-packet, whole
+guardian/provider crash, unrelated desktop software, or Notion routing.
 
 Fixtures have bounded JSON commands for synthetic DNS names, reserved numeric
 TCP/UDP endpoints and at most two copies of their own executable. Control uses a
