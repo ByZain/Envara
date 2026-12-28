@@ -53,6 +53,7 @@ test('on Windows, showManagedApplicationWindow focuses by pid via PowerShell wit
   assert.equal(calls[0].at(-1), '3456');
   await assert.rejects(showManagedApplicationWindow({ pid: null, platform: 'win32', run: run('OK') }), { code: 'APPLICATION_WINDOW_UNAVAILABLE' });
   await assert.rejects(showManagedApplicationWindow({ pid: 3456, platform: 'win32', run: run('MISSING') }), { code: 'APPLICATION_WINDOW_UNAVAILABLE' });
+  await assert.rejects(showManagedApplicationWindow({ pid: 3456, platform: 'win32', run: run('BACKGROUND') }), { code: 'APPLICATION_WINDOW_IN_BACKGROUND' }, 'a refused switch must not be reported as shown');
 });
 
 test('sign-in data is cleared for one application or a whole environment, only inside user-owned UserData', async t => {

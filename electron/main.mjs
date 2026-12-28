@@ -881,6 +881,16 @@ app.on('before-quit', event => {
   if (applicationUpdates.quitAuthorized) return;
   void ownedQuit.handle(event).catch(error => console.error('Unable to complete shutdown:', error.message));
 });
+const PROTOCOL_CALLBACK_MESSAGES = Object.freeze({
+  shown: { type: 'link', message: '已将登录回调送回附加软件' },
+  background: { type: 'info', message: '登录回调已送达，请点击任务栏中的软件图标继续' },
+  failed: { type: 'error', message: '登录回调未送达，请确认软件正在境舱中运行，然后重试' },
+});
+function announceProtocolCallback(event) {
+  for (const { window: view, kind } of views.values()) if (!view.isDestroyed() && kind === 'workspace') {
+    view.webContents.send('envara:link-event', event);
+  }
+}
 // Hand a captured sign-in callback back to the attached application that is
 // still running inside its environment. The native hook pipe and the backend
 // CDP poll can report the same redirect, so each trimmed URL is delivered once
@@ -901,11 +911,17 @@ async function deliverCapturedProtocolCallback(url) {
   }
   if (typeof applications?.routing?.deliverProtocolCallback !== 'function') return null;
   const delivered = await applications.routing.deliverProtocolCallback({ url: key }).catch(() => null);
-  if (!delivered?.delivered) return null;
-  void showManagedApplicationWindow({ registrationId: delivered.registrationId, pid: delivered.rootPid }).catch(() => {});
-  for (const { window: view, kind } of views.values()) if (!view.isDestroyed() && kind === 'workspace') {
-    view.webContents.send('envara:link-event', { type: 'link', message: '已自动将登录回调送回运行中的附加软件' });
+  if (!delivered?.delivered) {
+    // Let the user's next click retry immediately instead of being deduplicated.
+    recentProtocolCallbacks.delete(key);
+    announceProtocolCallback(PROTOCOL_CALLBACK_MESSAGES.failed);
+    return null;
   }
+  // The native hook waits for this function while the browser is still busy
+  // with the click, so the window switch must not hold up the reply.
+  void showManagedApplicationWindow({ registrationId: delivered.registrationId, pid: delivered.rootPid })
+    .then(() => PROTOCOL_CALLBACK_MESSAGES.shown, () => PROTOCOL_CALLBACK_MESSAGES.background)
+    .then(announceProtocolCallback);
   return delivered;
 }
 // Poll the Windows backend for browser sign-in callbacks, and hand each one
