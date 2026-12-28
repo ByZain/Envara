@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { existsSync } from 'node:fs';
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { inspectApplicationCompatibility } from '../electron/application-compatibility.mjs';
 import {
   ElevatedWinTunDaemonClient,
@@ -72,6 +72,25 @@ test('inspectApplicationCompatibility accepts Windows Electron and Squirrel Clau
   await writeFile(plainExe, makeMinimalPE(2));
   const plainRes = await inspectApplicationCompatibility(plainExe, { platform: 'win32', verifySignature: false });
   assert.equal(plainRes.supported, false);
+});
+
+test('Windows attached-app Home provides the known folders used by system file dialogs', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'envara-win-home-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const ids = {
+    dataRoot: root,
+    environmentId: '11111111-1111-4111-8111-111111111111',
+    registrationId: '22222222-2222-4222-8222-222222222222',
+  };
+  const { home } = await prepareWindowsAttachedAppDataPaths(ids);
+  for (const name of ['Desktop', 'Documents', 'Downloads', 'Favorites', 'Music', 'Pictures', 'Videos']) {
+    assert.ok((await stat(path.join(home, name))).isDirectory(), name);
+  }
+  // A later launch keeps whatever the user saved there.
+  const saved = path.join(home, 'Desktop', 'saved.txt');
+  await writeFile(saved, 'keep');
+  await prepareWindowsAttachedAppDataPaths(ids);
+  assert.equal(await readFile(saved, 'utf8'), 'keep');
 });
 
 test('Windows transparent app launch args & env stay proxy-unaware and isolate user directories', async t => {
@@ -267,6 +286,7 @@ test('WindowsTransparentTunRouting attaches suspended process to Job before resu
     inspectApplication: async p => ({ path: p, executablePath: p, identity: 'path:' + 'a'.repeat(64), name: 'Claude' }),
     verifyUpstream: async () => { steps.push('verify-socks'); },
     checkTunConflict: async () => ({ conflict: false }),
+    isHostTakeoverAllowed: () => true,
     exec: (_file, _args, _opts, cb) => cb(null, ''),
     daemonClient: fakeDaemon,
   });
@@ -353,6 +373,7 @@ test('WindowsTransparentTunRouting snapshot clears stale active and uncertain cl
     inspectApplication: async p => ({ path: p, executablePath: p, identity: 'path:' + 'c'.repeat(64), name: 'Claude' }),
     verifyUpstream: async () => {},
     checkTunConflict: async () => ({ conflict: false }),
+    isHostTakeoverAllowed: () => true,
     exec: (_file, _args, _opts, cb) => cb(null, ''),
     daemonClient: fakeDaemon,
   });
@@ -490,6 +511,7 @@ test('WindowsTransparentTunRouting activates EnvaraPrivacyHook.dll for attached-
     inspectApplication: async p => ({ path: p, executablePath: p, identity: 'path:' + 'a'.repeat(64), name: 'Claude' }),
     verifyUpstream: async () => {},
     checkTunConflict: async () => ({ conflict: false }),
+    isHostTakeoverAllowed: () => true,
     exec: (_file, _args, _opts, cb) => cb(null, ''),
     daemonClient: fakeDaemon,
   });
@@ -572,6 +594,7 @@ test('WindowsTransparentTunRouting refuses launch when competing global TUN VPN 
     inspectApplication: async p => ({ path: p, executablePath: p, identity: 'path:' + 'b'.repeat(64), name: 'Claude' }),
     verifyUpstream: async () => {},
     checkTunConflict: async () => ({ conflict: true, interface: 'Meta', destination: '0.0.0.0/0', reason: 'competing-tun-vpn' }),
+    isHostTakeoverAllowed: () => true,
     exec: (_file, _args, _opts, cb) => cb(null, ''),
   });
 
@@ -733,6 +756,7 @@ test('WindowsTransparentTunRouting.beginShutdown wakes running attached app so A
     inspectApplication: async p => ({ path: p, executablePath: p, identity: 'path:' + 'c'.repeat(64), name: 'Claude' }),
     verifyUpstream: async () => {},
     checkTunConflict: async () => null,
+    isHostTakeoverAllowed: () => true,
     exec: (_file, _args, _opts, cb) => cb(null, ''),
   });
   routing.spawnSuspendedProcess = () => ({
@@ -889,6 +913,7 @@ test('deliverProtocolCallback relays a protocol link into the running app job wi
     inspectApplication: async p => ({ path: p, executablePath: p, identity: 'path:' + 'a'.repeat(64), name: 'Claude' }),
     verifyUpstream: async () => {},
     checkTunConflict: async () => ({ conflict: false }),
+    isHostTakeoverAllowed: () => true,
     exec: (_file, _args, _opts, cb) => cb(null, ''),
     daemonClient: fakeDaemon,
   });
@@ -1040,6 +1065,7 @@ function fakeProtocolChild(respond) {
 async function makeWindowsLaunchRouting(t, {
   getLinkPipeConfig = () => ({ pipePath: '\\\\.\\pipe\\envara-link-launch-test', token: 'f'.repeat(64) }),
   respond = () => null,
+  isHostTakeoverAllowed = () => true,
 } = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'envara-win-launch-'));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -1048,13 +1074,15 @@ async function makeWindowsLaunchRouting(t, {
   await writeFile(hookDll, 'hook');
   await writeFile(appExe, makeMinimalPE(2));
   const daemonRequests = [];
+  const daemonCalls = [];
   const fakeDaemon = {
     utun: '',
     dnsPipe: '\\\\.\\pipe\\envara-wintun-test-dns',
     token: 'b'.repeat(64),
     isAlive: () => true,
-    ensureConnected: async () => ({ utun: 'EnvaraAttachTun' }),
+    ensureConnected: async () => { daemonCalls.push('ensureConnected'); return { utun: 'EnvaraAttachTun' }; },
     request: async payload => {
+      daemonCalls.push(payload.op);
       daemonRequests.push(payload);
       if (payload.op === 'attach-session') return { ok: true, utun: 'EnvaraAttachTun' };
       if (payload.op === 'stop-session') return { ok: true, cleaned: true };
@@ -1072,6 +1100,7 @@ async function makeWindowsLaunchRouting(t, {
     inspectCompatibility: async () => ({ supported: true, adapter: 'chromium-front' }),
     verifyUpstream: async () => {},
     checkTunConflict: async () => ({ conflict: false }),
+    isHostTakeoverAllowed,
     exec: (_file, _args, _opts, cb) => cb(null, ''),
     daemonClient: fakeDaemon,
     spawn: () => {
@@ -1089,7 +1118,7 @@ async function makeWindowsLaunchRouting(t, {
     network: { ok: true, ip: '203.0.113.10' },
     proxyEndpoint: { protocol: 'socks5', host: '127.0.0.1', port: 10808, username: 'u', password: 'p' },
   };
-  return { root, hookDll, appExe, routing, daemonRequests, spawnCalls, application, context };
+  return { root, hookDll, appExe, routing, daemonRequests, daemonCalls, spawnCalls, application, context };
 }
 
 const launchOK = request => request.op === 'resume'
@@ -1242,5 +1271,83 @@ test('deliverProtocolCallback applies the same hook and link-pipe checks to the 
 
   await fixture.routing.stopControlledNotionTrial({ applicationId: fixture.application.id });
   await runPromise;
+  await fixture.routing.housekeeping?.catch(() => {});
+});
+
+test('Windows launch refuses before resource creation when host takeover is missing, false, throws or is not strictly true', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'envara-win-takeover-refuse-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const appExe = path.join(root, 'claude.exe');
+  const application = { id: 'app_takeover', profileId: 'prof_1', path: appExe, executablePath: appExe, identity: 'path:' + 'a'.repeat(64), name: 'Claude', args: [] };
+  const context = {
+    profileId: 'prof_1',
+    timezone: 'UTC',
+    network: { ok: true, ip: '203.0.113.10' },
+    proxyEndpoint: { protocol: 'socks5', host: '127.0.0.1', port: 10808, username: 'u', password: 'p' },
+  };
+  for (const [name, isHostTakeoverAllowed] of [
+    ['omitted', undefined],
+    ['false', () => false],
+    ['throws', () => { throw new Error('takeover-state-unavailable'); }],
+    ['async-throws', async () => { throw new Error('takeover-state-unavailable'); }],
+    ['truthy-string', () => 'true'],
+    ['truthy-number', () => 1],
+    ['null', () => null],
+  ]) await t.test(name, async subtest => {
+    const calls = { exec: 0, spawn: 0, connect: 0, request: 0, inspect: 0 };
+    const routing = new WindowsTransparentTunRouting({
+      dataRoot: path.join(root, 'data'),
+      tunRouterPath: path.join(root, 'EnvaraWinTunRouter.exe'),
+      ...(isHostTakeoverAllowed ? { isHostTakeoverAllowed } : {}),
+      inspectApplication: async p => { calls.inspect++; return { path: p, executablePath: p, identity: 'path:' + 'a'.repeat(64), name: 'Claude' }; },
+      verifyUpstream: async () => {},
+      checkTunConflict: async () => ({ conflict: false }),
+      exec: (_file, _args, _opts, cb) => { calls.exec++; cb(null, ''); },
+      spawn: () => { calls.spawn++; throw new Error('spawn must not run'); },
+      daemonClient: {
+        isAlive: () => false,
+        ensureConnected: async () => { calls.connect++; return { utun: '' }; },
+        request: async () => { calls.request++; return { ok: true }; },
+        close: async () => {},
+      },
+    });
+    await assert.rejects(
+      routing.controlledNotionTrial({ activationAuthorized: true, application, context }),
+      error => error.code === 'APPLICATION_HOST_TAKEOVER_DISABLED' && error.message === '尚未允许境舱接管本机网络，未启动附加软件。',
+    );
+    assert.deepEqual(calls, { exec: 0, spawn: 0, connect: 0, request: 0, inspect: 0 });
+    const snapshot = routing.controlledNotionTrialSnapshot({ applicationId: application.id });
+    assert.equal(snapshot.phase, 'failed');
+    assert.equal(snapshot.errorCode, 'APPLICATION_HOST_TAKEOVER_DISABLED');
+    assert.equal(snapshot.active, false);
+    assert.equal(snapshot.cleanupComplete, true);
+    assert.equal(snapshot.cleanupUncertain, false);
+    assert.equal(snapshot.cleanupRetryable, false);
+    assert.equal(snapshot.initialFailure?.code, 'APPLICATION_HOST_TAKEOVER_DISABLED');
+    await routing.housekeeping?.catch(() => {});
+  });
+});
+
+test('Windows launch rechecks host takeover and refuses before connecting to the daemon', async t => {
+  let checks = 0;
+  const fixture = await makeWindowsLaunchRouting(t, {
+    respond: launchOK,
+    isHostTakeoverAllowed: () => ++checks === 1,
+  });
+  await assert.rejects(
+    fixture.routing.controlledNotionTrial({ activationAuthorized: true, application: fixture.application, context: fixture.context }),
+    error => error.code === 'APPLICATION_HOST_TAKEOVER_DISABLED' && error.message === '尚未允许境舱接管本机网络，未启动附加软件。',
+  );
+  assert.equal(checks, 2);
+  assert.equal(fixture.spawnCalls.length, 0);
+  assert.deepEqual(fixture.daemonCalls, []);
+  assert.equal(fixture.daemonRequests.length, 0);
+  const snapshot = fixture.routing.controlledNotionTrialSnapshot({ applicationId: fixture.application.id });
+  assert.equal(snapshot.phase, 'failed');
+  assert.equal(snapshot.errorCode, 'APPLICATION_HOST_TAKEOVER_DISABLED');
+  assert.equal(snapshot.active, false);
+  assert.equal(snapshot.cleanupComplete, true);
+  assert.equal(snapshot.cleanupUncertain, false);
+  assert.equal(fixture.routing.runs.size, 0);
   await fixture.routing.housekeeping?.catch(() => {});
 });

@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -525,6 +526,13 @@ func runSpawnSuspended() int {
 		environment = &envBlock[0]
 	}
 
+	familyToken, err := createFamilyMarkedToken()
+	if err != nil {
+		emitSpawnError("FAMILY_MARK_FAILED", "create family-marked token: "+err.Error())
+		return 1
+	}
+	defer familyToken.Close()
+
 	var startup windows.StartupInfo
 	startup.Cb = uint32(unsafe.Sizeof(startup))
 	var processInfo windows.ProcessInformation
@@ -532,8 +540,16 @@ func runSpawnSuspended() int {
 	// child; the process starts suspended so the elevated daemon can attach
 	// its Job Object before any user code runs.
 	creationFlags := uint32(windows.CREATE_SUSPENDED | windows.CREATE_UNICODE_ENVIRONMENT)
-	if err := windows.CreateProcess(applicationName, commandLine, nil, nil, false, creationFlags, environment, currentDir, &startup, &processInfo); err != nil {
-		emitSpawnError("SPAWN_FAILED", "CreateProcess failed: "+err.Error())
+	createErr := windows.CreateProcessAsUser(familyToken, applicationName, commandLine, nil, nil, false, creationFlags, environment, currentDir, &startup, &processInfo)
+	runtime.KeepAlive(applicationName)
+	runtime.KeepAlive(commandLine)
+	runtime.KeepAlive(currentDir)
+	runtime.KeepAlive(environment)
+	runtime.KeepAlive(envBlock)
+	runtime.KeepAlive(&startup)
+	runtime.KeepAlive(familyToken)
+	if createErr != nil {
+		emitSpawnError("SPAWN_FAILED", "CreateProcessAsUser failed: "+createErr.Error())
 		return 1
 	}
 	defer windows.CloseHandle(processInfo.Process)

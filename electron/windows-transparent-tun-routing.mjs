@@ -54,6 +54,11 @@ export function buildWindowsEnvironmentIdentity(profileId) {
   };
 }
 
+// Windows resolves these known folders through %USERPROFILE%, which attached
+// applications see as the scoped Home. A missing folder makes the system file
+// dialogs fail with "Desktop is unavailable", so create the empty folders.
+const WINDOWS_HOME_KNOWN_FOLDERS = Object.freeze(['Desktop', 'Documents', 'Downloads', 'Favorites', 'Music', 'Pictures', 'Videos']);
+
 export async function prepareWindowsAttachedAppDataPaths({ dataRoot, environmentId, registrationId }) {
   const base = path.join(dataRoot, environmentId, registrationId);
   await mkdir(base, { recursive: true });
@@ -66,6 +71,9 @@ export async function prepareWindowsAttachedAppDataPaths({ dataRoot, environment
   const localAppData = path.join(home, 'AppData', 'Local');
   const sharedData = path.join(base, 'SharedData');
   const privacyBin = path.join(base, 'PrivacyBin');
+  for (const dir of WINDOWS_HOME_KNOWN_FOLDERS) {
+    await mkdir(path.join(home, dir), { recursive: true });
+  }
   await mkdir(appData, { recursive: true });
   await mkdir(localAppData, { recursive: true });
   await mkdir(sharedData, { recursive: true });
@@ -531,12 +539,14 @@ export class WindowsTransparentTunRouting {
     getDirectRulesConfig = null,
     privacyHookDllPath = null,
     getLinkPipeConfig = null,
+    isHostTakeoverAllowed = null,
   } = {}) {
     if (typeof dataRoot !== 'string' || !path.isAbsolute(dataRoot)) throw fail('APPLICATION_ROUTING_UNAVAILABLE');
     this.dataRoot = dataRoot;
     this.tunRouterPath = tunRouterPath;
     this.privacyHookDllPath = typeof privacyHookDllPath === 'string' && privacyHookDllPath.trim() ? privacyHookDllPath : null;
     this.getLinkPipeConfig = typeof getLinkPipeConfig === 'function' ? getLinkPipeConfig : null;
+    this.isHostTakeoverAllowed = typeof isHostTakeoverAllowed === 'function' ? isHostTakeoverAllowed : null;
     this.inspectApplication = inspectApplication;
     this.inspectCompatibility = inspectCompatibility;
     this.onEvent = onNotionTrialEvent;
@@ -898,6 +908,14 @@ export class WindowsTransparentTunRouting {
     return linkPipeCfg;
   }
 
+  async assertHostTakeoverAllowed() {
+    let allowed = false;
+    if (typeof this.isHostTakeoverAllowed === 'function') {
+      try { allowed = await this.isHostTakeoverAllowed() === true; } catch { allowed = false; }
+    }
+    if (!allowed) throw fail('APPLICATION_HOST_TAKEOVER_DISABLED', '尚未允许境舱接管本机网络，未启动附加软件。');
+  }
+
   async controlledNotionTrial({ application, context, activationAuthorized } = {}) {
     if (this.closed || this.closing) throw fail('APPLICATION_ROUTING_CLOSED');
     if (activationAuthorized !== true || !validWindowsExecutablePath(application?.path) || !safeId(application?.id) || !safeId(application?.profileId)) {
@@ -970,6 +988,7 @@ export class WindowsTransparentTunRouting {
       };
       try {
         this.emitEvent(state, 'verifying');
+        await this.assertHostTakeoverAllowed();
         let aborted = abortStart();
         if (aborted) return aborted;
         const availability = await this.controlledNotionTrialAvailability();
@@ -1017,6 +1036,7 @@ export class WindowsTransparentTunRouting {
         state.phase = 'authorizing';
         this.emitEvent(state, 'authorizing');
         aborted = abortStart(); if (aborted) return aborted;
+        await this.assertHostTakeoverAllowed();
         await this.daemon.ensureConnected();
         aborted = abortStart(); if (aborted) return aborted;
         if (this.daemon.utun) this.activeUtun = this.daemon.utun;

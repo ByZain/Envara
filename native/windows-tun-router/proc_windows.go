@@ -33,7 +33,10 @@ var (
 	procQueryInformationJobObj  = modKernel32.NewProc("QueryInformationJobObject")
 )
 
-const jobObjectBasicAccountingInformationClass = 1
+const (
+	jobObjectBasicAccountingInformationClass = 1
+	jobObjectBasicProcessIDListClass         = 3
+)
 
 type jobObjectBasicAccountingInfo struct {
 	TotalUserTime             int64
@@ -79,10 +82,13 @@ type pcbSnapshot struct {
 type windowsProcessResolver struct {
 	mu        sync.Mutex
 	snapshots map[string]pcbSnapshot
+	query     func(network string) ([]pcbEntry, error)
 }
 
+var errFlowOwnerNotFound = errors.New("no live socket owns this flow")
+
 func newWindowsProcessResolver() *windowsProcessResolver {
-	return &windowsProcessResolver{snapshots: make(map[string]pcbSnapshot)}
+	return &windowsProcessResolver{snapshots: make(map[string]pcbSnapshot), query: queryPCBEntries}
 }
 
 func (r *windowsProcessResolver) loadSnapshot(network string, forceRefresh bool) (pcbSnapshot, bool, error) {
@@ -93,34 +99,40 @@ func (r *windowsProcessResolver) loadSnapshot(network string, forceRefresh bool)
 			return snap, true, nil
 		}
 	}
-	var entries []pcbEntry
-	switch network {
-	case "tcp":
-		v4, err := queryExtendedTable(procGetExtendedTcpTable, windows.AF_INET, tcpTableClassOwnerPIDAll)
-		if err != nil {
-			return pcbSnapshot{}, false, err
-		}
-		v6, err := queryExtendedTable(procGetExtendedTcpTable, windows.AF_INET6, tcpTableClassOwnerPIDAll)
-		if err != nil {
-			return pcbSnapshot{}, false, err
-		}
-		entries = append(parseTCP4Table(v4), parseTCP6Table(v6)...)
-	case "udp":
-		v4, err := queryExtendedTable(procGetExtendedUdpTable, windows.AF_INET, udpTableClassOwnerPID)
-		if err != nil {
-			return pcbSnapshot{}, false, err
-		}
-		v6, err := queryExtendedTable(procGetExtendedUdpTable, windows.AF_INET6, udpTableClassOwnerPID)
-		if err != nil {
-			return pcbSnapshot{}, false, err
-		}
-		entries = append(parseUDP4Table(v4), parseUDP6Table(v6)...)
-	default:
-		return pcbSnapshot{}, false, errors.New("unsupported network: " + network)
+	entries, err := r.query(network)
+	if err != nil {
+		return pcbSnapshot{}, false, err
 	}
 	snap := pcbSnapshot{createdAt: time.Now(), entries: entries}
 	r.snapshots[network] = snap
 	return snap, false, nil
+}
+
+func queryPCBEntries(network string) ([]pcbEntry, error) {
+	switch network {
+	case "tcp":
+		v4, err := queryExtendedTable(procGetExtendedTcpTable, windows.AF_INET, tcpTableClassOwnerPIDAll)
+		if err != nil {
+			return nil, err
+		}
+		v6, err := queryExtendedTable(procGetExtendedTcpTable, windows.AF_INET6, tcpTableClassOwnerPIDAll)
+		if err != nil {
+			return nil, err
+		}
+		return append(parseTCP4Table(v4), parseTCP6Table(v6)...), nil
+	case "udp":
+		v4, err := queryExtendedTable(procGetExtendedUdpTable, windows.AF_INET, udpTableClassOwnerPID)
+		if err != nil {
+			return nil, err
+		}
+		v6, err := queryExtendedTable(procGetExtendedUdpTable, windows.AF_INET6, udpTableClassOwnerPID)
+		if err != nil {
+			return nil, err
+		}
+		return append(parseUDP4Table(v4), parseUDP6Table(v6)...), nil
+	default:
+		return nil, errors.New("unsupported network: " + network)
+	}
 }
 
 func queryExtendedTable(proc *windows.LazyProc, family uint32, tableClass uint32) ([]byte, error) {
@@ -276,6 +288,10 @@ func matchPCBEntry(entries []pcbEntry, network string, source, destination netip
 	var localFB, wildcardFB pcbEntry
 	var hasLocalFB, hasWildcardFB bool
 	for _, entry := range entries {
+		// PID 0 marks a socket without a live owner (for example TIME_WAIT).
+		if entry.pid == 0 {
+			continue
+		}
 		if entry.local.Port() != source.Port() || entry.local.Addr().BitLen() != srcAddr.BitLen() {
 			continue
 		}
@@ -315,27 +331,29 @@ func matchPCBEntry(entries []pcbEntry, network string, source, destination netip
 	return pcbEntry{}, pcbMatchNone
 }
 
-func (r *windowsProcessResolver) lookupPID(network string, source, destination netip.AddrPort) (uint32, bool) {
+// lookupPID returns the live owner of a flow. A failed or stale lookup is
+// retried once against a fresh table; any remaining failure is reported so the
+// caller can fail closed instead of assuming an ordinary host process.
+func (r *windowsProcessResolver) lookupPID(network string, source, destination netip.AddrPort) (uint32, error) {
 	source = normalizeAddrPort(source)
 	destination = normalizeAddrPort(destination)
+	lastErr := errFlowOwnerNotFound
 	for attempt := 0; attempt < 2; attempt++ {
 		snap, fromCache, err := r.loadSnapshot(network, attempt > 0)
 		if err != nil {
-			return 0, false
+			lastErr = err
+			continue
 		}
 		entry, kind := matchPCBEntry(snap.entries, network, source, destination)
-		if kind == pcbMatchNone {
-			if fromCache {
-				continue
-			}
-			return 0, false
-		}
 		if fromCache && kind != pcbMatchExact {
 			continue
 		}
-		return entry.pid, true
+		if kind == pcbMatchNone {
+			return 0, errFlowOwnerNotFound
+		}
+		return entry.pid, nil
 	}
-	return 0, false
+	return 0, lastErr
 }
 
 type processKey struct {
@@ -397,18 +415,6 @@ func processIdentityFromHandle(handle windows.Handle, pid uint32) (processKey, b
 		return processKey{}, false
 	}
 	return processKey{pid: pid, creationTime: created}, true
-}
-
-func processIdentityKey(pid uint32) (processKey, bool) {
-	if pid == 0 {
-		return processKey{}, false
-	}
-	handle, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
-	if err != nil {
-		return processKey{}, false
-	}
-	defer windows.CloseHandle(handle)
-	return processIdentityFromHandle(handle, pid)
 }
 
 func isProcessInJob(process windows.Handle, job windows.Handle) (bool, error) {
@@ -519,12 +525,30 @@ func (m *windowsJobManager) count() int {
 }
 
 func (m *windowsJobManager) isPIDInJobs(pid uint32) (string, bool) {
+	sessionID, managed, err := m.sessionForPID(pid)
+	return sessionID, err == nil && managed
+}
+
+// sessionForPID reports which registered session a live process belongs to. An
+// error means membership could not be established, which is not evidence that
+// the process is an ordinary host process.
+func (m *windowsJobManager) sessionForPID(pid uint32) (string, bool, error) {
 	if pid == 0 {
-		return "", false
+		return "", false, errors.New("invalid pid")
 	}
-	key, alive := processIdentityKey(pid)
+	handle, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil {
+		if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+			// The Job Objects are ours, so their member lists stay readable
+			// even when a protected process refuses to be opened.
+			return m.sessionFromJobLists(pid)
+		}
+		return "", false, fmt.Errorf("open process %d: %w", pid, err)
+	}
+	defer windows.CloseHandle(handle)
+	key, alive := processIdentityFromHandle(handle, pid)
 	if !alive {
-		return "", false
+		return "", false, fmt.Errorf("process %d is unavailable or already exited", pid)
 	}
 	now := time.Now()
 	m.mu.Lock()
@@ -532,24 +556,18 @@ func (m *windowsJobManager) isPIDInJobs(pid uint32) (string, bool) {
 		_, sessionExists := m.sessions[entry.sessionID]
 		if !entry.matched || sessionExists {
 			m.mu.Unlock()
-			return entry.sessionID, entry.matched
+			return entry.sessionID, entry.matched, nil
 		}
 	}
-	jobs := make(map[string]windows.Handle, len(m.sessions))
-	for id, job := range m.sessions {
-		jobs[id] = job
-	}
+	jobs := m.jobsLocked()
 	m.mu.Unlock()
 
-	handle, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
-	if err != nil {
-		return "", false
-	}
-	defer windows.CloseHandle(handle)
 	sessionID := ""
+	var memberErr error
 	for id, job := range jobs {
 		member, err := isProcessInJob(handle, job)
 		if err != nil {
+			memberErr = err
 			continue
 		}
 		if member {
@@ -557,13 +575,76 @@ func (m *windowsJobManager) isPIDInJobs(pid uint32) (string, bool) {
 			break
 		}
 	}
+	if sessionID == "" && memberErr != nil {
+		return "", false, fmt.Errorf("query job membership of process %d: %w", pid, memberErr)
+	}
 	m.mu.Lock()
 	if len(m.cache) >= pidJobCacheMaxEntries {
 		clear(m.cache)
 	}
 	m.cache[key] = pidJobCacheEntry{sessionID: sessionID, matched: sessionID != "", createdAt: now}
 	m.mu.Unlock()
-	return sessionID, sessionID != ""
+	return sessionID, sessionID != "", nil
+}
+
+func (m *windowsJobManager) jobsLocked() map[string]windows.Handle {
+	jobs := make(map[string]windows.Handle, len(m.sessions))
+	for id, job := range m.sessions {
+		jobs[id] = job
+	}
+	return jobs
+}
+
+func (m *windowsJobManager) sessionFromJobLists(pid uint32) (string, bool, error) {
+	m.mu.Lock()
+	jobs := m.jobsLocked()
+	m.mu.Unlock()
+	var listErr error
+	for id, job := range jobs {
+		pids, err := jobProcessIDs(job)
+		if err != nil {
+			listErr = err
+			continue
+		}
+		for _, member := range pids {
+			if member == uintptr(pid) {
+				return id, true, nil
+			}
+		}
+	}
+	if listErr != nil {
+		return "", false, fmt.Errorf("list job members: %w", listErr)
+	}
+	return "", false, nil
+}
+
+// jobProcessIDs reads JOBOBJECT_BASIC_PROCESS_ID_LIST: two DWORD counters
+// followed by pointer-sized process IDs.
+func jobProcessIDs(job windows.Handle) ([]uintptr, error) {
+	const headerWords = int(8 / unsafe.Sizeof(uintptr(0)))
+	for capacity := 256; capacity <= 1<<16; capacity *= 4 {
+		buf := make([]uintptr, headerWords+capacity)
+		r1, _, callErr := procQueryInformationJobObj.Call(
+			uintptr(job),
+			uintptr(jobObjectBasicProcessIDListClass),
+			uintptr(unsafe.Pointer(&buf[0])),
+			uintptr(len(buf))*unsafe.Sizeof(buf[0]),
+			0,
+		)
+		if r1 == 0 {
+			if errors.Is(callErr, windows.ERROR_MORE_DATA) {
+				continue
+			}
+			return nil, callErr
+		}
+		counters := (*[2]uint32)(unsafe.Pointer(&buf[0]))
+		assigned, listed := int(counters[0]), int(counters[1])
+		if listed < assigned || listed > capacity {
+			continue
+		}
+		return buf[headerWords : headerWords+listed], nil
+	}
+	return nil, errors.New("job process list is too large")
 }
 
 func (m *windowsJobManager) terminate(sessionID string) bool {

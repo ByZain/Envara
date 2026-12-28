@@ -13,6 +13,7 @@ import { showManagedApplicationWindow } from './application-window.mjs';
 import { TerminalLinkChannel, LinkSocketServer } from './terminal-link-channel.mjs';
 import { LinkRouter } from './link-router.mjs';
 import { LinkPreferences } from './link-preferences.mjs';
+import { HostNetworkTakeover } from './host-network-takeover.mjs';
 import { createLinkRoutingControls } from './link-routing-controls.mjs';
 import { EnvaraService } from './service.mjs';
 import { BrowserRuntime } from './runtime.mjs';
@@ -101,6 +102,7 @@ let notionTrialAvailabilityPending = null;
 let notionTrialReserved = false;
 let notionDiagnostics;
 let attachedAppDataRoot = null;
+let hostNetworkTakeover = null;
 let windowsAppLinkPipe = null;
 let protocolCallbackTimer = null;
 let lastProtocolCallbackSeq = 0;
@@ -165,6 +167,7 @@ async function fullWorkspaceSnapshot(value) {
       controlledNotionTrialAvailable: availability.controlledNotionTrialAvailable === true,
       controlledNotionTrialErrorCode: availability.errorCode ?? null,
       tunConflict: tunConflict?.detected === true ? tunConflict : null,
+      ...(process.platform === 'win32' && hostNetworkTakeover ? { hostTakeover: { enabled: hostNetworkTakeover.snapshot().enabled === true } } : {}),
       ...(!applicationState.applicationRouting.ready && availability.controlledNotionTrialAvailable !== true ? {
         message: '应用网络组件尚未通过完整验证，软件暂不能启动。',
         status: 'incomplete',
@@ -290,7 +293,7 @@ const applicationMethods = new Set(['saveApplication', 'startApplication', 'stop
   'getApplicationRoutingStatus', 'setupApplicationRouting', 'setApplicationLinkBrowser']);
 for (const method of [...applicationMethods, 'pickApplication', 'listLocalApplications', 'applicationIcon',
   'showApplicationWindow', 'clearApplicationData', 'signInData', 'deleteSignInData', 'linkRouterStatus', 'setLinkRouter',
-  'requestSystemLinkRouting', 'disableSystemLinkRouting',
+  'requestSystemLinkRouting', 'disableSystemLinkRouting', 'setHostNetworkTakeover',
   'previewProxyNetwork', 'searchNetworkAddress', 'checkEnvironmentNetwork', 'openNetworkLocationMap']) allowedMethods.add(method);
 for (const method of ['runNotionTrial', 'stopNotionTrial', 'notionTrialSnapshot', 'exportNotionDiagnostics', 'applicationStorage', 'reclaimApplicationStorage']) allowedMethods.add(method);
 allowedMethods.add('exportEnvironment');
@@ -516,6 +519,13 @@ async function handleCall(method, args = {}, caller = window) {
   if (method === 'setLinkRouter') return linkRoutingControls.setPreference(args.enabled);
   if (method === 'requestSystemLinkRouting') return linkRoutingControls.requestSystem();
   if (method === 'disableSystemLinkRouting') return linkRoutingControls.disableSystem();
+  if (method === 'setHostNetworkTakeover') {
+    if (process.platform !== 'win32' || !hostNetworkTakeover) throw Object.assign(new Error('仅 Windows 支持允许附加软件接管本机网络。'), { code: 'APPLICATION_HOST_TAKEOVER_UNAVAILABLE' });
+    if (typeof args.enabled !== 'boolean') throw Object.assign(new Error('本机网络接管设置无效。'), { code: 'APPLICATION_HOST_TAKEOVER_REQUEST_INVALID' });
+    const saved = await hostNetworkTakeover.setEnabled(args.enabled);
+    void publish();
+    return { enabled: saved.enabled === true };
+  }
   if (method === 'signInData') return signInDataSnapshot();
   if (method === 'deleteSignInData') {
     if (typeof args.id !== 'string' || args.id.length > 80) throw Object.assign(new Error('未找到这份登录数据。'), { code: 'SIGN_IN_DATA_NOT_FOUND' });
@@ -935,6 +945,10 @@ async function initializeDesktopServices({ checkOpen }) {
   const dataDir = app.getPath('userData');
   if (!await applicationUpdates.beforeStartup({ checkOpen, step: initializeStep })) return;
   await initializeStep('data-directory', () => mkdir(dataDir, { recursive: true, mode: 0o700 }));
+  if (process.platform === 'win32') {
+    hostNetworkTakeover = new HostNetworkTakeover({ dataDir });
+    await initializeStep('host-network-takeover', () => hostNetworkTakeover.load());
+  }
   signInNames = new SignInDataNames({ dataDir });
   if (isSmoke || process.env.ENVARA_BACKEND === 'legacy') {
     const runtime = new BrowserRuntime({ cacheDir: isSmoke && process.env.ENVARA_SMOKE_ENGINE_DIR ? process.env.ENVARA_SMOKE_ENGINE_DIR : path.join(dataDir, 'engines'), onChange: publish });
@@ -1161,6 +1175,7 @@ async function initializeDesktopServices({ checkOpen }) {
           tunRouterPath: path.join(routingRoot, 'win32', process.arch, 'EnvaraWinTunRouter.exe'),
           privacyHookDllPath,
           getDirectRulesConfig,
+          isHostTakeoverAllowed: () => hostNetworkTakeover?.snapshot().enabled === true,
           getLinkPipeConfig: () => windowsAppLinkPipe?.config() ?? null,
           onNotionTrialEvent: event => { console.info('Envara attached application', JSON.stringify(event)); syncProtocolCallbackPolling(); void publish(); },
           onNotionTrialDiagnostics: report => notionDiagnostics.save(report),

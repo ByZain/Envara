@@ -739,6 +739,7 @@ body:has(.terminal-window-shell) { min-width: 640px; }
 .routing-readiness strong { font-weight: var(--weight-semibold); }
 .routing-readiness span { color: var(--text-muted); line-height: 1.5; }
 .routing-readiness .button { margin-left: 0; padding: 4px 10px; font-size: var(--font-size-xs); min-height: var(--control-height-sm); }
+.routing-readiness.is-info { border-color: var(--info-border); background: var(--info-bg); color: var(--info); }
 .application-list { border: 1px solid var(--border); border-radius: 10px; overflow: hidden; background: var(--bg-surface); }
 .application-row { padding: 13px 16px; border-bottom: 1px solid var(--border); transition: background .12s ease; }
 .application-row:last-child { border-bottom: 0; }

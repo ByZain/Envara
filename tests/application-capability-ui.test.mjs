@@ -13,7 +13,7 @@ before(async () => {
   // Render the real components with fixture props, without a desktop service,
   // saved user data or a frontend build.
   const result = await build({ entryPoints: [fileURLToPath(new URL('../src/workspace-pages.jsx', import.meta.url))],
-    bundle: true, platform: 'node', format: 'cjs', mainFields: ['module', 'main'], external: ['react', 'react-dom'], write: false });
+    bundle: true, platform: 'node', format: 'cjs', mainFields: ['module', 'main'], external: ['react', 'react-dom'], loader: { '.css': 'empty' }, write: false });
   const module = { exports: {} };
   new Function('require', 'module', 'exports', 'window', result.outputFiles[0].text)(createRequire(import.meta.url), module, module.exports, { envara: {} });
   ({ ApplicationsWorkspace, ApplicationDataPanel } = module.exports);
@@ -29,7 +29,7 @@ const app = { id: 'app', name: 'Fixture app', identity: 'bundle:fixture.app', pa
 const supported = { supported: true, adapter: 'chromium-front', verification: 'pending', dataScope: 'environment' };
 const renderApp = (value, extra) => renderToStaticMarkup(React.createElement(ApplicationsWorkspace, fixture(value, extra)));
 const action = (html, text) => [...html.matchAll(/<button\b([^>]*)>([\s\S]*?)<\/button>/g)].find(match => match[2].endsWith(text))?.[1];
-const readiness = html => /<div class="routing-readiness"[^>]*>([\s\S]*?)<\/div>/.exec(html)?.[1];
+const readiness = html => /<div class="routing-readiness[^"]*"[^>]*>([\s\S]*?)<\/div>/.exec(html)?.[1];
 
 test('preview routing renders its repeated desktop requirement only once', () => {
   const html = renderApp(app, { desktop: false, routing: { ready: false, message: '本地软件需要桌面应用。' }, t: key => key });
@@ -51,11 +51,12 @@ test('routing deduplicates only the same notice and retains detailed failures, f
   assert.doesNotMatch(action(html, '安装网络组件'), /disabled/);
 });
 
-test('only inspected Mac adapters enable attach; other platforms retain their existing routing gate', () => {
+test('only inspected desktop adapters enable attach on macOS and Windows; other platforms retain their existing routing gate', () => {
   for (const candidate of [app, { ...app, compatibility: { ...supported, supported: false } },
-    { ...app, compatibility: { ...supported, adapter: 'unsupported' } }]) assert.equal(supportsAttachedApplication(candidate, 'darwin'), false);
-  assert.equal(supportsAttachedApplication({ ...app, compatibility: supported }, 'darwin'), true);
-  for (const platform of ['win32', 'linux']) assert.equal(supportsAttachedApplication(app, platform), true);
+    { ...app, compatibility: { ...supported, adapter: 'unsupported' } }]) {
+    for (const platform of ['darwin', 'win32']) assert.equal(supportsAttachedApplication(candidate, platform), false, platform);
+  }
+  for (const platform of ['darwin', 'win32', 'linux']) assert.equal(supportsAttachedApplication({ ...app, compatibility: supported }, platform), true, platform);
 });
 
 test('unsupported Mac rows refuse start while retaining stop for an existing run', () => {
@@ -68,8 +69,42 @@ test('unsupported Mac rows refuse start while retaining stop for an existing run
   const running = renderApp({ ...app, notionTrial: { applicationId: app.id, active: true, phase: 'running', events: [] } });
   assert.doesNotMatch(action(running, '停止'), /disabled/);
   assert.doesNotMatch(running, /暂不支持此软件的网络隔离/);
-  const windows = renderApp(app, { systemPlatform: 'win32', routing: { ready: true } });
+  const windows = renderApp({ ...app, compatibility: supported }, { systemPlatform: 'win32', routing: { ready: true } });
   assert.doesNotMatch(action(windows, '启动'), /disabled/);
+});
+
+test('Windows host network takeover states explain their impact, gate starts and keep stop available', () => {
+  const winApp = { ...app, compatibility: supported };
+  const offRouting = { ready: true, controlledNotionTrialAvailable: true, hostTakeover: { enabled: false } };
+  const off = renderApp(winApp, { systemPlatform: 'win32', routing: offRouting, onSetHostTakeover: noop });
+  const offNotice = readiness(off);
+  assert.ok(offNotice);
+  assert.match(off, /class="routing-readiness" role="status"/);
+  assert.match(offNotice, /附加软件会接管本机网络/);
+  assert.match(offNotice, /运行期间，境舱外的程序也会经过境舱网卡，可能影响加速器、VPN、ping 和 SSH。停止全部附加软件后恢复。/);
+  assert.match(action(off, '允许并开启'), /class="button primary"/);
+  assert.match(action(off, '启动'), /disabled/);
+  assert.match(action(off, '启动'), /title="请先允许境舱接管本机网络"/);
+
+  const running = renderApp({ ...winApp, notionTrial: { applicationId: app.id, active: true, phase: 'running', events: [] } },
+    { systemPlatform: 'win32', routing: offRouting, onSetHostTakeover: noop });
+  assert.doesNotMatch(action(running, '停止'), /disabled/);
+  assert.doesNotMatch(action(running, '停止'), /请先允许境舱接管本机网络/);
+
+  const onRouting = { ready: true, controlledNotionTrialAvailable: true, hostTakeover: { enabled: true } };
+  const on = renderApp(winApp, { systemPlatform: 'win32', routing: onRouting, onSetHostTakeover: noop });
+  const onNotice = readiness(on);
+  assert.ok(onNotice);
+  assert.match(on, /class="routing-readiness is-info"/);
+  assert.match(onNotice, /已允许接管本机网络/);
+  assert.match(onNotice, /附加软件运行期间会影响境舱外的程序。关闭后从下次启动生效。/);
+  assert.ok(action(on, '关闭'));
+  assert.doesNotMatch(action(on, '启动'), /disabled/);
+  assert.doesNotMatch(action(on, '关闭'), /disabled/);
+
+  const mac = renderApp(winApp, { systemPlatform: 'darwin', routing: { ready: true, controlledNotionTrialAvailable: true } });
+  assert.equal(readiness(mac), undefined);
+  assert.doesNotMatch(mac, /附加软件会接管本机网络|已允许接管本机网络|允许并开启/);
 });
 
 test('application data actions distinguish missing directories, real empty data and running software', () => {

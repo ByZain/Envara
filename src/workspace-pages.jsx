@@ -185,6 +185,7 @@ export function ApplicationsWorkspace({
   formatBytes,
   onDelete,
   onInstall,
+  onSetHostTakeover,
   pending,
   t,
   desktop
@@ -211,6 +212,9 @@ export function ApplicationsWorkspace({
   const staleComponent = desktop && routing?.backend === "pf-utun" && routing?.controlledNotionTrialErrorCode === "PF_INSTALLED_CANDIDATE_MISMATCH";
   const canUpgrade = staleComponent && routing?.component?.available === true && routing?.component?.verified === true;
   const startable = desktop && routing?.controlledNotionTrialAvailable === true;
+  const hostTakeover = routing?.hostTakeover || null;
+  const hostTakeoverEnabled = hostTakeover?.enabled === true;
+  const hostTakeoverOff = hostTakeover !== null && !hostTakeoverEnabled;
   const readinessHeading = t(!desktop ? "本地软件需要桌面应用" : routing?.status === "prepared" ? "网络组件已准备" : routing?.status === "authorization-required" ? "需要系统授权" : "网络接管尚未就绪");
   const readinessMessage = t(routing?.message || "完成系统网络组件安装后，才能启动附加软件。");
   const repeatedReadiness = readinessCopy(readinessHeading) !== null && readinessCopy(readinessHeading) === readinessCopy(readinessMessage);
@@ -224,6 +228,7 @@ export function ApplicationsWorkspace({
        * stops it from starting is shown, with the action that resolves it. */}
     {!ready && !startable && <div className="routing-readiness" role="status"><ShieldCheck size={17} /><strong>{readinessHeading}</strong>{!repeatedReadiness && <span>{readinessMessage}</span>}{canUpgrade && <button className="button primary" title={t("已安装的网络组件早于当前应用版本，需要更新后才能附加软件。")} onClick={onInstall} disabled={pending["setupApplicationRouting:"]}>{t(pending["setupApplicationRouting:"] ? "更新中…" : "更新网络组件")}</button>}{canInstall && <button className="button" onClick={onInstall} disabled={pending["setupApplicationRouting:"]}>{t(pending["setupApplicationRouting:"] ? "安装中…" : "安装网络组件")}</button>}</div>}
     {startable && routing?.tunConflict?.detected && <div className="routing-readiness" role="alert"><WarningCircle size={17} /><strong>{t("检测到其他全局 TUN VPN 正在接管公网路由")}{routing.tunConflict.interface ? `（${routing.tunConflict.interface}）` : ""}</strong><span>{t("运行附加软件前请先关闭其他全局 TUN VPN，避免路由冲突或真实 IP 泄漏（仅接管内网的公司 VPN 不受影响）。")}</span></div>}
+    {hostTakeover && <div className={`routing-readiness${hostTakeoverEnabled ? " is-info" : ""}`} role="status">{hostTakeoverEnabled ? <Info size={17} /> : <WarningCircle size={17} />}<strong>{t(hostTakeoverEnabled ? "已允许接管本机网络" : "附加软件会接管本机网络")}</strong><span>{t(hostTakeoverEnabled ? "附加软件运行期间会影响境舱外的程序。关闭后从下次启动生效。" : "运行期间，境舱外的程序也会经过境舱网卡，可能影响加速器、VPN、ping 和 SSH。停止全部附加软件后恢复。")}</span><button className={`button${hostTakeoverEnabled ? "" : " primary"}`} disabled={pending["setHostNetworkTakeover:"]} onClick={() => onSetHostTakeover(!hostTakeoverEnabled)}>{t(hostTakeoverEnabled ? "关闭" : "允许并开启")}</button></div>}
     <div className="workspace-segments"><button className={tab === "environment" ? "selected" : ""} onClick={() => setTab("environment")}>{t("当前境舱")}</button><button className={tab === "all" ? "selected" : ""} onClick={() => setTab("all")}>{t("全部软件")}<span>{applications.length}</span></button>{desktop && typeof onCheckSignInData === "function" && <button className={tab === "signInData" ? "selected" : ""} onClick={() => setTab("signInData")}>{t("应用数据")}</button>}</div>
     {tab === "signInData" ? <ApplicationDataPanel items={data?.items} totalBytes={data?.totalBytes ?? 0} pending={pending} formatBytes={formatBytes} t={t}
       onReload={async () => { const result = await onCheckSignInData(); if (result?.ok) setData(result.result); }}
@@ -245,6 +250,7 @@ export function ApplicationsWorkspace({
         const rowLive = inEnvironment ? live.has(rowStatus) : active;
         const cleanupRetryable = inEnvironment && controlled.trial?.cleanupRetryable === true;
         const rowStoppable = rowLive || cleanupRetryable;
+        const hostTakeoverBlocked = hostTakeoverOff && !rowStoppable;
         const callbackAvailable = rowStatus === "running" && typeof onDeliverCallback === "function";
         const callbackOpen = callbackAvailable && callbackPanelId === application.id;
         const supported = supportsAttachedApplication(application, systemPlatform);
@@ -268,7 +274,7 @@ export function ApplicationsWorkspace({
               stopping: "停止中",
               error: "异常"
             }[rowStatus] || rowStatus)}</span>
-            <div className="application-actions">{inEnvironment && rowStatus === "running" && typeof onShowApplicationWindow === "function" && <button className="icon-button" disabled={pending[`showApplicationWindow:${application.id}`]} onClick={() => onShowApplicationWindow(application)} aria-label={t("打开窗口")} title={t("打开窗口")}><ArrowSquareOut size={17} /></button>}{callbackAvailable && <button type="button" className="button application-callback-toggle" aria-expanded={callbackOpen} aria-controls={callbackOpen ? `application-callback-${application.id}` : undefined} onClick={() => setCallbackPanelId(current => current === application.id ? null : application.id)}>{t("回调登录")}</button>}<button className={`button ${rowStoppable ? "" : "primary"}`} disabled={!rowStoppable && !supported || (inEnvironment ? (rowStoppable ? !controlled.canStop : !owner || !controlled.canRun) : busy || (active ? application.status !== "running" : !ready || !owner))} onClick={() => inEnvironment ? (rowStoppable ? onStopNotionTrial(application) : onRunNotionTrial(application)) : active ? onStop(application) : onStart(application)}>{rowStoppable ? <Stop size={15} /> : <Play size={15} />}{t(cleanupRetryable ? "重试清理" : rowLive ? "停止" : "启动")}</button>{typeof onExport === "function" && <button className="icon-button" disabled={!desktop || !owner || rowLive || busy || controlled.trial?.cleanupUncertain === true} onClick={() => onExport(application)} aria-label={t("导出软件")} title={t("导出软件")}><DownloadSimple size={17} /></button>}<button className="icon-button" disabled={active || busy || controlled.trial?.cleanupUncertain === true} onClick={() => onDelete(application)} aria-label={t("移除软件")} title={t("移除软件")}><Trash size={17} /></button></div>
+            <div className="application-actions">{inEnvironment && rowStatus === "running" && typeof onShowApplicationWindow === "function" && <button className="icon-button" disabled={pending[`showApplicationWindow:${application.id}`]} onClick={() => onShowApplicationWindow(application)} aria-label={t("打开窗口")} title={t("打开窗口")}><ArrowSquareOut size={17} /></button>}{callbackAvailable && <button type="button" className="button application-callback-toggle" aria-expanded={callbackOpen} aria-controls={callbackOpen ? `application-callback-${application.id}` : undefined} onClick={() => setCallbackPanelId(current => current === application.id ? null : application.id)}>{t("回调登录")}</button>}<button className={`button ${rowStoppable ? "" : "primary"}`} disabled={hostTakeoverBlocked || !rowStoppable && !supported || (inEnvironment ? (rowStoppable ? !controlled.canStop : !owner || !controlled.canRun) : busy || (active ? application.status !== "running" : !ready || !owner))} title={hostTakeoverBlocked ? t("请先允许境舱接管本机网络") : undefined} onClick={() => inEnvironment ? (rowStoppable ? onStopNotionTrial(application) : onRunNotionTrial(application)) : active ? onStop(application) : onStart(application)}>{rowStoppable ? <Stop size={15} /> : <Play size={15} />}{t(cleanupRetryable ? "重试清理" : rowLive ? "停止" : "启动")}</button>{typeof onExport === "function" && <button className="icon-button" disabled={!desktop || !owner || rowLive || busy || controlled.trial?.cleanupUncertain === true} onClick={() => onExport(application)} aria-label={t("导出软件")} title={t("导出软件")}><DownloadSimple size={17} /></button>}<button className="icon-button" disabled={active || busy || controlled.trial?.cleanupUncertain === true} onClick={() => onDelete(application)} aria-label={t("移除软件")} title={t("移除软件")}><Trash size={17} /></button></div>
           </div>
           {callbackOpen && <ApplicationCallbackPanel application={application} onDeliverCallback={onDeliverCallback} onClose={() => setCallbackPanelId(null)} t={t} />}
           {issue && <div className="application-issue" role="status">

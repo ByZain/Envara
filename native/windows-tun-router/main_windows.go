@@ -260,6 +260,7 @@ type daemonState struct {
 
 	onClosing         func()
 	onSessionAttached func()
+	isFamilyMarked    func(pid uint32) (bool, error)
 
 	shutdownOnce sync.Once
 	shutdownCh   chan struct{}
@@ -518,6 +519,13 @@ func (d *daemonState) currentDefaultIf() string {
 	return ""
 }
 
+func (d *daemonState) isProcessFamilyMarked(pid uint32) (bool, error) {
+	if d != nil && d.isFamilyMarked != nil {
+		return d.isFamilyMarked(pid)
+	}
+	return processIsFamilyMarked(pid)
+}
+
 func (d *daemonState) attachSession(sessionID string, pid uint32, creationTime uint64, executablePath string, route socksRoute) (string, error) {
 	if !validSessionID(sessionID) || pid == 0 || creationTime == 0 || !route.valid() {
 		return "INVALID_REQUEST", errors.New("invalid session id, pid, creation time or route")
@@ -538,6 +546,16 @@ func (d *daemonState) attachSession(sessionID string, pid uint32, creationTime u
 		d.stopTunIfIdle()
 		return "ATTACH_FAILED", err
 	}
+	marked, err := d.isProcessFamilyMarked(pid)
+	if err != nil || !marked {
+		_ = windows.TerminateJobObject(job, 1)
+		_ = windows.CloseHandle(job)
+		d.stopTunIfIdle()
+		if err != nil {
+			return "FAMILY_MARK_MISSING", fmt.Errorf("process %d family marker unavailable: %w", pid, err)
+		}
+		return "FAMILY_MARK_MISSING", fmt.Errorf("process %d is missing the managed family marker", pid)
+	}
 	if strings.TrimSpace(executablePath) != "" && d.wfp != nil {
 		if err := d.wfp.blockLoopbackForSession(sessionID, executablePath); err != nil {
 			d.wfp.unblockSession(sessionID)
@@ -547,7 +565,7 @@ func (d *daemonState) attachSession(sessionID string, pid uint32, creationTime u
 			return "WFP_LOOPBACK_FENCE_FAILED", err
 		}
 	}
-	if err := d.handler.addSession(sessionID, job, route, executablePath); err != nil {
+	if err := d.handler.addSession(sessionID, job, route); err != nil {
 		if d.wfp != nil {
 			d.wfp.unblockSession(sessionID)
 		}
@@ -587,6 +605,15 @@ func (d *daemonState) handlePipeRequest(conn *pipeConn, req pipeRequest) {
 	case "attach-pid":
 		if !validSessionID(req.SessionID) || req.PID == 0 || req.CreationTime == 0 {
 			_ = conn.reply(req, false, nil, "INVALID_REQUEST", "invalid session id, pid or creation time")
+			return
+		}
+		marked, markErr := d.isProcessFamilyMarked(req.PID)
+		if markErr != nil || !marked {
+			message := fmt.Sprintf("process %d is missing the managed family marker", req.PID)
+			if markErr != nil {
+				message = fmt.Sprintf("process %d family marker unavailable: %v", req.PID, markErr)
+			}
+			_ = conn.reply(req, false, nil, "FAMILY_MARK_MISSING", message)
 			return
 		}
 		if err := d.handler.attachPIDToSession(req.SessionID, req.PID, uint64(req.CreationTime)); err != nil {

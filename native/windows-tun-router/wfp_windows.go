@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -23,10 +24,15 @@ const (
 	wfpMatchEqual                 uint32 = 0
 	wfpUint8                      uint32 = 1
 	wfpByteBlobType               uint32 = 12
+	wfpSecurityDescriptorType     uint32 = 14
 	wfpV4AddrMaskType             uint32 = 0x100
 	wfpV6AddrMaskType             uint32 = 0x101
 	wfpActionBlock                uint32 = 0x00001001
+	wfpActionPermit               uint32 = 0x00001002
 	wfpFilterFlagClearActionRight uint32 = 0x00000008
+
+	wfpBlockWeight  uintptr = 14
+	wfpPermitWeight uintptr = 15
 )
 
 var (
@@ -56,6 +62,12 @@ var (
 		Data2: 0x8644,
 		Data3: 0x4ea5,
 		Data4: [8]byte{0x94, 0x37, 0xd8, 0x09, 0xec, 0xef, 0xc9, 0x71},
+	}
+	wfpConditionALEUserID = windows.GUID{
+		Data1: 0xaf043a0a,
+		Data2: 0xb34d,
+		Data3: 0x4f86,
+		Data4: [8]byte{0x97, 0x9c, 0xc9, 0x03, 0x71, 0xaf, 0x6e, 0x66},
 	}
 	wfpConditionIPRemoteAddress = windows.GUID{
 		Data1: 0xb235ae9a,
@@ -248,7 +260,9 @@ func isDedicatedAppDirectory(dir, executableStem string) bool {
 
 // wfpLoopbackFence manages a dynamic Windows Filtering Platform (WFP) session
 // that blocks attached applications from reaching host loopback proxies
-// (127.0.0.0/8 and ::1/128). Because FWPM_SESSION_FLAG_DYNAMIC is set, Windows
+// (127.0.0.0/8 and ::1/128). Unmarked processes are soft-permitted at a higher
+// weight, so per-executable BLOCK filters only affect processes carrying the
+// managed family marker. Because FWPM_SESSION_FLAG_DYNAMIC is set, Windows
 // automatically purges every filter if the daemon exits or crashes.
 type wfpLoopbackFence struct {
 	mu          sync.Mutex
@@ -263,6 +277,11 @@ func newWFPLoopbackFence() (*wfpLoopbackFence, error) {
 		DisplayData: makeWFPDisplayData("EnvaraWinTun", "Envara transparent TUN loopback fence"),
 		Flags:       wfpSessionFlagDynamic,
 	}
+	var pinner runtime.Pinner
+	defer pinner.Unpin()
+	pinner.Pin(&session)
+	pinner.Pin(session.DisplayData.Name)
+	pinner.Pin(session.DisplayData.Description)
 	var engine uintptr
 	r0, _, _ := procFwpmEngineOpen0.Call(
 		0,
@@ -271,6 +290,7 @@ func newWFPLoopbackFence() (*wfpLoopbackFence, error) {
 		uintptr(unsafe.Pointer(&session)),
 		uintptr(unsafe.Pointer(&engine)),
 	)
+	runtime.KeepAlive(&session)
 	if r0 != 0 {
 		return nil, fmt.Errorf("FwpmEngineOpen0 failed: 0x%x (%w)", r0, syscall.Errno(r0))
 	}
@@ -285,11 +305,55 @@ func newWFPLoopbackFence() (*wfpLoopbackFence, error) {
 		DisplayData: makeWFPDisplayData("EnvaraWinTun", "Block host loopback proxy bypass for attached apps"),
 		Weight:      math.MaxUint16,
 	}
+	pinner.Pin(&subLayer)
+	pinner.Pin(subLayer.DisplayData.Name)
+	pinner.Pin(subLayer.DisplayData.Description)
 	r0, _, _ = procFwpmSubLayerAdd0.Call(engine, uintptr(unsafe.Pointer(&subLayer)), 0)
+	runtime.KeepAlive(&subLayer)
 	if r0 != 0 {
 		procFwpmEngineClose0.Call(engine)
 		return nil, fmt.Errorf("FwpmSubLayerAdd0 failed: 0x%x (%w)", r0, syscall.Errno(r0))
 	}
+
+	// Soft-permit unmarked processes (S-1-5-15 not deny-only) to loopback with
+	// higher weight than the per-executable BLOCK filters, so only processes
+	// launched with the family marker are fenced off their loopback proxies.
+	permitDescriptor, err := buildFamilyPermitDescriptor()
+	if err != nil {
+		procFwpmEngineClose0.Call(engine)
+		return nil, err
+	}
+	v4Mask := wfpV4AddrAndMask{Addr: 0x7f000000, Mask: 0xff000000}
+	if err := addWFPLoopbackPermitFilter(
+		engine,
+		subLayerKey,
+		wfpLayerALEAuthConnectV4,
+		permitDescriptor,
+		wfpV4AddrMaskType,
+		unsafe.Pointer(&v4Mask),
+		"Permit IPv4 loopback for unmarked processes",
+	); err != nil {
+		procFwpmEngineClose0.Call(engine)
+		return nil, err
+	}
+	var v6Addr [16]byte
+	v6Addr[15] = 1
+	v6Mask := wfpV6AddrAndMask{Addr: v6Addr, PrefixLength: 128}
+	if err := addWFPLoopbackPermitFilter(
+		engine,
+		subLayerKey,
+		wfpLayerALEAuthConnectV6,
+		permitDescriptor,
+		wfpV6AddrMaskType,
+		unsafe.Pointer(&v6Mask),
+		"Permit IPv6 loopback for unmarked processes",
+	); err != nil {
+		procFwpmEngineClose0.Call(engine)
+		return nil, err
+	}
+	runtime.KeepAlive(&v4Mask)
+	runtime.KeepAlive(&v6Mask)
+	runtime.KeepAlive(permitDescriptor)
 
 	return &wfpLoopbackFence{
 		engine:      engine,
@@ -298,12 +362,83 @@ func newWFPLoopbackFence() (*wfpLoopbackFence, error) {
 	}, nil
 }
 
+func addWFPLoopbackPermitFilter(
+	engine uintptr,
+	subLayerKey windows.GUID,
+	layerKey windows.GUID,
+	descriptor *windows.SECURITY_DESCRIPTOR,
+	addressType uint32,
+	address unsafe.Pointer,
+	description string,
+) error {
+	if engine == 0 || descriptor == nil || address == nil {
+		return errors.New("invalid WFP loopback permit filter input")
+	}
+	var pinner runtime.Pinner
+	defer pinner.Unpin()
+	pinner.Pin(descriptor)
+	pinner.Pin(address)
+	descriptorBlob := wfpByteBlob{
+		Size: descriptor.Length(),
+		Data: (*uint8)(unsafe.Pointer(descriptor)),
+	}
+	pinner.Pin(&descriptorBlob)
+	displayData := makeWFPDisplayData("EnvaraWinTun", description)
+	pinner.Pin(displayData.Name)
+	pinner.Pin(displayData.Description)
+	conditions := [2]wfpFilterCondition0{
+		{
+			FieldKey:       wfpConditionALEUserID,
+			MatchType:      wfpMatchEqual,
+			ConditionValue: wfpValue0{Type: wfpSecurityDescriptorType, Value: uintptr(unsafe.Pointer(&descriptorBlob))},
+		},
+		{
+			FieldKey:       wfpConditionIPRemoteAddress,
+			MatchType:      wfpMatchEqual,
+			ConditionValue: wfpValue0{Type: addressType, Value: uintptr(address)},
+		},
+	}
+	pinner.Pin(&conditions)
+	filter := wfpFilter0{
+		DisplayData:         displayData,
+		Flags:               0,
+		LayerKey:            layerKey,
+		SubLayerKey:         subLayerKey,
+		Weight:              wfpValue0{Type: wfpUint8, Value: wfpPermitWeight},
+		NumFilterConditions: 2,
+		FilterCondition:     &conditions[0],
+		Action:              wfpAction0{Type: wfpActionPermit},
+	}
+	pinner.Pin(&filter)
+	var filterID uint64
+	pinner.Pin(&filterID)
+	r0, _, _ := procFwpmFilterAdd0.Call(
+		engine,
+		uintptr(unsafe.Pointer(&filter)),
+		0,
+		uintptr(unsafe.Pointer(&filterID)),
+	)
+	runtime.KeepAlive(descriptor)
+	runtime.KeepAlive(&descriptorBlob)
+	runtime.KeepAlive(address)
+	runtime.KeepAlive(&conditions)
+	runtime.KeepAlive(&filter)
+	if r0 != 0 {
+		return fmt.Errorf("FwpmFilterAdd0(permit %s) failed: 0x%x", description, r0)
+	}
+	return nil
+}
+
 func (f *wfpLoopbackFence) addLoopbackBlocksForExe(exePath string) ([]uint64, error) {
 	utf16Path, err := windows.UTF16PtrFromString(exePath)
 	if err != nil {
 		return nil, err
 	}
+	var pinner runtime.Pinner
+	defer pinner.Unpin()
+	pinner.Pin(utf16Path)
 	var appID *wfpByteBlob
+	pinner.Pin(&appID)
 	r0, _, _ := procFwpmGetAppIdFromFileName.Call(
 		uintptr(unsafe.Pointer(utf16Path)),
 		uintptr(unsafe.Pointer(&appID)),
@@ -312,6 +447,7 @@ func (f *wfpLoopbackFence) addLoopbackBlocksForExe(exePath string) ([]uint64, er
 		return nil, fmt.Errorf("FwpmGetAppIdFromFileName0(%s) failed: 0x%x", exePath, r0)
 	}
 	defer procFwpmFreeMemory0.Call(uintptr(unsafe.Pointer(&appID)))
+	pinner.Pin(appID)
 
 	var added []uint64
 	rollback := func() {
@@ -322,6 +458,12 @@ func (f *wfpLoopbackFence) addLoopbackBlocksForExe(exePath string) ([]uint64, er
 
 	// Block IPv4 127.0.0.0/8 outbound for this executable.
 	v4Mask := wfpV4AddrAndMask{Addr: 0x7f000000, Mask: 0xff000000}
+	var v6Addr [16]byte
+	v6Addr[15] = 1
+	v6Mask := wfpV6AddrAndMask{Addr: v6Addr, PrefixLength: 128}
+	pinner.Pin(&v4Mask)
+	pinner.Pin(&v6Mask)
+
 	condV4 := [2]wfpFilterCondition0{
 		{
 			FieldKey:       wfpConditionALEAppID,
@@ -334,18 +476,26 @@ func (f *wfpLoopbackFence) addLoopbackBlocksForExe(exePath string) ([]uint64, er
 			ConditionValue: wfpValue0{Type: wfpV4AddrMaskType, Value: uintptr(unsafe.Pointer(&v4Mask))},
 		},
 	}
+	pinner.Pin(&condV4)
+	displayV4 := makeWFPDisplayData("EnvaraWinTun", "Block IPv4 loopback bypass")
+	pinner.Pin(displayV4.Name)
+	pinner.Pin(displayV4.Description)
 	filterV4 := wfpFilter0{
-		DisplayData:         makeWFPDisplayData("EnvaraWinTun", "Block IPv4 loopback bypass"),
+		DisplayData:         displayV4,
 		Flags:               wfpFilterFlagClearActionRight,
 		LayerKey:            wfpLayerALEAuthConnectV4,
 		SubLayerKey:         f.subLayerKey,
-		Weight:              wfpValue0{Type: wfpUint8, Value: 14},
+		Weight:              wfpValue0{Type: wfpUint8, Value: wfpBlockWeight},
 		NumFilterConditions: 2,
 		FilterCondition:     &condV4[0],
 		Action:              wfpAction0{Type: wfpActionBlock},
 	}
+	pinner.Pin(&filterV4)
 	var idV4 uint64
+	pinner.Pin(&idV4)
 	r0, _, _ = procFwpmFilterAdd0.Call(f.engine, uintptr(unsafe.Pointer(&filterV4)), 0, uintptr(unsafe.Pointer(&idV4)))
+	runtime.KeepAlive(&condV4)
+	runtime.KeepAlive(&filterV4)
 	if r0 != 0 {
 		rollback()
 		return nil, fmt.Errorf("FwpmFilterAdd0(v4) failed: 0x%x", r0)
@@ -353,9 +503,6 @@ func (f *wfpLoopbackFence) addLoopbackBlocksForExe(exePath string) ([]uint64, er
 	added = append(added, idV4)
 
 	// Block IPv6 ::1/128 outbound for this executable.
-	var v6Addr [16]byte
-	v6Addr[15] = 1
-	v6Mask := wfpV6AddrAndMask{Addr: v6Addr, PrefixLength: 128}
 	condV6 := [2]wfpFilterCondition0{
 		{
 			FieldKey:       wfpConditionALEAppID,
@@ -368,18 +515,26 @@ func (f *wfpLoopbackFence) addLoopbackBlocksForExe(exePath string) ([]uint64, er
 			ConditionValue: wfpValue0{Type: wfpV6AddrMaskType, Value: uintptr(unsafe.Pointer(&v6Mask))},
 		},
 	}
+	pinner.Pin(&condV6)
+	displayV6 := makeWFPDisplayData("EnvaraWinTun", "Block IPv6 loopback bypass")
+	pinner.Pin(displayV6.Name)
+	pinner.Pin(displayV6.Description)
 	filterV6 := wfpFilter0{
-		DisplayData:         makeWFPDisplayData("EnvaraWinTun", "Block IPv6 loopback bypass"),
+		DisplayData:         displayV6,
 		Flags:               wfpFilterFlagClearActionRight,
 		LayerKey:            wfpLayerALEAuthConnectV6,
 		SubLayerKey:         f.subLayerKey,
-		Weight:              wfpValue0{Type: wfpUint8, Value: 14},
+		Weight:              wfpValue0{Type: wfpUint8, Value: wfpBlockWeight},
 		NumFilterConditions: 2,
 		FilterCondition:     &condV6[0],
 		Action:              wfpAction0{Type: wfpActionBlock},
 	}
+	pinner.Pin(&filterV6)
 	var idV6 uint64
+	pinner.Pin(&idV6)
 	r0, _, _ = procFwpmFilterAdd0.Call(f.engine, uintptr(unsafe.Pointer(&filterV6)), 0, uintptr(unsafe.Pointer(&idV6)))
+	runtime.KeepAlive(&condV6)
+	runtime.KeepAlive(&filterV6)
 	if r0 != 0 {
 		rollback()
 		return nil, fmt.Errorf("FwpmFilterAdd0(v6) failed: 0x%x", r0)

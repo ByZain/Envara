@@ -107,6 +107,7 @@ func TestSpawnSuspendedAndJobObjectAttach(t *testing.T) {
 	}
 
 	// Verify --spawn-suspended launches cmd.exe suspended, allows Job attach, then resumes & exits 0.
+	requireUnrestrictedFamilyMarkToken(t)
 	comspec := os.Getenv("COMSPEC")
 	if comspec == "" {
 		comspec = `C:\Windows\System32\cmd.exe`
@@ -125,13 +126,11 @@ func TestSpawnSuspendedAndJobObjectAttach(t *testing.T) {
 	}
 	defer func() { _ = cmd.Process.Kill() }()
 
-	missingHookDLL := filepath.Join(t.TempDir(), "missing-hook.dll")
 	req, _ := json.Marshal(map[string]any{
 		"executablePath": comspec,
 		"args":           []string{"/c", "exit", "0"},
 		"cwd":            t.TempDir(),
 		"env":            map[string]string{"SystemRoot": os.Getenv("SystemRoot"), "COMSPEC": comspec},
-		"privacyHookDll": missingHookDLL,
 	})
 	if _, err := stdin.Write(append(req, '\n')); err != nil {
 		t.Fatal(err)
@@ -153,6 +152,9 @@ func TestSpawnSuspendedAndJobObjectAttach(t *testing.T) {
 	ct, err := strconv.ParseUint(ctStr, 10, 64)
 	if err != nil || pid == 0 || ct == 0 {
 		t.Fatalf("invalid pid/creationTime: pid=%d ct=%q err=%v", pid, ctStr, err)
+	}
+	if marked, err := processIsFamilyMarked(pid); err != nil || !marked {
+		t.Fatalf("spawned process %d must be family-marked: marked=%v err=%v", pid, marked, err)
 	}
 
 	// Attach suspended process to a dedicated Job Object and verify membership before resume.
@@ -188,16 +190,10 @@ func TestSpawnSuspendedAndJobObjectAttach(t *testing.T) {
 		t.Fatalf("invalid resumed JSON: %v (%s)", err, scanner.Text())
 	}
 	if !resumed.OK {
-		t.Fatalf("expected launch to resume with the hook APC queued, got %+v", resumed)
+		t.Fatalf("expected launch to resume, got %+v", resumed)
 	}
-	// queueDLLInjectionAPC queues LoadLibraryW as a user-mode APC and reports
-	// whether QueueUserAPC accepted it. LoadLibraryW itself runs in the target
-	// after ResumeThread, so a missing file cannot be observed synchronously.
-	if !resumed.HookInjected {
-		t.Fatalf("expected queued hook APC to report hookInjected=true, got %+v", resumed)
-	}
-	if resumed.HookError != "" {
-		t.Fatalf("expected no queue-time hook error, got %+v", resumed)
+	if resumed.HookInjected || resumed.HookError != "" {
+		t.Fatalf("expected no hook activity when none was requested, got %+v", resumed)
 	}
 	if !scanner.Scan() {
 		t.Fatal("expected exited line")
@@ -211,6 +207,21 @@ func TestSpawnSuspendedAndJobObjectAttach(t *testing.T) {
 	}
 	if active, err := jobActiveProcessCount(job); err != nil || active != 0 {
 		t.Fatalf("expected active job process count 0 after exit, got (%d, %v)", active, err)
+	}
+
+	// A requested privacy hook that cannot load must refuse the launch.
+	refused := exec.Command(binPath, "--spawn-suspended")
+	refusedReq, _ := json.Marshal(map[string]any{
+		"executablePath": comspec,
+		"args":           []string{"/c", "exit", "0"},
+		"cwd":            t.TempDir(),
+		"env":            map[string]string{"SystemRoot": os.Getenv("SystemRoot"), "COMSPEC": comspec},
+		"privacyHookDll": filepath.Join(t.TempDir(), "missing-hook.dll"),
+	})
+	refused.Stdin = strings.NewReader(string(refusedReq) + "\n{\"op\":\"resume\"}\n")
+	refusedOut, refusedErr := refused.Output()
+	if refusedErr == nil || !strings.Contains(string(refusedOut), `"ok":false`) || strings.Contains(string(refusedOut), `"type":"exited"`) {
+		t.Fatalf("expected a missing privacy hook to refuse the launch, got err=%v output=%s", refusedErr, refusedOut)
 	}
 }
 

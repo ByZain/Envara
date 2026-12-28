@@ -343,7 +343,10 @@ func TestHandlePipeRequestAttachPID(t *testing.T) {
 
 	h := newJobSplitHandler(nil, nil)
 	defer h.close()
-	state := &daemonState{handler: h}
+	state := &daemonState{
+		handler:        h,
+		isFamilyMarked: func(uint32) (bool, error) { return true, nil },
+	}
 
 	// Validation failures must report INVALID_REQUEST before touching jobs.
 	invalidRequests := map[string]pipeRequest{
@@ -412,4 +415,50 @@ func TestHandlePipeRequestAttachPID(t *testing.T) {
 
 	h.stopSession(sessionID)
 	proc.waitExited(t)
+}
+
+func TestHandlePipeRequestAttachPIDRejectsUnmarkedProcess(t *testing.T) {
+	proc := spawnAttachPIDTestProcess(t)
+	defer proc.cleanup()
+
+	h := newJobSplitHandler(nil, nil)
+	defer h.close()
+	route := socksRoute{Host: "127.0.0.1", Port: 10808, Username: "u", Password: "p"}
+	job, err := createSessionJob()
+	if err != nil {
+		t.Fatalf("createSessionJob failed: %v", err)
+	}
+	const sessionID = "sess-pipe-unmarked_1"
+	if err := h.addSession(sessionID, job, route); err != nil {
+		_ = windows.CloseHandle(job)
+		t.Fatalf("addSession failed: %v", err)
+	}
+	defer h.stopSession(sessionID)
+
+	state := &daemonState{
+		handler:        h,
+		isFamilyMarked: func(uint32) (bool, error) { return false, nil },
+	}
+	reply := sendAttachPIDPipeRequest(t, state, pipeRequest{
+		Op:           "attach-pid",
+		SessionID:    sessionID,
+		PID:          proc.pid,
+		CreationTime: flexUint64(proc.creationTime),
+	})
+	if reply.OK || reply.Code != "FAMILY_MARK_MISSING" {
+		t.Fatalf("expected FAMILY_MARK_MISSING, got %+v", reply)
+	}
+	if _, ok := h.jobs.isPIDInJobs(proc.pid); ok {
+		t.Fatal("unmarked attach must leave the process outside the job")
+	}
+	if count, err := jobActiveProcessCount(job); err != nil || count != 0 {
+		t.Fatalf("expected job to remain empty, got (%d, %v)", count, err)
+	}
+	event, err := windows.WaitForSingleObject(proc.process, 0)
+	if err != nil {
+		t.Fatalf("WaitForSingleObject: %v", err)
+	}
+	if event != uint32(windows.WAIT_TIMEOUT) {
+		t.Fatalf("expected rejected unmarked process to remain alive (WAIT_TIMEOUT), got %d", event)
+	}
 }
