@@ -1,6 +1,6 @@
 # 参与 Envara
 
-欢迎通过 [Issues](https://github.com/ink-scholar/Envara/issues) 提交可复现的问题，或用 Pull Request 改进境舱。贡献遵循所在文件的原有许可证。
+欢迎通过 [Issues](https://github.com/ByZain/Envara/issues) 提交可复现的问题，或用 Pull Request 改进境舱。贡献遵循所在文件的原有许可证。
 
 ## 开发环境
 

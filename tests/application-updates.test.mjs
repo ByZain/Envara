@@ -6,8 +6,8 @@ import { createHash } from 'node:crypto';
 import { mkdtemp, mkdir, readFile, writeFile, readdir, lstat, realpath, rm, symlink } from 'node:fs/promises';
 import { createApplicationUpdater, readApplicationInstallation, APPLICATION_UPDATE_ERRORS } from '../electron/application-updates.mjs';
 
-const API = 'https://api.github.com/repos/ink-scholar/Envara/releases/latest';
-const BASE = 'https://github.com/ink-scholar/Envara/releases/download/v1.3.0/';
+const API = 'https://api.github.com/repos/ByZain/Envara/releases/latest';
+const BASE = 'https://github.com/ByZain/Envara/releases/download/v1.3.0/';
 const ZIP = 'Envara-1.3.0-mac-arm64.zip';
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 const deferred = () => { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; };
@@ -106,7 +106,7 @@ test('hostile release metadata cannot choose another package, URL, channel or un
     ['ambiguous asset', r => { r.assets.push({ ...r.assets[0] }); }],
     ['wrong origin', r => { r.assets[0].browser_download_url = 'https://private.example/token'; }],
     ['embedded credentials', r => { r.assets[0].browser_download_url = `${BASE.replace('https://', 'https://secret@')}${ZIP}`; }],
-    ['other repository', r => { r.assets[0].browser_download_url = r.assets[0].browser_download_url.replace('ink-scholar', 'someone'); }],
+    ['other repository', r => { r.assets[0].browser_download_url = r.assets[0].browser_download_url.replace('ByZain', 'someone'); }],
     ['missing digest', r => { delete r.assets[0].digest; }],
     ['wrong digest algorithm', r => { r.assets[0].digest = 'sha1:' + 'a'.repeat(40); }],
     ['not uploaded', r => { r.assets[0].state = 'new'; }],
@@ -122,6 +122,18 @@ test('hostile release metadata cannot choose another package, URL, channel or un
     assert.equal(f.calls.length, 1); assert.equal(f.prepared.length, 0);
     assert.doesNotMatch(JSON.stringify(result), /secret|token|private\.example|someone/);
   });
+});
+
+test('asset download URLs from ink-scholar/Envara are rejected', async t => {
+  for (const index of [0, 1]) {
+    const f = await fixture(t);
+    f.release.assets[index].browser_download_url = f.release.assets[index].browser_download_url.replace('ByZain', 'ink-scholar');
+    const result = await f.updater.check();
+    assert.equal(result.error, 'APP_UPDATE_METADATA_INVALID');
+    assert.equal(result.canInstall, false);
+    assert.equal(f.calls.length, 1);
+    assert.equal(f.prepared.length, 0);
+  }
 });
 
 test('metadata responses are byte bounded and raw failures are sanitized', async t => {

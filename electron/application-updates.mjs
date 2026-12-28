@@ -4,8 +4,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, lstat, realpath, open, rename, rm } from 'node:fs/promises';
 import { applicationVersionParts as versionParts, compareApplicationVersions } from '../shared/application-version.mjs';
 
-const RELEASE_API = 'https://api.github.com/repos/ink-scholar/Envara/releases/latest';
-const RELEASE_BASE = 'https://github.com/ink-scholar/Envara/releases/download/';
+const RELEASE_API = 'https://api.github.com/repos/ByZain/Envara/releases/latest';
+const RELEASE_BASE = 'https://github.com/ByZain/Envara/releases/download/';
 const HOSTS = new Set(['api.github.com', 'github.com', 'release-assets.githubusercontent.com']);
 const METADATA_LIMIT = 2 * 1024 * 1024;
 const ARCHIVE_LIMIT = 1024 * 1024 * 1024;

@@ -38,6 +38,6 @@
 
 ---
 
-[给项目一个 Star](https://github.com/ink-scholar/Envara) · [反馈问题](https://github.com/ink-scholar/Envara/issues) · [参与贡献](../CONTRIBUTING.md)
+[给项目一个 Star](https://github.com/ByZain/Envara) · [反馈问题](https://github.com/ByZain/Envara/issues) · [参与贡献](../CONTRIBUTING.md)
 
 [返回 README](../README.md) · [图标来源](assets/chains/README.md)

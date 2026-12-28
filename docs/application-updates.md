@@ -1,6 +1,6 @@
 # Application updates
 
-The Settings page provides **应用更新**, with primary buttons `检查更新`, `下载更新`, and `安装并重启`, plus `取消下载` while downloading. Installation opens a confirmation panel with `取消` and `确认安装并重启`. Checking and downloading happen only after a click. Updates use the host's system network settings to reach the official `ink-scholar/Envara` GitHub releases; they do not change an environment's selected route.
+The Settings page provides **应用更新**, with primary buttons `检查更新`, `下载更新`, and `安装并重启`, plus `取消下载` while downloading. Installation opens a confirmation panel with `取消` and `确认安装并重启`. Checking and downloading happen only after a click. Updates use the host's system network settings to reach the official `ByZain/Envara` GitHub releases; they do not change an environment's selected route.
 
 The current implementation supports packaged macOS Apple Silicon (`arm64`) applications in a location writable by the current user. Development builds, other platforms, read-only volumes, `/Volumes`, App Translocation, protected installation locations and non-canonical or symlinked `.app` bundles cannot replace the application. No administrator password is requested and no host security settings are changed. A version without this updater needs one initial installation of a version that includes it.
 

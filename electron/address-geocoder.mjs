@@ -97,7 +97,7 @@ export class AddressGeocoder {
       if (reverse) url.searchParams.set('radius', '5');
       if (lang) url.searchParams.set('lang', lang);
       const data = await this.transport({ url: url.href, agent, timeoutMs, maxBodyBytes: 65536, tlsOptions: this.tlsOptions, controller,
-        headers: { 'User-Agent': 'Envara (address lookup; https://github.com/ink-scholar/Envara)' } });
+        headers: { 'User-Agent': 'Envara (address lookup; https://github.com/ByZain/Envara)' } });
       return { candidates: parseAddressResults(data), source: 'Photon', attribution: '© OpenStreetMap contributors' };
     } catch (value) {
       if (value.code === 'ADDRESS_RESPONSE_INVALID') throw value;
