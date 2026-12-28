@@ -483,7 +483,7 @@ async function signCandidate(app, identity, run, evidence, binding) {
 
 const preparation = ['native:prepare', 'claude:keychain:prepare', 'updater:prepare', 'backend:prepare', 'proxy:prepare', 'routing:build:mac',
   'routing:build:mac:local', 'routing:build:mac:acceptance', 'routing:build:mac:pf',
-  'routing:prepare:mac:package', 'routing:build:mac:link-router', 'build'];
+  'routing:build:mac:transparent-pf', 'routing:prepare:mac:package', 'routing:build:mac:link-router', 'build'];
 
 export function zipArchiveArguments(app, archive) {
   // Sequestering resource metadata creates __MACOSX siblings even when the

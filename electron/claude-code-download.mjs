@@ -32,8 +32,15 @@ function proxyAgent(proxyUrl, signal) {
   } catch { throw failure('CLAUDE_CODE_DOWNLOAD_ROUTE_REQUIRED'); }
 }
 
-async function verifyDownloadedBinary(filename, { signal, platform = process.platform }) {
-  if (platform === 'darwin') return verifyMacSignature(filename, { signal });
+async function verifyMacSignature(filename, { signal, runCodesign = promisify(execFile) }) {
+  const requirement = '=anchor apple generic and identifier "com.anthropic.claude-code" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "Q6L2SF6YDW"';
+  try {
+    await runCodesign('/usr/bin/codesign', ['--verify', '--strict', '--all-architectures', '-R', requirement, filename], { signal, timeout: 60000, maxBuffer: 16384 });
+  } catch { abort(signal); throw failure('CLAUDE_CODE_DOWNLOAD_SIGNATURE_FAILED'); }
+}
+
+async function verifyDownloadedBinary(filename, { signal, platform = process.platform, runCodesign }) {
+  if (platform === 'darwin') return verifyMacSignature(filename, { signal, runCodesign });
   if (platform === 'win32') {
     const handle = await open(filename, constants.O_RDONLY);
     try {
@@ -203,7 +210,7 @@ async function tryReuseSeed(context, seed, destination, target, verifySignature)
     if (await hashCopy(destination, ownedCopy, entry.size, context.signal) !== entry.checksum)
       throw integrityFailure();
     context.signal.throwIfAborted();
-    await verifySignature(destination, { signal: context.signal });
+    await verifySignature(destination, { signal: context.signal, platform: context.platform, runCodesign: context.runCodesign });
     context.signal.throwIfAborted();
     return { version, checksum: entry.checksum, size: entry.size, reused: true };
   } catch (error) {
@@ -321,7 +328,7 @@ async function downloadBinary(context, relative, file, stage, release) {
 }
 
 /** Trusted native test seams only. No endpoint/TLS options are accepted by IPC. */
-export function createClaudeNativeDownloader({ baseURL = CLAUDE_RELEASE_BASE, tlsOptions = {}, verifySignature = verifyDownloadedBinary,
+export function createClaudeNativeDownloader({ baseURL = CLAUDE_RELEASE_BASE, tlsOptions = {}, verifySignature = verifyDownloadedBinary, runCodesign,
   deadlineMs, connectTimeoutMs = 15_000, slowWindowMs = 30_000, retryBaseMs = 2000 } = {}) {
   const base = new URL(baseURL);
   if (base.protocol !== 'https:' || base.username || base.password || base.search || base.hash || !base.pathname.endsWith('/')) throw downloadFailure();
@@ -334,7 +341,7 @@ export function createClaudeNativeDownloader({ baseURL = CLAUDE_RELEASE_BASE, tl
     // Only test harnesses supply a whole-job deadline. Slow downloads have no time limit.
     const deadline = deadlineMs && setTimeout(() => controller.abort(failure('CLAUDE_CODE_DOWNLOAD_TIMEOUT')), deadlineMs);
     const report = update => { try { onProgress?.(update); } catch { /* Progress is informational. */ } };
-    const context = { signal: controller.signal, proxyUrl, base, tlsOptions, connectTimeoutMs, slowWindowMs, retryBaseMs, report };
+    const context = { signal: controller.signal, proxyUrl, base, tlsOptions, connectTimeoutMs, slowWindowMs, retryBaseMs, report, platform, runCodesign };
     let stage, owned, partial, partialInfo, cachePath, complete = false;
     try {
       if (typeof destination !== 'string' || !path.isAbsolute(destination) || /[\0\r\n]/.test(destination)) throw downloadFailure();
@@ -365,7 +372,7 @@ export function createClaudeNativeDownloader({ baseURL = CLAUDE_RELEASE_BASE, tl
       stage = null;
       context.signal.throwIfAborted();
       report({ phase: 'verifying', version: release.version, receivedBytes: release.size, totalBytes: release.size });
-      await verifySignature(destination, { signal: context.signal, platform });
+      await verifySignature(destination, { signal: context.signal, platform: context.platform, runCodesign: context.runCodesign });
       context.signal.throwIfAborted();
       complete = true;
       return release;

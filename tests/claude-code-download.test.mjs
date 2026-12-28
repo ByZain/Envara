@@ -51,7 +51,7 @@ for (const arch of ['arm64', 'x64']) test(`download success for ${arch} uses aut
   for (const name of names) process.env[name] = /no_proxy/i.test(name) ? '*' : 'http://127.0.0.1:1';
   t.after(() => { for (const [name, value] of previous) { if (value === undefined) delete process.env[name]; else process.env[name] = value; } });
   const result = await fixture.run({ arch });
-  assert.deepEqual(result, { version: '2.1.300', checksum: fixture.checksum, size: fixture.binary.length });
+  assert.deepEqual(result, { version: '2.1.300', binary: 'claude', checksum: fixture.checksum, size: fixture.binary.length });
   assert.deepEqual(await readFile(fixture.destination), fixture.binary);
   assert.equal((await lstat(fixture.destination)).mode & 0o777, 0o600, 'verification does not prematurely make the staging file executable');
   assert.deepEqual(fixture.requests.map(request => request.url), [
@@ -99,7 +99,7 @@ test('a seed with a wrong checksum is discarded before falling back to the lates
   corrupt[0] ^= 0xff;
   await writeFile(seed, corrupt, { mode: 0o700 });
   const result = await fixture.run({ seeds: [{ version: '2.1.300', path: seed }] });
-  assert.deepEqual(result, { version: '2.1.300', checksum: fixture.checksum, size: fixture.binary.length });
+  assert.deepEqual(result, { version: '2.1.300', binary: 'claude', checksum: fixture.checksum, size: fixture.binary.length });
   assert.deepEqual(fixture.requests.map(request => request.url), [
     '/releases/2.1.300/manifest.json',
     '/releases/latest',
@@ -234,6 +234,48 @@ test('signature refusal discards the verified checksum staging file', async t =>
 test('default macOS code-signature verification rejects a checksum-valid executable from another signer', { skip: process.platform !== 'darwin' }, async t => {
   const fixture = await setup(t, {}, { verifySignature: undefined });
   await rejectedCleanly(fixture, 'CLAUDE_CODE_DOWNLOAD_SIGNATURE_FAILED');
+  assert.equal(fixture.requests.length, 3);
+});
+
+test('default macOS signature verification runs strict codesign and maps refusal to SIGNATURE_FAILED on every host', async t => {
+  const calls = [];
+  const fixture = await setup(t, {}, {
+    verifySignature: undefined,
+    runCodesign: async (executable, args, options) => {
+      calls.push({ executable, args, options });
+      throw new Error('fixture is not signed by Anthropic');
+    },
+  });
+  await rejectedCleanly(fixture, 'CLAUDE_CODE_DOWNLOAD_SIGNATURE_FAILED');
+  assert.equal(fixture.requests.length, 3);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].executable, '/usr/bin/codesign');
+  assert.deepEqual(calls[0].args, [
+    '--verify', '--strict', '--all-architectures', '-R',
+    '=anchor apple generic and identifier "com.anthropic.claude-code" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "Q6L2SF6YDW"',
+    fixture.destination,
+  ]);
+  assert.equal(calls[0].options.timeout, 60000);
+  assert.equal(calls[0].options.maxBuffer, 16384);
+  assert.ok(calls[0].options.signal instanceof AbortSignal);
+  assert.equal(calls[0].options.signal.aborted, false);
+});
+
+test('default macOS signature verification preserves cancellation while codesign is running', async t => {
+  const controller = new AbortController();
+  let forwardedSignal;
+  const fixture = await setup(t, {}, {
+    verifySignature: undefined,
+    runCodesign: async (_executable, _args, { signal }) => {
+      forwardedSignal = signal;
+      controller.abort();
+      assert.equal(signal.aborted, true);
+      throw Object.assign(new Error('codesign cancelled'), { name: 'AbortError' });
+    },
+  });
+  await rejectedCleanly(fixture, 'CLAUDE_CODE_DOWNLOAD_CANCELLED', { signal: controller.signal });
+  assert.ok(forwardedSignal instanceof AbortSignal);
+  assert.equal(forwardedSignal.aborted, true);
   assert.equal(fixture.requests.length, 3);
 });
 
@@ -483,7 +525,7 @@ test('failure cleanup preserves a replacement destination whose inode it does no
 
 test('unsupported platforms are refused without downloading an unchecked executable', async t => {
   const fixture = await setup(t);
-  for (const [platform, arch] of [['linux', 'x64'], ['win32', 'x64'], ['darwin', 'ia32']]) {
+  for (const [platform, arch] of [['linux', 'x64'], ['win32', 'ia32'], ['darwin', 'ia32']]) {
     await rejectedCleanly(fixture, 'CLAUDE_CODE_PLATFORM_UNSUPPORTED', { platform, arch });
   }
   assert.equal(fixture.connects.length, 0); assert.equal(fixture.requests.length, 0);

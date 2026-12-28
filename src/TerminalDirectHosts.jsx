@@ -215,7 +215,7 @@ export function DirectHostsWorkspace({ profiles = [], proxies = [], onError, onS
 
   return <div className="page-content direct-hosts-page">
     <Notice tone="info" title="分流与直连说明">
-      {t("命中中国大陆地址库或下方自定义白名单的连接将通过本机网络直连（对方可见本机真实 IP）；其余所有公网流量默认全部走环境指定的代理节点，直连失败也不会回退切换路线。")}
+      {t("大陆地址库对浏览器、终端、Claude Code、SSH 与附加软件生效；自定义白名单对终端、Claude Code、SSH 与附加软件生效，不适用于浏览器。命中后通过本机网络直连（对方可见本机真实 IP）；其余公网流量默认走环境指定的代理节点，直连失败不回退。")}
     </Notice>
 
     {china && <section className="settings-card direct-hosts-card china-direct-card" aria-labelledby="china-direct-heading">
@@ -242,7 +242,7 @@ export function DirectHostsWorkspace({ profiles = [], proxies = [], onError, onS
         <div className="china-direct-row">
           <label htmlFor="china-direct-enabled" className="china-direct-row-text">
             <strong>{t("中国大陆 IP 与域名直连")}</strong>
-            <span>{t("启用后，终端、Claude Code 与附加软件访问国内站点与镜像源直接走本机出口，海外服务（如 Claude、GitHub 等）走环境出口。")}</span>
+            <span>{t("启用后，浏览器、终端、Claude Code、SSH 与附加软件访问国内站点与镜像源直接走本机出口，海外服务（如 Claude、GitHub 等）走环境出口。")}</span>
           </label>
           <SwitchControl
             id="china-direct-enabled"
@@ -384,7 +384,7 @@ export function DirectHostsWorkspace({ profiles = [], proxies = [], onError, onS
               {testResult.resolvedIpCustomRule
                 ? t("（命中自定义白名单 {rule}）", { rule: testResult.resolvedIpCustomRule })
                 : t("（属于中国大陆 IPv4 网段）")}
-              {t("。境舱终端与附加软件均采用域名/SNI 优先策略，不会被本机 DNS 污染误判直连（仅当无域名/SNI 的纯 IP 连接且未开启严格全量代理时，才会按目标 IP 判定）。")}
+              {t("。浏览器、终端（含 Claude Code、SSH）与附加软件均优先按域名/SNI 判定，不会被本机 DNS 污染误判直连（仅当无域名/SNI 的纯 IP 连接且未开启严格全量代理时，才会按目标 IP 判定）。")}
             </p>
           )}
         </div>
@@ -425,8 +425,8 @@ export function DirectHostsWorkspace({ profiles = [], proxies = [], onError, onS
             : <p className="field-hint" id="direct-host-hint">{t("支持一次粘贴多条（用空格、逗号或换行分隔）。适合内网机器、ZeroTier、局域网或需额外放行的域名。")}</p>}
         </div>
         <dl className="direct-hosts-scope">
-          <div><dt>{t("生效范围")}</dt><dd>{t("终端、Claude Code、SSH 与附加软件（macOS / Windows）")}</dd></div>
-          <div><dt>{t("不影响")}</dt><dd>{t("指纹浏览器与代理出口检测")}</dd></div>
+          <div><dt>{t("生效范围")}</dt><dd>{t("大陆地址库：浏览器、终端、Claude Code、SSH、附加软件（macOS / Windows）；自定义白名单：终端、Claude Code、SSH、附加软件")}</dd></div>
+          <div><dt>{t("不影响")}</dt><dd>{t("自定义白名单不影响浏览器；两套规则都不影响代理出口检测")}</dd></div>
           <div><dt>{t("生效方式")}</dt><dd>{t("保存或更新后立即热生效，无需重启终端或软件")}</dd></div>
         </dl>
       </section>

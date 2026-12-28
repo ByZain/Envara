@@ -265,6 +265,54 @@ test('a preparation failure retains its first error even when cleanup also fails
   } finally { await fs.rm(root, { recursive: true, force: true }); }
 });
 
+test('macOS release preparation builds the default transparent-pf backend before packaging', async t => {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'envara-release-preparation-test-')));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const pkg = JSON.parse(await fs.readFile(new URL('../package.json', import.meta.url)));
+  const mainSource = await fs.readFile(new URL('../electron/main.mjs', import.meta.url), 'utf8');
+  assert.match(mainSource, /process\.env\.ENVARA_MAC_ROUTING_BACKEND \|\| 'transparent-pf'/);
+  assert.equal(pkg.scripts['routing:build:mac:transparent-pf'], 'node scripts/build-macos-transparent-pf.mjs');
+  assert.ok(pkg.build.mac.extraResources.some(entry => entry.from === 'build/app-routing'
+    && entry.filter?.includes('macos-transparent-pf/**/*')));
+
+  const npmScripts = [], evidenceDir = path.join(root, 'evidence');
+  await fs.mkdir(evidenceDir);
+  await fs.mkdir(path.join(root, 'scripts'));
+  await fs.writeFile(path.join(root, 'package.json'), JSON.stringify({ version: '1.2.3', build: { appId: 'io.envara.desktop' } }));
+  await fs.writeFile(path.join(root, CANDIDATE_ACCEPTANCE_SCRIPT), '// fixture only\n');
+  await assert.rejects(buildMacRelease({ env, platform: 'darwin', arch: 'arm64', root,
+    run: async (cmd, args) => {
+      if (cmd === '/usr/bin/security') return { code: 0, stdout: listing };
+      if (cmd === 'git') {
+        if (args[0] === 'rev-parse') return { code: 0, stdout: `${'b'.repeat(40)}\n` };
+        if (args[0] === 'ls-files') return { code: 0, stdout: `${CANDIDATE_ACCEPTANCE_SCRIPT}\n` };
+        if (args[0] === 'status') return { code: 0, stdout: '' };
+      }
+      if (cmd === 'npm') {
+        npmScripts.push(args[1]);
+        return { code: 0, stdout: '' };
+      }
+      if (cmd === process.execPath) {
+        assert.deepEqual(args, ['scripts/verify-public-release.mjs']);
+        return { code: 7, stdout: '', stderr: 'synthetic post-preparation failure' };
+      }
+      assert.fail(`unexpected command: ${cmd} ${args.join(' ')}`);
+    },
+    openWorkspace: async () => {
+      await fs.writeFile(path.join(root, 'lock.json'), JSON.stringify({ nonce: '00000000-0000-4000-8000-000000000001', pid: process.pid }));
+      return { root, evidenceDir, cleanup: async ({ operationError }) => {
+        assert.match(operationError, /node failed \(7\)/);
+        return { complete: true, cleanupErrors: [] };
+      } };
+    },
+  }), /node failed \(7\)/);
+
+  const transparentPF = npmScripts.indexOf('routing:build:mac:transparent-pf');
+  assert.ok(transparentPF > npmScripts.indexOf('routing:build:mac:pf'));
+  assert.ok(transparentPF < npmScripts.indexOf('routing:prepare:mac:package'));
+  assert.ok(transparentPF < npmScripts.indexOf('build'));
+});
+
 test('the builder hook refuses legacy or random macOS output before any command', async () => {
   let commands = 0;
   await assert.rejects(beforePack({ electronPlatformName: 'darwin', arch: 3, appOutDir: '/tmp/example/Envara.app' },
