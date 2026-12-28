@@ -6,10 +6,25 @@ import { fileURLToPath } from 'node:url';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createHash } from 'node:crypto';
+import { appearanceBackground } from '../shared/appearance.mjs';
 
 const execute = promisify(execFile);
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const sampleTime = '2026-12-26T00:00:00.000Z';
+const sampleTime = '2026-12-26T16:00:00.000Z';
+
+export const screenshotAppearance = 'light';
+export const screenshotSize = Object.freeze({ width: 1859, height: 1098 });
+
+const routingChecks = Object.freeze({
+  tcp: true,
+  udp: true,
+  dns: true,
+  childProcesses: true,
+  failClosed: true,
+  guard: true,
+  unrelatedApps: true,
+  nativeAcceptance: true,
+});
 
 const networkUS = {
   ok: true,
@@ -36,7 +51,7 @@ export const screenshotSnapshot = {
       group: '主力研发',
       notes: '合成展示数据，无实际网络连接。',
       engine: 'cloakbrowser',
-      platform: 'win32',
+      platform: 'macos',
       deviceProfileId: 'provider-default',
       seed: null,
       locale: 'en-US',
@@ -61,7 +76,7 @@ export const screenshotSnapshot = {
       group: '主力研发',
       notes: '合成展示数据，无实际网络连接。',
       engine: 'camoufox',
-      platform: 'win32',
+      platform: 'macos',
       deviceProfileId: 'provider-default',
       seed: null,
       locale: 'ja-JP',
@@ -126,15 +141,16 @@ export const screenshotSnapshot = {
       profileId: 'demo_environment',
       name: 'Claude',
       identity: 'com.anthropic.claudefordesktop',
-      path: '/workspace/apps/Claude.exe',
-      executablePath: '/workspace/apps/Claude.exe',
+      path: '/workspace/apps/Claude.app',
+      executablePath: '/workspace/apps/Claude.app/Contents/MacOS/Claude',
       args: [],
       status: 'stopped',
       compatibility: {
         supported: true,
-        adapter: 'chromium-electron',
-        dataScope: 'isolated',
-        verification: 'verified',
+        adapter: 'chromium-front',
+        reasonCode: null,
+        dataScope: 'environment',
+        verification: 'pending',
       },
       notionTrial: {
         applicationId: 'demo_app_claude',
@@ -151,7 +167,7 @@ export const screenshotSnapshot = {
         cleanupFailure: null,
         events: [
           { sequence: 1, stage: 'verifying' },
-          { sequence: 2, stage: 'routing-ready' },
+          { sequence: 2, stage: 'staged' },
           { sequence: 3, stage: 'running' },
         ],
       },
@@ -161,15 +177,16 @@ export const screenshotSnapshot = {
       profileId: 'demo_tokyo',
       name: 'Visual Studio Code',
       identity: 'com.microsoft.VSCode',
-      path: '/workspace/apps/Code.exe',
-      executablePath: '/workspace/apps/Code.exe',
+      path: '/workspace/apps/Visual Studio Code.app',
+      executablePath: '/workspace/apps/Visual Studio Code.app/Contents/MacOS/Electron',
       args: [],
       status: 'stopped',
       compatibility: {
         supported: true,
-        adapter: 'chromium-electron',
-        dataScope: 'isolated',
-        verification: 'verified',
+        adapter: 'chromium-front',
+        reasonCode: null,
+        dataScope: 'environment',
+        verification: 'pending',
       },
       notionTrial: {
         applicationId: 'demo_app_vscode',
@@ -189,7 +206,7 @@ export const screenshotSnapshot = {
     },
   ],
   events: [],
-  settings: { language: 'zh-CN', appearance: 'dark', closeBrowsersOnExit: true },
+  settings: { language: 'zh-CN', appearance: screenshotAppearance, closeBrowsersOnExit: true },
   engines: [
     {
       id: 'cloakbrowser',
@@ -213,21 +230,31 @@ export const screenshotSnapshot = {
     },
   ],
   applicationRouting: {
-    ready: false,
+    ready: true,
     installed: true,
     authorized: true,
     status: 'ready',
-    backend: 'windows-transparent-tun',
+    backend: 'pf-utun',
+    processScopeVerified: true,
+    authorization: { kind: 'privileged-helper', verified: true },
+    capabilities: routingChecks,
+    verification: {
+      backend: 'pf-utun',
+      native: true,
+      passed: true,
+      version: '1',
+      checks: routingChecks,
+    },
     controlledNotionTrialAvailable: true,
     controlledNotionTrialErrorCode: null,
     tunConflict: null,
-    message: '透明网络隧道组件已就绪（Wintun 用户态按作业进程组分流，无 WinDivert / 无内核钩子驱动）。',
+    message: '透明网络隧道组件已就绪。',
   },
   system: {
-    platform: 'win32',
+    platform: 'darwin',
     appVersion: '1.3.3',
     dataDir: '/workspace/envara-demo',
-    proxyCore: { supported: true, version: 'mihomo', protocols: ['anytls', 'socks5', 'http', 'https'] },
+    proxyCore: { supported: true, version: 'v1.19.32', protocols: ['http', 'https', 'socks5', 'anytls'] },
     terminal: { supported: true, isolation: 'configuration', networkScope: 'proxy-aware-cli' },
   },
 };
@@ -258,7 +285,7 @@ export const screenshotTerminals = {
 };
 
 export const screenshotDirectHosts = {
-  directHosts: ['git.internal.example', '10.20.0.0/16'],
+  directHosts: ['git.internal.example', '192.0.2.0/24'],
   chinaDirect: {
     enabled: true,
     autoUpdateDaily: true,
@@ -308,8 +335,12 @@ contextBridge.exposeInMainWorld('envara', Object.freeze({
     if (method === 'testDirectRule') {
       const host = String(args?.target || 'claude.ai').trim();
       const isCn = host.endsWith('.cn') || host.includes('baidu.com');
+      const profile = snapshot.profiles.find(item => item.id === args?.profileId) || snapshot.profiles[0];
+      const proxy = snapshot.proxies.find(item => item.id === profile?.proxyId);
       return {
         host,
+        profileName: profile?.name || null,
+        proxyName: proxy?.name || null,
         action: isCn ? 'direct' : 'proxy',
         reason: isCn ? 'china-domain' : 'default-proxy',
         matchedRule: isCn ? 'china-domain-list' : null,
@@ -328,14 +359,17 @@ contextBridge.exposeInMainWorld('envara', Object.freeze({
     if (method === 'applicationIcon') return { dataUrl: null };
     if (method === 'signInData') return { rows: [] };
     if (method === 'listWorkCombinations') return { combinations: [] };
-    if (method === 'listTerminalSsh') return { connections: [] };
+    if (method === 'listTerminalSshConnections') return { supported: true, connections: [] };
     return {};
   },
   subscribe: unused,
   onTerminalEvent: unused,
   onLinkEvent: unused,
-  appearance: () => ({ preference: 'dark', effective: 'dark' }),
-  onAppearanceChange: unused,
+  getAppearance: () => ({ preference: ${JSON.stringify(screenshotAppearance)}, effective: ${JSON.stringify(screenshotAppearance)} }),
+  onAppearance: listener => {
+    listener({ preference: ${JSON.stringify(screenshotAppearance)}, effective: ${JSON.stringify(screenshotAppearance)} });
+    return () => {};
+  },
 }));
 `,
       { mode: 0o600 },
@@ -344,11 +378,12 @@ contextBridge.exposeInMainWorld('envara', Object.freeze({
       path.join(temporary, 'main.cjs'),
       `
 const { app, BrowserWindow, session, nativeTheme } = require('electron');
-nativeTheme.themeSource = 'dark';
+nativeTheme.themeSource = ${JSON.stringify(screenshotAppearance)};
 const fs = require('node:fs');
 const path = require('node:path');
 const { fileURLToPath } = require('node:url');
 app.setName('Envara Screenshot Fixture');
+app.commandLine.appendSwitch('force-device-scale-factor', '1');
 for (const [key, directory] of [['userData', 'user-data'], ['sessionData', 'session-data'], ['logs', 'logs']]) {
   app.setPath(key, path.join(__dirname, directory));
 }
@@ -366,13 +401,14 @@ app.whenReady().then(async () => {
   });
   session.defaultSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
   const win = new BrowserWindow({
-    width: 1500,
-    height: 940,
+    width: ${screenshotSize.width},
+    height: ${screenshotSize.height},
+    useContentSize: true,
     show: false,
-    backgroundColor: '#0e1116',
+    backgroundColor: '${appearanceBackground(screenshotAppearance)}',
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
-      additionalArguments: ['--envara-appearance=dark', '--envara-theme=dark'],
+      additionalArguments: ['--envara-appearance=${screenshotAppearance}', '--envara-theme=${screenshotAppearance}'],
       contextIsolation: true,
       sandbox: true,
       nodeIntegration: false,
@@ -387,15 +423,25 @@ app.whenReady().then(async () => {
     const until = Date.now() + 15000;
     let ready = false;
     while (Date.now() < until) {
-      ready = await win.webContents.executeJavaScript("Boolean(document.querySelector('.app-shell')) && document.body.innerText.includes('/workspace/demo') && document.body.innerText.includes('203.0.113.10')");
+      ready = await win.webContents.executeJavaScript("document.documentElement.dataset.appearance === '${screenshotAppearance}' && document.documentElement.dataset.theme === '${screenshotAppearance}' && Boolean(document.querySelector('.app-shell')) && document.body.innerText.includes('/workspace/demo') && document.body.innerText.includes('203.0.113.10') && document.body.innerText.includes('SSH 连接')");
       if (ready) break;
       await new Promise(resolve => setTimeout(resolve, 80));
     }
     if (!ready) throw new Error('Synthetic renderer did not become ready.');
+    const appearance = await win.webContents.executeJavaScript("(() => { const root = document.documentElement; const style = getComputedStyle(root); const luminance = value => { const color = value.trim(); const parts = color.startsWith('#') ? [parseInt(color.slice(1, 3), 16), parseInt(color.slice(3, 5), 16), parseInt(color.slice(5, 7), 16)] : color.split(/[^0-9]+/).filter(Boolean).map(Number).slice(0, 3); if (parts.length !== 3 || parts.some(part => !Number.isFinite(part))) return 0; return 0.2126 * parts[0] + 0.7152 * parts[1] + 0.0722 * parts[2]; }; return { appearance: root.dataset.appearance, theme: root.dataset.theme, colorScheme: style.colorScheme, background: style.backgroundColor, backgroundIsLight: luminance(style.backgroundColor) > 200, scrollbar: style.getPropertyValue('--scrollbar').trim(), scrollbarIsLight: luminance(style.getPropertyValue('--scrollbar').trim()) > 160 }; })()");
+    if (appearance.appearance !== '${screenshotAppearance}' || appearance.theme !== '${screenshotAppearance}' || appearance.colorScheme !== '${screenshotAppearance}' || !appearance.backgroundIsLight || !appearance.scrollbarIsLight) throw new Error('Screenshot appearance is not light: ' + JSON.stringify(appearance));
     await new Promise(resolve => setTimeout(resolve, 600));
 
     const targets = JSON.parse(process.env.ENVARA_SCREENSHOT_TARGETS);
     for (const target of targets) {
+      const waitFor = async (expression, label) => {
+        const deadline = Date.now() + 10000;
+        while (Date.now() < deadline) {
+          if (await win.webContents.executeJavaScript(expression)) return;
+          await new Promise(resolve => setTimeout(resolve, 80));
+        }
+        throw new Error('Renderer state not reached: ' + label);
+      };
       if (target.navLabel) {
         const clicked = await win.webContents.executeJavaScript(\`(() => {
           const btns = [...document.querySelectorAll('nav button, aside button, .nav-item')];
@@ -411,32 +457,51 @@ app.whenReady().then(async () => {
       } else {
         await win.webContents.executeJavaScript("if (document.activeElement && document.activeElement.blur) document.activeElement.blur();");
       }
+      if (target.key === 'workspace') {
+        await waitFor("Boolean(document.querySelector('.environment-table .profile-row')) && document.querySelectorAll('.environment-table .profile-row').length === 2 && !document.querySelector('.table-loading') && Boolean(document.querySelector('.environment-accounts-name'))", 'workspace rows');
+      }
+      if (target.key === 'applications') {
+        await waitFor("Boolean(document.querySelector('.applications-workspace')) && Boolean(document.querySelector('.application-row')) && document.body.innerText.includes('运行中') && !document.querySelector('.routing-readiness') && !document.querySelector('.application-error') && Boolean(document.querySelector('.environment-accounts-name'))", 'application rows');
+      }
       if (target.key === 'direct-hosts') {
-        await win.webContents.executeJavaScript(\`(() => {
-          const inputs = [...document.querySelectorAll('input')];
-          const testInput = inputs.find(el => (el.placeholder || '').includes('claude.ai'));
-          if (testInput) {
-            testInput.focus();
+        await waitFor("Boolean(document.querySelector('.china-direct-stats')) && Boolean(document.querySelector('.rule-verify-card')) && document.body.innerText.includes('git.internal.example') && !document.body.innerText.includes('正在读取…')", 'direct hosts');
+        const focused = await win.webContents.executeJavaScript(\`(() => {
+          const testInput = [...document.querySelectorAll('input')].find(el => (el.placeholder || '').includes('claude.ai'));
+          if (!testInput) return false;
+          testInput.focus();
+          testInput.select?.();
+          return true;
+        })()\`);
+        if (!focused) throw new Error('Rule verification input not found.');
+        await win.webContents.insertText('claude.ai');
+        await new Promise(resolve => setTimeout(resolve, 250));
+        const entered = await win.webContents.executeJavaScript("Boolean([...document.querySelectorAll('input')].find(el => (el.placeholder || '').includes('claude.ai') && el.value === 'claude.ai'))");
+        if (!entered) {
+          await win.webContents.executeJavaScript(\`(() => {
+            const testInput = [...document.querySelectorAll('input')].find(el => (el.placeholder || '').includes('claude.ai'));
+            if (!testInput) return;
             const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
             setter.call(testInput, 'claude.ai');
             testInput.dispatchEvent(new Event('input', { bubbles: true }));
             testInput.dispatchEvent(new Event('change', { bubbles: true }));
-          }
-        })()\`);
-        await new Promise(resolve => setTimeout(resolve, 250));
+          })()\`);
+          await new Promise(resolve => setTimeout(resolve, 250));
+        }
         await win.webContents.executeJavaScript(\`(() => {
           const btn = [...document.querySelectorAll('button')].find(el => (el.textContent || '').trim().includes('验证规则'));
           if (btn) { btn.click(); btn.blur(); }
           if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
         })()\`);
-        await new Promise(resolve => setTimeout(resolve, 600));
+        await waitFor("Boolean(document.querySelector('.rule-verify-result')) && document.body.innerText.includes('默认走环境代理节点')", 'rule verification result');
       } else {
         await new Promise(resolve => setTimeout(resolve, 600));
       }
-      const clean = await win.webContents.executeJavaScript("!['/Users/', '/private/var/', '/home/', 'C:\\\\\\\\Users\\\\\\\\', '172.27.'].some(prefix => document.body.innerText.includes(prefix))");
+      const clean = await win.webContents.executeJavaScript("(() => { const text = document.body.innerText; const separator = String.fromCharCode(92); return !['/Users/', '/Applications/', '/private/var/', '/home/'].some(prefix => text.includes(prefix)) && !text.includes('C:' + separator + 'Users' + separator); })()");
       if (!clean) throw new Error('Screenshot contains a host-specific path.');
       const image = await win.webContents.capturePage();
       if (image.isEmpty()) throw new Error('Screenshot is empty.');
+      const size = image.getSize();
+      if (size.width !== ${screenshotSize.width} || size.height !== ${screenshotSize.height}) throw new Error('Unexpected screenshot size: ' + size.width + 'x' + size.height);
       fs.writeFileSync(target.capturePath, image.toPNG(), { mode: 0o600 });
     }
     app.exit(0);
