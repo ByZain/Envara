@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { constants } from 'node:fs';
-import { lstat, realpath, mkdir, mkdtemp, open, rm } from 'node:fs/promises';
+import { lstat, realpath, mkdir, mkdtemp, open, rm, stat } from 'node:fs/promises';
 import { TERMINAL_ATTACHMENT_LIMITS as limits, TERMINAL_ATTACHMENT_MESSAGES as messages } from '../shared/terminal-attachments.mjs';
 
 const fail = code => Object.assign(new Error(messages[code] ?? messages.TERMINAL_ATTACHMENT_STORAGE), { code });
@@ -63,39 +63,30 @@ export class TerminalAttachments {
       if (typeof root !== 'string' || !path.isAbsolute(root) || /[\x00-\x1f\x7f]/.test(root)) throw fail('TERMINAL_ATTACHMENT_UNSAFE');
       await directory(root);
       const profile = path.join(root, session.profileId); await directory(profile);
-      const attachments = path.join(profile, 'attachments'); await directory(attachments, true);
-      this.assertCurrent(record);
-      record.directory = await mkdtemp(path.join(attachments, 'batch-')); record.identity = await directory(record.directory);
       let total = 0; const paths = [];
       for (const [index, file] of files.entries()) {
         this.assertCurrent(record);
         if (!file || typeof file !== 'object' || Object.keys(file).some(key => !['name', 'path', 'bytes'].includes(key)) || (file.path == null) === (file.bytes == null)) throw fail('TERMINAL_ATTACHMENT_INVALID');
-        const name = filename(file.name, index);
-        let bytes;
         if (file.path != null) {
           if (typeof file.path !== 'string' || !path.isAbsolute(file.path) || file.path.length > 4096 || /[\x00-\x1f\x7f]/.test(file.path)) throw fail('TERMINAL_ATTACHMENT_UNSAFE');
-          const info = await lstat(file.path);
-          if (!info.isFile() || info.isSymbolicLink() || await realpath(file.path) !== file.path) throw fail('TERMINAL_ATTACHMENT_UNSAFE');
-          if (info.size > limits.fileBytes || total + info.size > limits.totalBytes) throw fail('TERMINAL_ATTACHMENT_LIMIT');
-          const handle = await open(file.path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
-          try {
-            const opened = await handle.stat();
-            if (!opened.isFile() || !same(info, opened) || opened.size !== info.size) throw fail('TERMINAL_ATTACHMENT_UNSAFE');
-            // A growing source cannot make an unbounded readFile allocation.
-            bytes = Buffer.alloc(opened.size + 1);
-            let offset = 0;
-            while (offset < bytes.length) { this.assertCurrent(record); const read = await handle.read(bytes, offset, bytes.length - offset, offset); if (!read.bytesRead) break; offset += read.bytesRead; }
-            const after = await handle.stat();
-            if (offset !== opened.size || after.size !== opened.size || after.mtimeMs !== opened.mtimeMs) throw fail('TERMINAL_ATTACHMENT_UNSAFE');
-            bytes = bytes.subarray(0, offset);
-          } finally { await handle.close(); }
-        } else {
-          if (!(file.bytes instanceof Uint8Array) && !(file.bytes instanceof ArrayBuffer)) throw fail('TERMINAL_ATTACHMENT_INVALID');
-          const length = file.bytes.byteLength;
-          if (length > limits.fileBytes || total + length > limits.totalBytes) throw fail('TERMINAL_ATTACHMENT_LIMIT');
-          bytes = Buffer.from(file.bytes instanceof ArrayBuffer ? new Uint8Array(file.bytes) : file.bytes);
+          let info;
+          try { info = await stat(file.path); } catch { throw fail('TERMINAL_ATTACHMENT_UNSAFE'); }
+          if (!info.isFile() && !info.isDirectory()) throw fail('TERMINAL_ATTACHMENT_UNSAFE');
+          paths.push(file.path);
+          continue;
         }
-        total += bytes.length;
+        if (!(file.bytes instanceof Uint8Array) && !(file.bytes instanceof ArrayBuffer)) throw fail('TERMINAL_ATTACHMENT_INVALID');
+        const length = file.bytes.byteLength;
+        if (length > limits.fileBytes || total + length > limits.totalBytes) throw fail('TERMINAL_ATTACHMENT_LIMIT');
+        const bytes = Buffer.from(file.bytes instanceof ArrayBuffer ? new Uint8Array(file.bytes) : file.bytes);
+        total += length;
+        const name = filename(file.name, index);
+        if (!record.directory) {
+          const attachments = path.join(profile, 'attachments'); await directory(attachments, true);
+          this.assertCurrent(record);
+          record.directory = await mkdtemp(path.join(attachments, 'batch-'));
+          record.identity = await directory(record.directory);
+        }
         this.assertCurrent(record);
         if (!same(record.identity, await directory(record.directory))) throw fail('TERMINAL_ATTACHMENT_UNSAFE');
         const target = path.join(record.directory, name);

@@ -18,7 +18,7 @@ export function attachTerminalAttachments({ container, sessionId, upload, call, 
     current = record; onBusyChange(true);
     try {
       if (typeof upload !== 'function') throw new Error(messages.TERMINAL_ATTACHMENT_UNSUPPORTED);
-      if (!files.length || files.length > limits.count || files.some(file => !Number.isSafeInteger(file.size) || file.size < 0 || file.size > limits.fileBytes) || files.reduce((total, file) => total + file.size, 0) > limits.totalBytes) throw new Error(messages.TERMINAL_ATTACHMENT_LIMIT);
+      if (!files.length || files.length > limits.count || files.some(file => !file || !Number.isSafeInteger(file.size) || file.size < 0)) throw new Error(messages.TERMINAL_ATTACHMENT_LIMIT);
       await beforeTransfer();
       if (!available(record)) return;
       const result = await upload({ sessionId, transferId: record.id }, files);

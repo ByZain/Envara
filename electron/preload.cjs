@@ -6,6 +6,7 @@ let appearance = { preference: argument('envara-appearance'), effective: argumen
 if (!validAppearance(appearance)) appearance = null;
 const appearanceListeners = new Set();
 const attachmentUploads = new Map();
+const attachmentBasename = value => value.split(/[\\/]/).filter(Boolean).pop() || 'attachment';
 // The sandboxed preload cannot import local modules. Keep this validator
 // in sync with shared/ssh-diagnostic.mjs.
 const stages = new Set(['setup', 'route', 'connect', 'ssh']);
@@ -99,8 +100,12 @@ contextBridge.exposeInMainWorld('envara', Object.freeze({
     for (const file of files) {
       // webUtils rejects synthetic objects. The renderer never supplies a path.
       const source = webUtils.getPathForFile(file);
-      if (!Number.isSafeInteger(file.size) || file.size < 0 || file.size > 20 * 1024 * 1024 || (total += file.size) > 50 * 1024 * 1024) throw new Error('每次最多添加 8 个文件，单个不超过 20 MB，总计不超过 50 MB。');
-      selected.push(source ? { name: file.name, path: source } : { name: file.name || 'screenshot.png', bytes: new Uint8Array(await file.arrayBuffer()) });
+      if (typeof source === 'string' && source) {
+        selected.push({ name: file.name || attachmentBasename(source), path: source });
+      } else {
+        if (!Number.isSafeInteger(file.size) || file.size < 0 || file.size > 20 * 1024 * 1024 || (total += file.size) > 50 * 1024 * 1024) throw new Error('每次最多添加 8 个文件，单个不超过 20 MB，总计不超过 50 MB。');
+        selected.push({ name: file.name || 'screenshot.png', bytes: new Uint8Array(await file.arrayBuffer()) });
+      }
       if (pending.cancelled) throw new Error('附件传输已取消。');
     }
     return await invoke('stageTerminalAttachments', { sessionId, transferId, files: selected });

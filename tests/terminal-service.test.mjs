@@ -58,6 +58,19 @@ test('snapshots and folder selection never resolve the network; creation require
   assert.deepEqual(Object.keys(saved.profiles[0]).sort(), ['cwd', 'id']);
 });
 
+test('isolated Git configuration disables host identity fallback and preserves existing user settings', async t => {
+  const f = await fixture(t);
+  const directories = await f.service.directories('profile_a');
+  const gitconfig = path.join(directories.home, '.gitconfig');
+  const initial = await readFile(gitconfig, 'utf8');
+  assert(initial.includes('# Envara environment-local Git configuration\n'));
+  assert(initial.includes('[user]\n\tuseConfigOnly = true\n'));
+  const custom = '[user]\n\tname = Custom Name\n\temail = custom@example.invalid\n';
+  await writeFile(gitconfig, custom);
+  await f.service.directories('profile_a');
+  assert.equal(await readFile(gitconfig, 'utf8'), custom);
+});
+
 test('remembering a directory publishes only its workspace identity after persistence completes', async t => {
   const f = await fixture(t), cwd = await realpath(f.cwd);
   const persist = f.service.saveSettings.bind(f.service);

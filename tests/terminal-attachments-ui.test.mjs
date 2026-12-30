@@ -3,9 +3,10 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { mkdtemp, realpath, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, realpath, mkdir, writeFile, readFile, rm, readdir, stat, truncate } from 'node:fs/promises';
 import { build } from 'esbuild';
 import { _electron } from 'playwright-core';
+import { quoteTerminalAttachmentPath } from '../electron/terminal-attachments.mjs';
 
 // Actual production preload, TerminalDock, xterm, attachment controller and
 // storage in an isolated Electron window. Synthetic clipboard events use real
@@ -61,6 +62,8 @@ after(async () => { try { await desktop?.close(); } finally { if (directory) awa
 const activeInput = () => page.locator('.terminal-session-view:not([hidden]) .xterm-helper-textarea');
 const writes = () => desktop.evaluate(() => globalThis.fixtureWrites);
 const waitIdle = () => page.waitForFunction(() => !document.querySelector('.terminal-attachment-status'));
+const batches = () => readdir(path.join(directory, 'profiles', 'owned', 'attachments')).catch(() => []);
+const quote = value => quoteTerminalAttachmentPath(value, process.platform === 'win32' ? 'powershell' : 'posix');
 async function imagePaste() {
   await activeInput().evaluate(element => {
     const data = new DataTransfer(); data.items.add(new File([new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])], 'screen.png', { type: 'image/png' }));
@@ -81,13 +84,33 @@ test('image paste crosses the real File bridge and inserts one owned quoted path
   assert.equal((await readFile(sent[0].data.slice(1, -2))).length, 8);
 });
 
-test('native selected file drop copies bytes and generic calls cannot forge a host path', { skip: noDisplay }, async () => {
-  await reset(); const source = path.join(directory, 'selected source.txt'); await writeFile(source, 'selected owned fixture');
+test('clipboard binary paste keeps the 20 MB limit before reading its bytes', { skip: noDisplay }, async () => {
+  await reset();
+  const before = await batches();
+  await activeInput().evaluate(element => {
+    const data = new DataTransfer(); data.items.add(new File([new Uint8Array(20 * 1024 * 1024 + 1)], 'too-large.png', { type: 'image/png' }));
+    element.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: data }));
+  });
+  await page.getByText('每次最多添加 8 个文件，单个不超过 20 MB，总计不超过 50 MB。', { exact: true }).waitFor();
+  assert.deepEqual(await writes(), []);
+  assert.deepEqual(await batches(), before);
+  assert.deepEqual(await desktop.evaluate(() => globalThis.fixtureStages), []);
+});
+
+test('native selected large file drop inserts its original path without copying or size rejection', { skip: noDisplay }, async () => {
+  await reset();
+  const source = path.join(directory, "selected ' large source.txt"); await writeFile(source, ''); await truncate(source, 20 * 1024 * 1024 + 1);
+  const before = await batches();
   await page.locator('#fixture-file').setInputFiles(source);
   await activeInput().evaluate(element => { const data = new DataTransfer(); data.items.add(document.querySelector('#fixture-file').files[0]); element.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: data })); });
   for (let index = 0; index < 100 && !(await writes()).length; index++) await new Promise(resolve => setTimeout(resolve, 10));
-  const sent = await writes(); assert.equal(sent.length, 1); assert.equal(await readFile(sent[0].data.slice(1, -2), 'utf8'), 'selected owned fixture');
-  assert.equal((await desktop.evaluate(() => globalThis.fixtureStages))[0].files[0].path, true);
+  const sent = await writes(); assert.equal(sent.length, 1); assert.equal(sent[0].data, `${quote(source)} `);
+  assert.equal(/[\r\n]/.test(sent[0].data), false);
+  const stages = await desktop.evaluate(() => globalThis.fixtureStages);
+  assert.equal(stages[0].files.length, 1); assert.equal(stages[0].files[0].name, path.basename(source));
+  assert.equal(stages[0].files[0].path, true); assert.equal(stages[0].files[0].bytes, undefined);
+  assert.deepEqual(await batches(), before);
+  assert.equal((await stat(source)).size, 20 * 1024 * 1024 + 1);
   const refused = await page.evaluate(async () => { try { await window.envara.call('stageTerminalAttachments', { sessionId: 'forged', transferId: 'forged', files: [{ path: '/host/private', name: 'private' }] }); return false; } catch { return true; } });
   assert.equal(refused, true);
 });

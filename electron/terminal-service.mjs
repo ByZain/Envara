@@ -891,7 +891,7 @@ export class TerminalService {
     const zshEnv = '# Envara: environment-local initialization; do not load host shell files.\nunsetopt GLOBAL_RCS\n';
     const zshRC = '# Envara: private interactive shell defaults.\nunsetopt GLOBAL_RCS\nHISTFILE="$HOME/.envara_history"\nHISTSIZE=1000\nSAVEHIST=1000\nsetopt APPEND_HISTORY INC_APPEND_HISTORY HIST_IGNORE_SPACE\nPROMPT=\'envara %~ %# \'\n';
     const bashRC = '# Envara: private interactive shell defaults.\nHISTFILE="$HOME/.envara_history"\nHISTSIZE=1000\nHISTFILESIZE=1000\nshopt -s histappend\nPROMPT_COMMAND=\'history -a\'\nPS1=\'envara \\w \\$ \'\n';
-    for (const [file, source] of [[history, ''], [path.join(home, '.gitconfig'), '# Envara environment-local Git configuration\n'], [path.join(home, '.npmrc'), ''], [path.join(home, '.zshenv'), zshEnv], [path.join(home, '.zshrc'), zshRC], [path.join(home, '.bashrc'), bashRC]]) await ownedFile(file, source);
+    for (const [file, source] of [[history, ''], [path.join(home, '.gitconfig'), '# Envara environment-local Git configuration\n[user]\n\tuseConfigOnly = true\n'], [path.join(home, '.npmrc'), ''], [path.join(home, '.zshenv'), zshEnv], [path.join(home, '.zshrc'), zshRC], [path.join(home, '.bashrc'), bashRC]]) await ownedFile(file, source);
     return { root, home, config, cache, data, state, claude, anthropic, temp, history };
   }
   languageFor(locale) { return resolveProcessLanguage(locale, this.availableLocales ?? ['C']); }
