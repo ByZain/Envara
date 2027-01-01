@@ -3,6 +3,7 @@ import { constants } from 'node:fs';
 import { open, lstat, opendir, realpath } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
+import { resolveWindowsVersionedExecutable } from './windows-app-version.mjs';
 
 const METADATA_LIMIT = 1024 * 1024;
 const CACHE_LIMIT = 128, CACHE_MS = 15000;
@@ -268,13 +269,18 @@ async function hasWindowsChromiumOrElectronRuntime(appDir) {
 async function inspectWindowsApplicationCompatibility(descriptor) {
   let executable;
   try {
-    executable = await realpath(descriptor.path);
+    let target = descriptor.path;
+    if (!await lstat(target).then(() => true, () => false)) target = await resolveWindowsVersionedExecutable(target);
+    executable = await realpath(target);
     const info = await lstat(executable);
     if (!info.isFile() || info.isSymbolicLink() || !/\.exe$/i.test(executable)) throw new Error();
   } catch { throw invalid(); }
   try {
-    if (descriptor.executablePath != null && (!validPath(descriptor.executablePath) || await realpath(descriptor.executablePath) !== executable)) {
-      return unsupported();
+    if (descriptor.executablePath != null) {
+      if (!validPath(descriptor.executablePath)) return unsupported();
+      let expectedExecutable = descriptor.executablePath;
+      if (!await lstat(expectedExecutable).then(() => true, () => false)) expectedExecutable = await resolveWindowsVersionedExecutable(expectedExecutable);
+      if (await realpath(expectedExecutable) !== executable) return unsupported();
     }
     if (!await isWindowsGuiExecutable(executable)) return unsupported();
     const appDir = path.dirname(executable);

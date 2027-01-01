@@ -16,6 +16,7 @@ import { access, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { execFile, spawn as spawnChild } from 'node:child_process';
 import { isIP } from 'node:net';
 import { inspectLocalApplication } from './application-service.mjs';
+import { matchesWindowsApplicationIdentity, parseWindowsVersionedExecutable } from './windows-app-version.mjs';
 import { inspectApplicationCompatibility } from './application-compatibility.mjs';
 import { pruneAttachedApplicationCache, APPLICATION_DATA_DIRECTORIES } from './application-data.mjs';
 import { pfAttachEnvironmentId, pfApplicationRegistrationId } from '../native/macos-pf-routing/policy.mjs';
@@ -977,7 +978,8 @@ export class WindowsTransparentTunRouting {
         aborted = abortStart(); if (aborted) return aborted;
 
         const local = await this.inspectApplication(application.path, { platform: 'win32' });
-        if (local.identity !== application.identity || local.executablePath !== application.executablePath) {
+        if (!matchesWindowsApplicationIdentity(application, local) ||
+            (!parseWindowsVersionedExecutable(local.executablePath) && local.executablePath !== application.executablePath)) {
           throw fail('APPLICATION_APP_IDENTITY_REFUSED');
         }
         aborted = abortStart(); if (aborted) return aborted;

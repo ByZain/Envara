@@ -207,7 +207,7 @@ export class LocalApplicationCatalog {
           if (!contained(rootCanonical, canonical)) continue;
           const inspected = await this.inspectApplication(canonical, { platform: 'win32' });
           if (!validPath(inspected.path) || !validPath(inspected.executablePath) || !contained(rootCanonical, inspected.path) ||
-              typeof inspected.identity !== 'string' || inspected.identity.length > 300 || !/^(bundle:[A-Za-z0-9._-]+|path:[a-f0-9]{64})$/.test(inspected.identity)) continue;
+              typeof inspected.identity !== 'string' || inspected.identity.length > 300 || !/^(bundle:[A-Za-z0-9._-]+|path:[a-f0-9]{64}|msix:[a-f0-9]{64}|squirrel:[a-f0-9]{64})$/.test(inspected.identity)) continue;
           if (identities.has(inspected.identity) || paths.has(inspected.path)) continue;
           const compatibility = await this.inspectCompatibility(inspected, { platform: 'win32', verifySignature: false });
           const friendlyName = entry.displayName || inspected.name;
@@ -265,7 +265,7 @@ export class LocalApplicationCatalog {
               if (!validPath(inspected.path) || !validPath(inspected.executablePath) || !contained(root, inspected.path) ||
                   this.platform === 'darwin' && !contained(inspected.path, inspected.executablePath) ||
                   typeof inspected.name !== 'string' || !inspected.name.trim() || inspected.name.length > 128 || /[\0\r\n]/.test(inspected.name) ||
-                  typeof inspected.identity !== 'string' || inspected.identity.length > 300 || !/^(bundle:[A-Za-z0-9._-]+|path:[a-f0-9]{64})$/.test(inspected.identity)) continue;
+                  typeof inspected.identity !== 'string' || inspected.identity.length > 300 || !/^(bundle:[A-Za-z0-9._-]+|path:[a-f0-9]{64}|msix:[a-f0-9]{64}|squirrel:[a-f0-9]{64})$/.test(inspected.identity)) continue;
               if (identities.has(inspected.identity) || paths.has(inspected.path)) continue;
               // Eligibility is a bounded metadata hint, never a routing or
               // signature acceptance. Launch rechecks the selected application.

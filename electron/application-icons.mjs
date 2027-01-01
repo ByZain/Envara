@@ -1,13 +1,16 @@
 import path from 'node:path';
+import { access } from 'node:fs/promises';
+import { resolveWindowsVersionedExecutable } from './windows-app-version.mjs';
 
 const validPath = value => typeof value === 'string' && path.isAbsolute(value) && value.length <= 4096 && !/[\0\r\n]/.test(value);
+const pathExists = async target => { try { await access(target); return true; } catch { return false; } };
 
 /** The system's own icon for an application bundle, as a small PNG data URL.
  * Only a bundle that the local catalog listed or a saved binding holds is
  * rendered, so the renderer can never use icons to probe arbitrary paths.
  * Icons are cached per path, rendered a few at a time, and a missing or
  * unreadable icon is null, never an error. */
-export function createApplicationIcons({ render, isKnown, concurrency = 4, maximum = 512 } = {}) {
+export function createApplicationIcons({ render, isKnown, concurrency = 4, maximum = 512, platform = process.platform } = {}) {
   if (typeof render !== 'function' || typeof isKnown !== 'function' || !Number.isSafeInteger(concurrency) || concurrency < 1 ||
       !Number.isSafeInteger(maximum) || maximum < 1) throw new TypeError('Invalid application icon options');
   const cache = new Map(), waiting = [];
@@ -21,6 +24,12 @@ export function createApplicationIcons({ render, isKnown, concurrency = 4, maxim
   };
   return async function applicationIcon({ path: target } = {}) {
     if (!validPath(target) || !(await isKnown(target))) return { icon: null };
+    if (platform === 'win32' && !(await pathExists(target))) {
+      try {
+        target = await resolveWindowsVersionedExecutable(target);
+        if (!validPath(target)) return { icon: null };
+      } catch { return { icon: null }; }
+    }
     if (!cache.has(target)) {
       if (cache.size >= maximum) cache.delete(cache.keys().next().value);
       cache.set(target, new Promise(resolve => { waiting.push({ target, resolve }); next(); }));
@@ -32,8 +41,11 @@ export function createApplicationIcons({ render, isKnown, concurrency = 4, maxim
 /** Electron's renderer for a bundle icon. A Quick Look thumbnail is the full
  * resolution icon; the file icon is the fallback. getFileIcon's 'large' size
  * aborts the process on macOS, so only 'normal' is ever requested. */
-export function electronApplicationIcon({ app, nativeImage, size = 96 }) {
+export function electronApplicationIcon({ app, nativeImage, size = 96, platform = process.platform }) {
   return async target => {
+    if (platform === 'win32' && !(await pathExists(target))) {
+      try { target = await resolveWindowsVersionedExecutable(target); } catch {}
+    }
     let image = null;
     try { image = await nativeImage.createThumbnailFromPath(target, { width: 128, height: 128 }); } catch { image = null; }
     if (!image || image.isEmpty()) image = await app.getFileIcon(target, { size: 'normal' });

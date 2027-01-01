@@ -8,6 +8,7 @@ import { promisify } from 'node:util';
 import { ApplicationStore } from './application-store.mjs';
 import { parseApplicationPlistXML } from './application-compatibility.mjs';
 import { NativeApplicationRouting, applicationRoutingReady, publicApplicationRoutingStatus, applicationRoutingError, APPLICATION_ROUTING_CHECKS } from './application-routing.mjs';
+import { resolveWindowsVersionedExecutable, stableWindowsApplicationIdentity, matchesWindowsApplicationIdentity } from './windows-app-version.mjs';
 
 const execute = promisify(execFile);
 const fail = (code, message) => Object.assign(new Error(message), { code });
@@ -75,7 +76,9 @@ async function bundleMetadata(filename) {
 export async function inspectLocalApplication(selectedPath, { platform = process.platform } = {}) {
   if (typeof selectedPath !== 'string' || !path.isAbsolute(selectedPath) || selectedPath.length > 8192 || /[\0\r\n]/.test(selectedPath)) throw fail('APPLICATION_INVALID_PATH', '请选择本地软件的绝对路径。');
   try {
-    const canonical = await realpath(selectedPath), info = await stat(canonical);
+    let target = selectedPath;
+    if (platform === 'win32') target = await resolveWindowsVersionedExecutable(target);
+    const canonical = await realpath(target), info = await stat(canonical);
     let executablePath = canonical, name = path.basename(canonical, path.extname(canonical)), identity;
     if (platform === 'darwin' && info.isDirectory() && canonical.endsWith('.app')) {
       const metadata = await bundleMetadata(path.join(canonical, 'Contents/Info.plist'));
@@ -87,7 +90,8 @@ export async function inspectLocalApplication(selectedPath, { platform = process
     } else if (!info.isFile() || (platform === 'win32' && !/\.exe$/i.test(canonical))) throw new Error();
     if (!(await stat(executablePath)).isFile()) throw new Error();
     await access(executablePath, platform === 'win32' ? constants.R_OK : constants.R_OK | constants.X_OK);
-    identity ??= `path:${createHash('sha256').update(platform === 'win32' || platform === 'darwin' ? executablePath.toLowerCase() : executablePath).digest('hex')}`;
+    if (platform === 'win32') identity ??= stableWindowsApplicationIdentity(executablePath) ?? `path:${createHash('sha256').update(executablePath.toLowerCase()).digest('hex')}`;
+    else identity ??= `path:${createHash('sha256').update(platform === 'darwin' ? executablePath.toLowerCase() : executablePath).digest('hex')}`;
     return { path: canonical, executablePath, identity, name: safeName(name) };
   } catch { throw fail('APPLICATION_INVALID_PATH', '所选软件不存在、不可执行或应用包不完整。'); }
 }
@@ -105,6 +109,25 @@ export class ApplicationService {
     this.ready = this.initialize();
   }
   async initialize() { for (const item of await this.store.read()) this.applications.set(item.id, item); }
+  async reconcileApplicationPath(application) {
+    try {
+      if (this.platform !== 'win32' || typeof application?.path !== 'string') return application;
+      let pathExists = true;
+      try { await access(application.path, constants.F_OK); } catch { pathExists = false; }
+      const legacyIdentity = typeof application.identity === 'string' && application.identity.startsWith('path:');
+      const versionedIdentity = typeof application.identity === 'string' && /^(?:msix|squirrel):[a-f0-9]{64}$/.test(application.identity);
+      if (!legacyIdentity && !(versionedIdentity && !pathExists)) return application;
+      const local = await this.inspectApplication(application.path, { platform: 'win32' });
+      if (!local || !matchesWindowsApplicationIdentity(application, local)) return application;
+      if (local.path === application.path && local.executablePath === application.executablePath && local.identity === application.identity) return application;
+      if (this.applications.get(application.id) !== application) return application;
+      const updated = { ...application, path: local.path, executablePath: local.executablePath, identity: local.identity };
+      const values = [...this.applications.values()].map(item => item.id === application.id ? updated : item);
+      await this.store.write(values);
+      this.applications.set(application.id, updated);
+      return updated;
+    } catch { return application; }
+  }
   serialized(operation) {
     const task = this.queue.then(async () => { await this.ready; return operation(); });
     this.queue = task.catch(() => {}); return task;
@@ -130,6 +153,7 @@ export class ApplicationService {
   }
   async snapshot() {
     await this.ready;
+    for (const item of [...this.applications.values()]) await this.reconcileApplicationPath(item);
     return { applications: [...this.applications.values()].map(item => this.metadata(item)), applicationRouting: { ...this.routingState } };
   }
   find(id) {
@@ -194,7 +218,7 @@ export class ApplicationService {
   async startApplication({ id } = {}) {
     return this.serialized(async () => {
       if (this.closed) throw fail('APP_CLOSING', '应用正在退出。');
-      const application = this.find(id), active = this.activeSession(id);
+      let application = this.find(id), active = this.activeSession(id);
       if (active) { if (active.status === 'running') return this.snapshot(); throw fail('APPLICATION_RUNNING', '软件仍在启动、停止或等待清理。'); }
       await this.checkProfile(application.profileId);
       const session = { status: 'starting', sessionId: null, routeId: null, lastError: null, initialFailure: null, cleanupFailure: null, proxyId: null };
@@ -202,6 +226,7 @@ export class ApplicationService {
       try {
         const state = await this.routing.status(); this.routingState = publicApplicationRoutingStatus(state, this.platform);
         if (!applicationRoutingReady(state)) throw applicationRoutingError({ code: state?.installed !== true ? 'APPLICATION_ROUTING_UNAVAILABLE' : state?.authorized !== true ? 'APPLICATION_ROUTING_AUTHORIZATION_REQUIRED' : 'APPLICATION_ROUTING_NOT_READY' });
+        application = await this.reconcileApplicationPath(application);
         const local = await this.inspectApplication(application.path, { platform: this.platform });
         if (local.identity !== application.identity || local.executablePath !== application.executablePath) throw fail('APPLICATION_CHANGED', '软件路径或身份已改变，请重新添加。');
         const context = await this.resolveContext(application.profileId);
